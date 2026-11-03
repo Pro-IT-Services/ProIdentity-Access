@@ -70,13 +70,12 @@ class TunnelViewModel(application: Application) : AndroidViewModel(application) 
 
     // Managed session reverse-map so disconnect-by-tunnel-id works
     // Set by ManagedViewModel
-    var tunnelToServerMap: Map<String, String> = emptyMap()
+    val tunnelToServerMap: Map<String, String> get() = WgVpnService.tunnelServerIds
     var onManagedDisconnectRequest: ((serverID: String) -> Unit)? = null
     /** revoked = true: device revoked (wipe); false: login expired (soft re-login). */
     var onAuthFailure: ((revoked: Boolean) -> Unit)? = null
 
-    init {
-        WgVpnService.stateListeners.add { tunnelId, state ->
+    private val tunnelStateListener: (String, String) -> Unit = { tunnelId, state ->
             val status = when (state) {
                 "connected"    -> TunnelStatus.CONNECTED
                 "connecting"   -> TunnelStatus.CONNECTING
@@ -98,7 +97,10 @@ class TunnelViewModel(application: Application) : AndroidViewModel(application) 
             }
             if (state == "connected") startStatsPolling(tunnelId)
             else stopStatsPolling(tunnelId)
-        }
+    }
+
+    init {
+        WgVpnService.stateListeners.add(tunnelStateListener)
         refresh()
     }
 
@@ -120,7 +122,12 @@ class TunnelViewModel(application: Application) : AndroidViewModel(application) 
                 tunnels + extras
             } else tunnels
 
-            _uiState.update { it.copy(tunnels = allTunnels) }
+            // A tunnel already up when this screen opened (the app was swiped away
+            // and reopened): pick up its timer and live counters.
+            val up = entries.filter { it.state == "connected" }
+            val since = up.mapNotNull { e -> service.connectedSince(e.id)?.let { e.id to it } }
+            _uiState.update { it.copy(tunnels = allTunnels, connectedAt = since.toMap() + it.connectedAt) }
+            up.forEach { if (it.id !in statsJobs) startStatsPolling(it.id) }
         }
     }
 
@@ -167,7 +174,10 @@ class TunnelViewModel(application: Application) : AndroidViewModel(application) 
         } catch (e: AuthInvalidException) {
             triggerAuthReset(revoked = false)
             emptyList()
-        } catch (_: Exception) { emptyList() }
+        } catch (_: Exception) {
+            // A failed refresh doesn't mean they're gone: keep the ones we know.
+            _uiState.value.tunnels.filter { it.id.startsWith("uconf-") && it.id !in existingIds }
+        }
     }
 
     fun selectTunnel(id: String) {
@@ -446,6 +456,7 @@ class TunnelViewModel(application: Application) : AndroidViewModel(application) 
 
     override fun onCleared() {
         super.onCleared()
+        WgVpnService.stateListeners.remove(tunnelStateListener)
         statsJobs.values.forEach { it.cancel() }
     }
 }

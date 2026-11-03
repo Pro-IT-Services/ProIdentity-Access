@@ -272,7 +272,9 @@ export const api = {
   adminCreateOpenVPN: (data: { name: string; autofill_name?: string; description?: string; config: string; requires_totp: boolean; allow_custom_ip: boolean; dev_type?: string }) =>
     request<{ id: string; dev_type: string; auth_user_pass: boolean }>('POST', '/admin/openvpn/profiles', data),
   adminUpdateOpenVPN: (id: string, data: { name: string; autofill_name?: string; description?: string; requires_totp: boolean; allow_custom_ip: boolean; dev_type?: string; config?: string }) =>
-    request<{ ok: boolean }>('PUT', `/admin/openvpn/profiles/${id}`, data),
+    request<{ ok: boolean; dev_type?: string; auth_user_pass?: boolean }>('PUT', `/admin/openvpn/profiles/${id}`, data),
+  // A POST so the audit log records the read: the file can hold private keys.
+  adminReadOpenVPNConfig: (id: string) => request<{ config: string }>('POST', `/admin/openvpn/profiles/${id}/config`),
   adminDeleteOpenVPN: (id: string) => request<{ ok: boolean }>('DELETE', `/admin/openvpn/profiles/${id}`),
   adminOpenVPNAssignments: (id: string) => request<OpenVPNAssignment[]>('GET', `/admin/openvpn/profiles/${id}/assignments`),
   adminAssignOpenVPN: (id: string, user_id: string, custom_ip?: string) =>
@@ -285,7 +287,9 @@ export const api = {
   adminCreateWGProfile: (data: { name: string; description?: string; config: string; shared: boolean }) =>
     request<{ id: string }>('POST', '/admin/wireguard/profiles', data),
   adminUpdateWGProfile: (id: string, data: { name: string; description?: string; shared: boolean; config?: string }) =>
-    request<{ ok: boolean }>('PUT', `/admin/wireguard/profiles/${id}`, data),
+    request<{ ok: boolean; address?: string; endpoint?: string }>('PUT', `/admin/wireguard/profiles/${id}`, data),
+  // A POST so the audit log records the read: the file holds a private key.
+  adminReadWGConfig: (id: string) => request<{ config: string }>('POST', `/admin/wireguard/profiles/${id}/config`),
   adminDeleteWGProfile: (id: string) => request<{ ok: boolean }>('DELETE', `/admin/wireguard/profiles/${id}`),
   adminReleaseWGProfile: (id: string) => request<{ ok: boolean }>('DELETE', `/admin/wireguard/profiles/${id}/holder`),
   adminWGAssignments: (id: string) => request<WGAssignment[]>('GET', `/admin/wireguard/profiles/${id}/assignments`),

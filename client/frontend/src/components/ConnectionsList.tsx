@@ -2,6 +2,8 @@ import { useCallback, useEffect, useState } from 'react'
 import { Building2, FileKey, LogIn, Plus, Search, Users } from 'lucide-react'
 import { useTunnelStore } from '../stores/useTunnelStore'
 import { useManagedStore } from '../stores/useManagedStore'
+import { useServerStatusStore } from '../stores/useServerStatusStore'
+import { ServerStatusBanner } from './ServerStatusBanner'
 import type { TunnelInfo, ServerStatus, ServerInfo } from '../types'
 import { Button } from './ui/Button'
 import type { Status } from './ui/StatusDot'
@@ -39,6 +41,7 @@ interface Props {
 export function ConnectionsList({ onConnected, onConnectIntent, onConnectManaged, onSignIn, onImportWireGuard }: Props) {
   const { tunnels, selectedId, setSelected, connect, disconnect } = useTunnelStore()
   const { servers, settings, connectServer, loadServers } = useManagedStore()
+  const serverDown = useServerStatusStore(s => !s.status.reachable)
   const canImport = settings.allow_personal_import !== false
   const ovpn = useOpenVPN()
   const wgp = useWGProfiles(settings.logged_in)
@@ -197,11 +200,15 @@ export function ConnectionsList({ onConnected, onConnectIntent, onConnectManaged
   if (total === 0 && ovpn.loaded) {
     return (
       <div className="space-y-3">
-        <p className="text-sm text-muted-foreground px-1">
-          {showSignIn
-            ? tNode('conns.signInHint', { file: <span key="f" className="font-mono">.conf</span> })
-            : tNode('conns.empty', { file: <span key="f" className="font-mono">.conf</span> })}
-        </p>
+        <ServerStatusBanner />
+        {/* During an outage the list is empty because the server can't be asked, not because nothing was assigned. */}
+        {!serverDown && (
+          <p className="text-sm text-muted-foreground px-1">
+            {showSignIn
+              ? tNode('conns.signInHint', { file: <span key="f" className="font-mono">.conf</span> })
+              : tNode('conns.empty', { file: <span key="f" className="font-mono">.conf</span> })}
+          </p>
+        )}
         {showSignIn && (
           <Button variant="primary" size="sm" onClick={onSignIn}>
             <LogIn className="w-3.5 h-3.5" /> {t('common.signIn')}
@@ -214,6 +221,7 @@ export function ConnectionsList({ onConnected, onConnectIntent, onConnectManaged
 
   return (
     <div className="space-y-6">
+      <ServerStatusBanner />
       {total > 6 && (
         <div className="relative">
           <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-muted-foreground" />
@@ -317,6 +325,7 @@ function heldFor(seconds: number): string {
 /** Assigned WireGuard profiles, refreshed while the sheet is open so "in use by" stays current. */
 function useWGProfiles(loggedIn: boolean) {
   const [profiles, setProfiles] = useState<WGProfileView[]>([])
+  const reachable = useServerStatusStore(s => s.status.reachable)
   const reload = useCallback(() => {
     if (!loggedIn) { setProfiles([]); return }
     managedListWireGuardProfiles().then(setProfiles).catch(() => {})
@@ -325,7 +334,7 @@ function useWGProfiles(loggedIn: boolean) {
     reload()
     const timer = setInterval(reload, 15000)
     return () => clearInterval(timer)
-  }, [reload])
+  }, [reload, reachable])
   return { profiles, reload }
 }
 

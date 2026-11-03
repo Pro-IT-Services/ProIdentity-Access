@@ -52,6 +52,9 @@ kotlin {
 }
 
 dependencies {
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303") // android.jar's org.json is only a stub in unit tests
+
     implementation("com.wireguard.android:tunnel:1.0.20260102")
     // 16 KB page-size aligned native lib (pulled in by Compose; 1.0.x is not).
     implementation("androidx.graphics:graphics-path:1.1.0")

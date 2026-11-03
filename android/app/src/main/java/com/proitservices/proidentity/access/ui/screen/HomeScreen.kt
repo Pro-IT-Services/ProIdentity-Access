@@ -51,6 +51,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.proitservices.proidentity.access.R
 import com.proitservices.proidentity.access.model.ManagedSettings
+import com.proitservices.proidentity.access.model.ServerOutage
 import com.proitservices.proidentity.access.model.TunnelStatus
 import com.proitservices.proidentity.access.ui.design.BrandTitle
 import com.proitservices.proidentity.access.ui.design.ConnectionRow
@@ -66,8 +67,35 @@ import com.proitservices.proidentity.access.ui.model.Connection
 import com.proitservices.proidentity.access.ui.model.ConnectionKind
 import com.proitservices.proidentity.access.ui.model.Live
 import com.proitservices.proidentity.access.ui.model.toAperture
+import com.proitservices.proidentity.access.ui.theme.Brand
 import com.proitservices.proidentity.access.ui.theme.MonoStyle
 import kotlinx.coroutines.delay
+
+/**
+ * Says so when the management server can't be reached, so an outage doesn't look
+ * like a frozen app or a list that lost its connections.
+ */
+@Composable
+private fun ServerOutageNotice(outage: ServerOutage, onRetry: () -> Unit) {
+    val title = if (outage.httpStatus != 0) stringResource(R.string.server_problem_title, outage.host, outage.httpStatus)
+                else stringResource(R.string.server_unreachable_title, outage.host)
+    val since = remember(outage.sinceMillis) {
+        java.text.DateFormat.getTimeInstance(java.text.DateFormat.SHORT).format(java.util.Date(outage.sinceMillis))
+    }
+    val parts = buildList {
+        if (outage.httpStatus == 0) add(stringResource(R.string.server_check_internet))
+        add(stringResource(R.string.server_status_body))
+        add(stringResource(R.string.server_down_since, since))
+    }
+    NoticeCard(
+        title = title,
+        body = parts.joinToString(" "),
+        container = Brand.status.warningContainer,
+        actionLabel = stringResource(R.string.server_retry_now),
+        onAction = onRetry,
+        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+    )
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -89,6 +117,8 @@ fun HomeScreen(
     modifier: Modifier = Modifier,
     selectedKey: String? = null,
     showPrimaryBar: Boolean = true,
+    serverOutage: ServerOutage? = null,
+    onRetryServer: () -> Unit = {},
 ) {
     ConnectionHaptics(active?.status)
 
@@ -137,9 +167,14 @@ fun HomeScreen(
                         )
                     }
                 }
+                if (serverOutage != null) {
+                    item(key = "serverOutage") { ServerOutageNotice(serverOutage, onRetryServer) }
+                }
                 item(key = "hero") { ConnectionHero(active, primary, live) }
                 if (connections.isEmpty()) {
-                    item(key = "empty") {
+                    // During an outage the list is empty because the server can't
+                    // be asked, not because nothing was assigned.
+                    if (serverOutage == null) item(key = "empty") {
                         when {
                             managed && settings.loggedIn -> EmptyState(
                                 icon = Icons.Outlined.Dns,

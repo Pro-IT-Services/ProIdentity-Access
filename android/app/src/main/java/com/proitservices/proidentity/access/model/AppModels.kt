@@ -32,6 +32,9 @@ data class StatsInfo(
     val lastHandshakeMillis: Long
 )
 
+/** The management server can't be reached. [httpStatus] is what answered instead, 0 = nothing. */
+data class ServerOutage(val host: String, val sinceMillis: Long, val httpStatus: Int)
+
 data class ManagedSettings(
     val serverUrl: String = "",
     val username: String = "",

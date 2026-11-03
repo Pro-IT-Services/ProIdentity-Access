@@ -29,6 +29,11 @@ type Manager struct {
 	// on disk (database, backups) can bring a tunnel back.
 	pskMu sync.Mutex
 	psks  map[string]string
+
+	// fwMu serialises "read the user's grants, then apply them" so a session
+	// being created can't install rules from grants a concurrent revocation
+	// has already removed (the revocation's resync runs after it).
+	fwMu sync.Mutex
 }
 
 type SessionMetadata struct {
@@ -102,16 +107,10 @@ func (m *Manager) CreateSession(userID, serverID, clientPubKey string, meta Sess
 	}
 	m.syncServerPeers(serverID)
 
-	resources, err := m.userResources(serverID, userID)
+	resources, err := m.applyRules(inst.Server.InterfaceName, assignedIP, serverID, userID)
 	if err != nil {
 		_ = m.deleteSession(sess, "", false)
-		return nil, "", nil, fmt.Errorf("get resources for server %s: %w", serverID, err)
-	}
-	if len(resources) > 0 {
-		if err := m.fw.AddRules(assignedIP, resources); err != nil {
-			_ = m.deleteSession(sess, "", false)
-			return nil, "", nil, fmt.Errorf("add firewall rules for %s: %w", assignedIP, err)
-		}
+		return nil, "", nil, err
 	}
 
 	// Build WireGuard config from server info
@@ -347,16 +346,20 @@ func (m *Manager) deleteSession(sess *model.Session, reason string, emitEvent bo
 		}
 	}
 
-	// Remove firewall rules — derived from user+server, matching session creation.
-	var resources []firewall.Rule
+	// Remove every firewall rule installed for this client address, whatever
+	// grant it came from. Recomputing them from the user's current grants
+	// would miss rules for grants revoked while the session was live.
+	iface := ""
 	if serverID != "" {
-		resources, _ = m.userResources(serverID, sess.UserID)
-	}
-	if len(resources) > 0 {
-		if err := m.fw.RemoveRules(sess.AssignedIP, resources); err != nil {
-			log.Printf("warn: remove fw rules %s: %v", sess.AssignedIP, err)
+		if inst, err := m.registry.Get(serverID); err == nil {
+			iface = inst.Server.InterfaceName
 		}
 	}
+	m.fwMu.Lock()
+	if err := m.fw.RemoveClient(iface, sess.AssignedIP); err != nil {
+		log.Printf("warn: remove fw rules %s: %v", sess.AssignedIP, err)
+	}
+	m.fwMu.Unlock()
 
 	// Release IP back to the server pool
 	if sess.ServerID != nil {
@@ -413,6 +416,88 @@ func (m *Manager) syncServerPeers(serverID string) {
 	}
 }
 
+// applyRules installs the firewall rules for one session from the user's
+// current grants, replacing whatever that client address had before.
+func (m *Manager) applyRules(iface, assignedIP, serverID, userID string) ([]firewall.Rule, error) {
+	m.fwMu.Lock()
+	defer m.fwMu.Unlock()
+	resources, err := m.userResources(serverID, userID)
+	if err != nil {
+		return nil, fmt.Errorf("get resources for server %s: %w", serverID, err)
+	}
+	if err := m.fw.SyncClientRules(iface, assignedIP, resources); err != nil {
+		return nil, fmt.Errorf("firewall rules for %s: %w", assignedIP, err)
+	}
+	return resources, nil
+}
+
+// hasServerAccess reports whether the user may still hold a session on the
+// server: the account is active, the server is active, and the user is a full
+// admin or has direct access to it (the same rule handleCreateSession uses).
+func (m *Manager) hasServerAccess(userID, serverID string) (bool, error) {
+	var n int
+	err := m.db.Get(&n, `
+		SELECT COUNT(*)
+		FROM users u
+		JOIN wg_servers s ON s.id = ? AND s.is_active = 1
+		WHERE u.id = ? AND u.is_active = 1
+		  AND (u.is_admin = 1 OR EXISTS (
+		      SELECT 1 FROM user_server_access usa
+		      WHERE usa.user_id = u.id AND usa.server_id = s.id))`,
+		serverID, userID)
+	return n > 0, err
+}
+
+// CheckAccess ends the session if its user has lost access to its server and
+// reports whether it is still allowed. Called on keepalive, as a backstop to
+// ResyncAll.
+func (m *Manager) CheckAccess(sess *model.Session) (bool, error) {
+	if sess.ServerID == nil {
+		return false, nil
+	}
+	ok, err := m.hasServerAccess(sess.UserID, *sess.ServerID)
+	if err != nil || ok {
+		return ok, err
+	}
+	return false, m.deleteSession(sess, "access_removed", true)
+}
+
+// ResyncAll brings every live session in line with current grants: sessions
+// whose user lost access to the server are ended, and the rest get exactly
+// the firewall rules their grants allow now. Call it after any admin change
+// that can narrow access (bundles, resources, server or role assignments).
+func (m *Manager) ResyncAll() {
+	var sessions []model.Session
+	if err := m.db.Select(&sessions, "SELECT * FROM sessions"); err != nil {
+		log.Printf("warn: resync sessions: %v", err)
+		return
+	}
+	for _, s := range sessions {
+		s := s
+		if s.ServerID == nil {
+			continue
+		}
+		ok, err := m.hasServerAccess(s.UserID, *s.ServerID)
+		if err != nil {
+			log.Printf("warn: resync access check session %s: %v", s.ID, err)
+			continue
+		}
+		if !ok {
+			if err := m.deleteSession(&s, "access_removed", true); err != nil {
+				log.Printf("warn: resync end session %s: %v", s.ID, err)
+			}
+			continue
+		}
+		inst, err := m.registry.Get(*s.ServerID)
+		if err != nil {
+			continue
+		}
+		if _, err := m.applyRules(inst.Server.InterfaceName, s.AssignedIP, *s.ServerID, s.UserID); err != nil {
+			log.Printf("warn: resync rules session %s: %v", s.ID, err)
+		}
+	}
+}
+
 // resourceRow is a lightweight DB row for building firewall rules.
 type resourceRow struct {
 	IPAddress string  `db:"ip_address"`
@@ -422,7 +507,9 @@ type resourceRow struct {
 }
 
 // userResources returns firewall.Rule entries for resources this user can reach
-// on the given server. Path: user_bundle_access -> bundle -> resource.
+// on the given server. Path: user_bundle_access -> bundle -> resource, limited
+// to bundles still allowed on the server (server_bundle_access), so detaching
+// a bundle from a server revokes it even if per-user rows remain.
 func (m *Manager) userResources(serverID, userID string) ([]firewall.Rule, error) {
 	var rows []resourceRow
 	err := m.db.Select(&rows, `
@@ -430,6 +517,7 @@ func (m *Manager) userResources(serverID, userID string) ([]firewall.Rule, error
 		FROM resources r
 		JOIN resource_group_members rgm ON rgm.resource_id = r.id
 		JOIN user_bundle_access uba ON uba.bundle_id = rgm.resource_group_id
+		JOIN server_bundle_access sba ON sba.server_id = uba.server_id AND sba.bundle_id = uba.bundle_id
 		WHERE uba.server_id = ? AND uba.user_id = ?`, serverID, userID)
 	if err != nil {
 		return nil, err

@@ -2,10 +2,11 @@ package api
 
 import (
 	"encoding/base64"
+	"fmt"
 	"net/http"
+	"time"
 
 	"github.com/go-chi/chi/v5"
-	"proidentity/internal/auth"
 	"proidentity/internal/session"
 )
 
@@ -71,6 +72,13 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	}
 	if totpEnabled {
 		pushEnabled := s.pushAuthEnabled()
+		// Wrong codes here lock this account's 2FA attempts for a while, so
+		// this endpoint is no side door for guessing codes.
+		if lockedUntil, locked := loginLocked(secondFactorKey(claims.UserID)); locked {
+			w.Header().Set("Retry-After", fmt.Sprintf("%.0f", time.Until(lockedUntil).Seconds()))
+			jsonError(w, http.StatusTooManyRequests, "too many failed attempts")
+			return
+		}
 
 		if req.TOTPCode == "" && req.PushAuthID == "" {
 			jsonOK(w, map[string]any{"require_totp": true, "push_auth_enabled": pushEnabled})
@@ -79,16 +87,18 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 
 		if req.PushAuthID != "" {
 			pc := s.pushAuthClient()
-			if pc == nil {
+			if pc == nil || !pushEnabled {
 				jsonError(w, http.StatusInternalServerError, "push auth not configured")
 				return
 			}
 			if err := verifyBoundPushAuth(pc, req.PushAuthID, claims.UserID, "session"); err != nil {
+				recordLoginFailure(secondFactorKey(claims.UserID))
 				jsonError(w, http.StatusUnauthorized, "push auth not approved")
 				return
 			}
 		} else if req.TOTPCode != "" {
-			if totpSecret == nil || !auth.ValidateTOTP(*totpSecret, req.TOTPCode) {
+			if !checkTOTP(claims.UserID, "session", totpSecret, req.TOTPCode) {
+				recordLoginFailure(secondFactorKey(claims.UserID))
 				jsonError(w, http.StatusUnauthorized, "invalid 2FA code")
 				return
 			}
@@ -129,6 +139,14 @@ func (s *Server) handleKeepalive(w http.ResponseWriter, r *http.Request) {
 	// Verify session belongs to this user
 	sess, err := s.sessions.GetSession(id)
 	if err != nil || sess.UserID != claims.UserID {
+		jsonError(w, http.StatusNotFound, "session not found")
+		return
+	}
+	// A session whose user lost access to the server ends here at the latest.
+	if ok, err := s.sessions.CheckAccess(sess); err != nil {
+		jsonError(w, http.StatusInternalServerError, "access check failed")
+		return
+	} else if !ok {
 		jsonError(w, http.StatusNotFound, "session not found")
 		return
 	}

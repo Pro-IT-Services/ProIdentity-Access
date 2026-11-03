@@ -59,7 +59,17 @@ func (a *App) ManagedListWireGuardProfiles() ([]WGProfileView, error) {
 		if handled := a.handleManagedAuthError(err); handled != nil {
 			return nil, handled
 		}
-		return nil, err
+		if !managed.IsUnavailable(err) {
+			return nil, err
+		}
+		// The server being away doesn't mean the profiles are gone.
+		a.mMu.Lock()
+		profiles = a.mLastWGP
+		a.mMu.Unlock()
+	} else {
+		a.mMu.Lock()
+		a.mLastWGP = profiles
+		a.mMu.Unlock()
 	}
 	for _, p := range profiles {
 		views = append(views, WGProfileView{
@@ -84,6 +94,11 @@ func wgpInUseText(h managed.WGProfileHolder) string {
 
 // connectWGProfile claims the profile on the server and brings it up.
 func (a *App) connectWGProfile(key string) error {
+	done, err := a.beginConnect(key)
+	if err != nil {
+		return err
+	}
+	defer done()
 	id := strings.TrimPrefix(key, wgpPrefix)
 	a.mMu.Lock()
 	mc := a.mClient
@@ -102,7 +117,7 @@ func (a *App) connectWGProfile(key string) error {
 		if handled := a.handleManagedAuthError(err); handled != nil {
 			return handled
 		}
-		return err
+		return a.serverErr(err)
 	}
 
 	tunnel, err := a.client.ImportEphemeralTunnel(name, withPersistentKeepalive(config))

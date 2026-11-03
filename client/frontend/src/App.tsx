@@ -4,11 +4,13 @@ import { useManagedStore } from './stores/useManagedStore'
 import { useSetupStore } from './stores/useSetupStore'
 import { useTrafficHistory } from './stores/useTrafficHistory'
 import { useUpdateStore } from './stores/useUpdateStore'
+import { useServerStatusStore } from './stores/useServerStatusStore'
 import { useOpenVPNStore, openvpnAsTunnel, isOpenVPNTunnel, isLive, OVPN_PREFIX, ovpnErrorText } from './stores/useOpenVPNStore'
 import { Topbar } from './components/Topbar'
 import { MissionControl } from './components/mission/MissionControl'
 import { ConnectionsList } from './components/ConnectionsList'
 import { ActiveConnections } from './components/ActiveConnections'
+import { ServerStatusBanner } from './components/ServerStatusBanner'
 import { ConfigDisclosure } from './components/ConfigDisclosure'
 import { ImportSheet } from './components/ImportSheet'
 import { LoginSheet } from './components/LoginSheet'
@@ -31,7 +33,7 @@ import {
   placeTrayWindow,
 } from './wailsbridge'
 import type { ServerInfo, StatsInfo, TunnelInfo } from './types'
-import type { OpenVPNStatus, UpdateState } from './wailsbridge'
+import type { OpenVPNStatus, UpdateState, ServerReachability } from './wailsbridge'
 import {
   ScreenGetAll,
   WindowCenter,
@@ -46,7 +48,11 @@ import {
 } from '../wailsjs/runtime/runtime'
 
 const LAST_SERVER_KEY = 'proidentity:lastServerId'
-const CONNECT_TIMEOUT_MS = 15_000
+// Longer than the slowest connect the app itself allows (a session request, then
+// up to 25 s trying the server's addresses, see connectCandidatesTimeout in
+// app.go). Giving up sooner would report "not connected" while the tunnel is
+// still coming up behind the message.
+const CONNECT_TIMEOUT_MS = 45_000
 
 /** Rejects with a "Connect: timed out" error if p takes longer than ms. */
 function withConnectTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
@@ -109,6 +115,7 @@ export default function App() {
   const pushSample = useTrafficHistory(s => s.pushSample)
   const resetHistory = useTrafficHistory(s => s.reset)
   const ovpnSessions = useOpenVPNStore(s => s.sessions)
+  const applyServerStatus = useServerStatusStore(s => s.apply)
 
   const [showImport, setShowImport]       = useState(false)
   const [showConns, setShowConns]         = useState(false)
@@ -155,6 +162,7 @@ export default function App() {
     refresh()
     loadSettings()
     useOpenVPNStore.getState().load()
+    useServerStatusStore.getState().load()
     const t = setInterval(refresh, 5000)
     return () => clearInterval(t)
   }, [])
@@ -275,6 +283,14 @@ export default function App() {
     })
     rt.EventsOn('servers.changed', () => {
       if (useManagedStore.getState().settings.logged_in) loadServers()
+    })
+    rt.EventsOn('server.status', (...args: unknown[]) => {
+      const st = args[0] as ServerReachability
+      if (!st) return
+      if (applyServerStatus(st)) {
+        toast(t('server.restored', { host: st.host }), 'success', 5_000)
+        if (useManagedStore.getState().settings.logged_in) loadServers()
+      }
     })
     rt.EventsOn('session.revoked', () => {
       toast(t('app.sessionRevoked'), 'revoked', 10_000)
@@ -620,6 +636,8 @@ export default function App() {
         onOpenConfig={() => setShowConfig(true)}
         configEnabled={!!focusedTunnel && !isSynth(focusedTunnel) && !isOpenVPNTunnel(focusedTunnel) && !focusedTunnel.id.startsWith('wgp:')}
       />
+
+      <ServerStatusBanner className="mx-4 mt-3 flex-shrink-0" />
 
       <main className="relative flex-1 overflow-hidden flex">
         <ErrorBoundary>

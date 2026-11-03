@@ -13,7 +13,9 @@ import (
 )
 
 var (
-	ifaceRe = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_.-]{0,14}$`)
+	// The firewall hooks VPN traffic by the "wg+" interface wildcard, so a
+	// server on any other name would forward and accept traffic unfiltered.
+	ifaceRe = regexp.MustCompile(`^wg[A-Za-z0-9_.-]{0,13}$`)
 	labelRe = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$`)
 )
 
@@ -43,7 +45,7 @@ func hasControl(value string) bool {
 func validateInterfaceName(value string) (string, error) {
 	value = strings.TrimSpace(value)
 	if !ifaceRe.MatchString(value) {
-		return "", fmt.Errorf("interface_name must be 1-15 chars and contain only letters, numbers, dot, underscore, or dash")
+		return "", fmt.Errorf("interface_name must start with \"wg\", be at most 15 chars, and contain only letters, numbers, dot, underscore, or dash")
 	}
 	return value, nil
 }

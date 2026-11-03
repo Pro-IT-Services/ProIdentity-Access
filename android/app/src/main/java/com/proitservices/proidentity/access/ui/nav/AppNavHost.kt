@@ -115,6 +115,12 @@ fun AppNavHost(
     LaunchedEffect(managedState.error) {
         managedState.error?.let { snackbar.showSnackbar(it); managedVm.clearError() }
     }
+    // Back from an outage: reload what the server holds for the list.
+    var wasOutage by remember { mutableStateOf(false) }
+    LaunchedEffect(managedState.serverOutage != null) {
+        if (wasOutage && managedState.serverOutage == null) tunnelVm.refresh()
+        wasOutage = managedState.serverOutage != null
+    }
     val pendingDelete = tunnelState.deletePendingId
     val pendingName = remember(pendingDelete) { tunnelState.tunnels.find { it.id == pendingDelete }?.name }
     val deletedMessage = if (pendingName != null) stringResource(R.string.snackbar_deleted, pendingName)
@@ -158,6 +164,7 @@ fun AppNavHost(
                             onImport = { showImport = true }, onSettings = { nav.navigate(SETTINGS) },
                             onSignIn = onSignIn, selectedKey = selected?.key, showPrimaryBar = false,
                             modifier = Modifier.weight(0.46f),
+                            serverOutage = managedState.serverOutage, onRetryServer = managedVm::checkServerNow,
                         )
                         VerticalDivider()
                         Box(Modifier.weight(0.54f).fillMaxHeight()) {
@@ -191,6 +198,7 @@ fun AppNavHost(
                         onConnect = connect, onDisconnect = disconnect,
                         onImport = { showImport = true }, onSettings = { nav.navigate(SETTINGS) },
                         onSignIn = onSignIn,
+                        serverOutage = managedState.serverOutage, onRetryServer = managedVm::checkServerNow,
                     )
                 }
             }

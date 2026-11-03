@@ -58,6 +58,10 @@ export function ManagedActiveServers() {
   return window['go']['main']['App']['ManagedActiveServers']();
 }
 
+export function ManagedCheckServerNow() {
+  return window['go']['main']['App']['ManagedCheckServerNow']();
+}
+
 export function ManagedCheckSetup() {
   return window['go']['main']['App']['ManagedCheckSetup']();
 }
@@ -144,6 +148,10 @@ export function ManagedRegisterDevice(arg1, arg2) {
 
 export function ManagedSaveServerURL(arg1) {
   return window['go']['main']['App']['ManagedSaveServerURL'](arg1);
+}
+
+export function ManagedServerStatus() {
+  return window['go']['main']['App']['ManagedServerStatus']();
 }
 
 export function ManagedSetMode(arg1) {

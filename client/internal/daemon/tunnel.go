@@ -32,13 +32,51 @@ type Tunnel struct {
 	// removed when their session ends (see ephemeral.go).
 	Ephemeral bool
 
+	// opMu is held for the whole of Start and Stop, which take seconds. mu only
+	// guards the fields below, so status queries never wait for those steps.
+	opMu sync.Mutex
+
 	mu      sync.RWMutex
 	created time.Time
 	upSince time.Time
 	status  ipc.TunnelStatus
 	errMsg  string
-	dev     *device.Device
-	tdev    tun.Device
+	wanted  bool // should be up: set by RequestUp, cleared by Stop
+	res     tunnelResources
+	onDown  func()
+}
+
+// tunnelResources is what a running tunnel holds on the system.
+type tunnelResources struct {
+	dev    *device.Device
+	tdev   tun.Device
+	ifName string
+	routes bool // routes were added and have to be removed
+}
+
+// sys is what Start and Stop need from the operating system. Tests replace it.
+var sys = struct {
+	createTUN           func(name string, mtu int) (tun.Device, error)
+	newBind             func() conn.Bind
+	addressOwner        func(ip, self string) string
+	assignAddresses     func(iface string, addresses []string) error
+	addRoutes           func(iface string, cidrs []string, gateway string) error
+	removeRoutes        func(iface string, cidrs []string, gateway string) error
+	addEndpointRoute    func(host string)
+	removeEndpointRoute func(host string)
+	setDNS              func(iface string, servers []string) error
+	clearInterface      func(iface string)
+}{
+	createTUN:           func(name string, mtu int) (tun.Device, error) { return tun.CreateTUN(name, mtu) },
+	newBind:             conn.NewDefaultBind,
+	addressOwner:        addressOwner,
+	assignAddresses:     assignAddresses,
+	addRoutes:           addRoutes,
+	removeRoutes:        removeRoutes,
+	addEndpointRoute:    addEndpointRoute,
+	removeEndpointRoute: removeEndpointRoute,
+	setDNS:              setDNS,
+	clearInterface:      clearInterface,
 }
 
 // NewTunnel creates a Tunnel for the given configuration.
@@ -97,16 +135,64 @@ func (t *Tunnel) Info() ipc.TunnelInfo {
 	}
 }
 
-// Start brings up the WireGuard tunnel.
-func (t *Tunnel) Start() error {
+// RequestUp records that the tunnel should come up. The manager calls it before
+// starting Start in the background, so a Stop that arrives first still wins.
+func (t *Tunnel) RequestUp() {
 	t.mu.Lock()
-	if t.status == ipc.StatusConnected || t.status == ipc.StatusConnecting {
+	t.wanted = true
+	t.mu.Unlock()
+}
+
+func (t *Tunnel) stillWanted() bool {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.wanted
+}
+
+// setOnDown sets what to call when the device dies without being asked to.
+func (t *Tunnel) setOnDown(f func()) {
+	t.mu.Lock()
+	t.onDown = f
+	t.mu.Unlock()
+}
+
+// Start brings up the WireGuard tunnel. It does nothing unless RequestUp was
+// called and no Stop came after it.
+//
+// Bringing a tunnel up takes seconds (adapter, addresses, routes, DNS), and opMu
+// keeps Stop out for all of it. Without that, a Stop during those seconds found
+// nothing to tear down and reported the tunnel as disconnected, and Start then
+// finished: a live adapter holding the session's address and routes that nothing
+// knew about, which also blocked the next connection from using that address.
+func (t *Tunnel) Start() error {
+	t.opMu.Lock()
+	defer t.opMu.Unlock()
+
+	t.mu.Lock()
+	if !t.wanted || t.status == ipc.StatusConnected {
 		t.mu.Unlock()
 		return nil
 	}
 	t.status = ipc.StatusConnecting
 	t.errMsg = ""
 	t.mu.Unlock()
+
+	var res tunnelResources
+	// fail undoes what was done so far and reports err.
+	fail := func(err error) error {
+		t.release(res)
+		return t.setError(err)
+	}
+	// cancelled undoes what was done so far if a Stop is waiting. Checking after
+	// each slow step keeps that Stop's wait short.
+	cancelled := func() bool {
+		if t.stillWanted() {
+			return false
+		}
+		t.release(res)
+		t.setDisconnected()
+		return true
+	}
 
 	tunName := sanitizeName(t.Config.Name)
 	// macOS requires utun[0-9]+ interface names; pick the next free one.
@@ -118,44 +204,53 @@ func (t *Tunnel) Start() error {
 		mtu = 1420
 	}
 	resolveTunnelPeerEndpoints(t.Config)
+	if cancelled() {
+		return nil
+	}
 
 	// 1. Create platform TUN device
-	tdev, err := tun.CreateTUN(tunName, mtu)
+	tdev, err := sys.createTUN(tunName, mtu)
 	if err != nil {
-		return t.setError(fmt.Errorf("create TUN %q: %w", tunName, err))
+		return fail(fmt.Errorf("create TUN %q: %w", tunName, err))
+	}
+	res.tdev = tdev
+	// Get the real interface name assigned by the OS (may differ from requested)
+	res.ifName = tunName
+	if name, err := tdev.Name(); err == nil {
+		res.ifName = name
+	}
+	if cancelled() {
+		return nil
 	}
 
 	// 2. Create WireGuard device
 	logger := device.NewLogger(device.LogLevelError, fmt.Sprintf("[%s] ", t.Config.Name))
-	dev := device.NewDevice(tdev, conn.NewDefaultBind(), logger)
+	res.dev = device.NewDevice(tdev, sys.newBind(), logger)
 
 	// 3. Configure via UAPI
 	uapiCfg := t.Config.GenerateUAPI()
-	if err := dev.IpcSetOperation(strings.NewReader(uapiCfg)); err != nil {
-		dev.Close()
-		tdev.Close()
-		return t.setError(fmt.Errorf("configure WireGuard: %w", err))
+	if err := res.dev.IpcSetOperation(strings.NewReader(uapiCfg)); err != nil {
+		return fail(fmt.Errorf("configure WireGuard: %w", err))
 	}
 
 	// 4. Bring up
-	if err := dev.Up(); err != nil {
-		dev.Close()
-		tdev.Close()
-		return t.setError(fmt.Errorf("device up: %w", err))
+	if err := res.dev.Up(); err != nil {
+		return fail(fmt.Errorf("device up: %w", err))
 	}
 
-	// Get the real interface name assigned by the OS (may differ from requested)
-	realName, err := tdev.Name()
-	if err != nil {
-		realName = tunName
+	// 5. Assign IP addresses on the interface. Windows only says "the object
+	// already exists" when another adapter has the address, so name it first.
+	for _, addr := range t.Config.Interface.Addresses {
+		ip := localIP([]string{addr})
+		if owner := sys.addressOwner(ip, res.ifName); owner != "" {
+			return fail(fmt.Errorf("address %s is already used by network adapter %q on this computer; disconnect that connection first", ip, owner))
+		}
 	}
-
-	// 5. Assign IP addresses on the interface
-	if err := assignAddresses(realName, t.Config.Interface.Addresses); err != nil {
-		dev.Down()
-		dev.Close()
-		tdev.Close()
-		return t.setError(fmt.Errorf("assign addresses: %w", err))
+	if err := sys.assignAddresses(res.ifName, t.Config.Interface.Addresses); err != nil {
+		return fail(fmt.Errorf("assign addresses: %w", err))
+	}
+	if cancelled() {
+		return nil
 	}
 
 	// Derive local WireGuard IP for use as route gateway (Windows needs this)
@@ -163,99 +258,133 @@ func (t *Tunnel) Start() error {
 
 	// 6a. For full-tunnel mode, protect peer endpoints so their UDP traffic
 	//     still uses the real network (prevents routing loop on Windows).
+	res.routes = true
 	allowedIPs := t.Config.AllPeerAllowedIPs()
 	if hasFullTunnel(allowedIPs) {
 		for _, peer := range t.Config.Peers {
 			if host := endpointHost(peer.Endpoint); host != "" {
-				addEndpointRoute(host)
+				sys.addEndpointRoute(host)
 			}
 		}
 	}
 
 	// 6b. Add routes for all peer AllowedIPs
-	if err := addRoutes(realName, allowedIPs, gateway); err != nil {
+	if err := sys.addRoutes(res.ifName, allowedIPs, gateway); err != nil {
 		log.Printf("warn: add routes for %s: %v", t.Config.Name, err)
 	}
 
 	// 7. Set DNS
 	if len(t.Config.Interface.DNS) > 0 {
-		if err := setDNS(realName, t.Config.Interface.DNS); err != nil {
+		if err := sys.setDNS(res.ifName, t.Config.Interface.DNS); err != nil {
 			log.Printf("warn: set DNS for %s: %v", t.Config.Name, err)
 		}
 	}
 
 	t.mu.Lock()
-	t.dev = dev
-	t.tdev = tdev
+	if !t.wanted {
+		t.mu.Unlock()
+		t.release(res)
+		t.setDisconnected()
+		return nil
+	}
+	t.res = res
 	t.status = ipc.StatusConnected
 	t.upSince = time.Now()
 	t.mu.Unlock()
 
 	// Watch for device errors
+	dev := res.dev
 	go func() {
 		<-dev.Wait()
-		t.mu.Lock()
-		if t.status == ipc.StatusConnected {
-			t.status = ipc.StatusDisconnected
-		}
-		t.mu.Unlock()
+		t.deviceClosed(dev)
 	}()
 
 	return nil
 }
 
-// Stop tears down the WireGuard tunnel.
+// deviceClosed runs when a device has closed. Stop forgets the device before
+// closing it, so one that is still current died on its own (for example the
+// adapter went away). Its routes and addresses would otherwise stay behind.
+func (t *Tunnel) deviceClosed(dev *device.Device) {
+	t.mu.RLock()
+	current := t.res.dev == dev
+	onDown := t.onDown
+	t.mu.RUnlock()
+	if !current {
+		return
+	}
+	log.Printf("tunnel %s: device closed unexpectedly, cleaning up", t.Config.Name)
+	_ = t.Stop()
+	if onDown != nil {
+		onDown()
+	}
+}
+
+// Stop tears down the WireGuard tunnel. If Start is still running it waits for
+// it, so when Stop returns nothing of the tunnel is left on the system.
 func (t *Tunnel) Stop() error {
 	t.mu.Lock()
-	defer t.mu.Unlock()
+	t.wanted = false
+	t.mu.Unlock()
 
-	if t.status == ipc.StatusDisconnected {
+	t.opMu.Lock()
+	defer t.opMu.Unlock()
+
+	t.mu.Lock()
+	res := t.res
+	t.res = tunnelResources{}
+	idle := t.status == ipc.StatusDisconnected && res.dev == nil && res.tdev == nil
+	t.mu.Unlock()
+	if idle {
 		return nil
 	}
 
-	realName := sanitizeName(t.Config.Name)
-	if t.tdev != nil {
-		name, err := t.tdev.Name()
-		if err == nil {
-			realName = name
-		}
-	}
+	// The status stays as it was until the routes are really gone.
+	t.release(res)
+	t.setDisconnected()
+	return nil
+}
 
-	// Remove routes
-	allowedIPs := t.Config.AllPeerAllowedIPs()
-	gateway := localIP(t.Config.Interface.Addresses)
-	_ = removeRoutes(realName, allowedIPs, gateway)
+// release undoes the system changes recorded in res.
+func (t *Tunnel) release(res tunnelResources) {
+	if res.routes {
+		// Remove routes
+		allowedIPs := t.Config.AllPeerAllowedIPs()
+		gateway := localIP(t.Config.Interface.Addresses)
+		_ = sys.removeRoutes(res.ifName, allowedIPs, gateway)
 
-	// Remove endpoint protection routes (only relevant for full-tunnel)
-	if hasFullTunnel(allowedIPs) {
-		for _, peer := range t.Config.Peers {
-			if host := endpointHost(peer.Endpoint); host != "" {
-				removeEndpointRoute(host)
+		// Remove endpoint protection routes (only relevant for full-tunnel)
+		if hasFullTunnel(allowedIPs) {
+			for _, peer := range t.Config.Peers {
+				if host := endpointHost(peer.Endpoint); host != "" {
+					sys.removeEndpointRoute(host)
+				}
 			}
 		}
 	}
-
-	if t.dev != nil {
-		t.dev.Down()
-		t.dev.Close()
-		t.dev = nil
+	if res.dev != nil {
+		res.dev.Down()
+		res.dev.Close()
 	}
-	if t.tdev != nil {
-		t.tdev.Close()
-		t.tdev = nil
+	if res.tdev != nil {
+		res.tdev.Close()
 	}
-
 	// Clean up any lingering DNS/interface state (e.g. scutil DNS on macOS).
-	clearInterface(realName)
+	if res.ifName != "" {
+		sys.clearInterface(res.ifName)
+	}
+}
 
+func (t *Tunnel) setDisconnected() {
+	t.mu.Lock()
 	t.status = ipc.StatusDisconnected
-	return nil
+	t.mu.Unlock()
 }
 
 // Stats reads current byte counts and last handshake time from the device.
 func (t *Tunnel) Stats() (TunnelStats, error) {
 	t.mu.RLock()
-	dev := t.dev
+	dev := t.res.dev
 	t.mu.RUnlock()
 
 	if dev == nil {
@@ -276,6 +405,34 @@ func (t *Tunnel) setError(err error) error {
 	t.errMsg = err.Error()
 	t.mu.Unlock()
 	return err
+}
+
+// addressOwner returns the name of another network interface that already holds
+// ip, or "" if none does.
+func addressOwner(ip, self string) string {
+	want := net.ParseIP(ip)
+	if want == nil {
+		return ""
+	}
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return ""
+	}
+	for _, iface := range ifaces {
+		if iface.Name == self {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			if n, ok := a.(*net.IPNet); ok && n.IP.Equal(want) {
+				return iface.Name
+			}
+		}
+	}
+	return ""
 }
 
 // localIP extracts the bare IP from the first address CIDR (e.g. "10.8.0.5/32" → "10.8.0.5").

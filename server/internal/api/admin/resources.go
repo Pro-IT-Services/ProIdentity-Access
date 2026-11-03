@@ -212,6 +212,9 @@ func (h *ResourceGroupHandler) Update(w http.ResponseWriter, r *http.Request) {
 func (h *ResourceGroupHandler) Delete(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	h.DB.Exec("DELETE FROM resource_groups WHERE id=?", id)
+	// These two tables have no foreign key to resource_groups.
+	h.DB.Exec("DELETE FROM user_bundle_access WHERE bundle_id=?", id)
+	h.DB.Exec("DELETE FROM server_bundle_access WHERE bundle_id=?", id)
 	jsonOK(w, map[string]bool{"ok": true})
 }
 
@@ -279,5 +282,7 @@ func (h *ResourceGroupHandler) DetachServer(w http.ResponseWriter, r *http.Reque
 	rgID := chi.URLParam(r, "id")
 	sID := chi.URLParam(r, "sid")
 	h.DB.Exec("DELETE FROM server_bundle_access WHERE server_id=? AND bundle_id=?", sID, rgID)
+	// A bundle no longer allowed on the server can't stay assigned on it.
+	h.DB.Exec("DELETE FROM user_bundle_access WHERE server_id=? AND bundle_id=?", sID, rgID)
 	jsonOK(w, map[string]bool{"ok": true})
 }

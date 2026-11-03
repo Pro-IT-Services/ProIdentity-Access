@@ -3,6 +3,7 @@ import type { ReactNode } from 'react'
 import type { TunnelInfo, StatsInfo, ManagedSettings } from '../../types'
 import type { ThroughputSample } from '../../stores/useTrafficHistory'
 import { Sparkline } from '../ui/Sparkline'
+import { ServerStatusBanner } from '../ServerStatusBanner'
 import { formatBytes, formatHandshake } from '../../lib/format'
 import { cn } from '../../lib/cn'
 import { t } from '../../i18n'
@@ -102,6 +103,7 @@ export function TrayMiniDashboard({
           </div>
 
           <div className="flex-1 overflow-hidden px-5 py-4">
+              <ServerStatusBanner compact className="mb-3" />
               <div className="mb-4 flex items-center justify-between gap-3">
                 <div className="min-w-0">
                   <h1 className="truncate text-base font-semibold">{title}</h1>

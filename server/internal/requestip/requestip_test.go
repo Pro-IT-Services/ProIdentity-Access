@@ -36,6 +36,7 @@ func TestClientIPUsesRightmostUntrustedForwardedFor(t *testing.T) {
 func TestClientIPUsesForwardedHeader(t *testing.T) {
 	t.Setenv("PROIDENTITY_TRUSTED_PROXIES", "127.0.0.1")
 	t.Setenv("PROIDENTITY_TRUST_LOOPBACK_PROXY", "")
+	t.Setenv("PROIDENTITY_TRUST_FORWARDED_HEADER", "1")
 
 	r := httptest.NewRequest("GET", "/", nil)
 	r.RemoteAddr = "127.0.0.1:44321"
@@ -58,5 +59,22 @@ func TestClientIPFallsBackToRealIPWhenForwardedForDisabled(t *testing.T) {
 
 	if got := ClientIP(r); got != "203.0.113.9" {
 		t.Fatalf("ClientIP = %q, want X-Real-IP fallback", got)
+	}
+}
+
+// C11: a client-sent Forwarded header that the proxy passes through must not
+// override the X-Forwarded-For address the proxy appended.
+func TestClientIPIgnoresForwardedHeaderByDefault(t *testing.T) {
+	t.Setenv("PROIDENTITY_TRUSTED_PROXIES", "127.0.0.1")
+	t.Setenv("PROIDENTITY_TRUST_LOOPBACK_PROXY", "")
+	t.Setenv("PROIDENTITY_TRUST_FORWARDED_HEADER", "")
+
+	r := httptest.NewRequest("GET", "/", nil)
+	r.RemoteAddr = "127.0.0.1:44321"
+	r.Header.Set("Forwarded", `for=203.0.113.9`)
+	r.Header.Set("X-Forwarded-For", "198.51.100.44")
+
+	if got := ClientIP(r); got != "198.51.100.44" {
+		t.Fatalf("ClientIP = %q, want the X-Forwarded-For address", got)
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 
 	"wg-client/internal/ipc"
+	"wg-client/internal/managed"
 	"wg-client/internal/secretstore"
 )
 
@@ -120,18 +121,26 @@ func (a *App) ManagedListOpenVPNProfiles() ([]OpenVPNProfileView, error) {
 	mc := a.mClient
 	a.mMu.Unlock()
 	if mc != nil {
-		if profs, err := mc.ListOpenVPNProfiles(); err == nil {
-			for _, p := range profs {
-				views = append(views, OpenVPNProfileView{
-					ID: p.ID, Name: p.Name, Source: "assigned", AutofillName: autofillName(p.AutofillName, p.Name),
-					RequiresTOTP: p.RequiresTOTP, AuthUserPass: p.AuthUserPass,
-					DevType: p.DevType, AllowCustomIP: p.AllowCustomIP, CustomIP: p.CustomIP,
-					RememberedUser: rememberedUser(p.ID), HasSavedPassword: hasSecret(ovpnPwKey(p.ID)),
-					HasSavedPassphrase: hasSecret(ovpnKeyPassKey(p.ID)),
-				})
-			}
-		} else {
+		profs, err := mc.ListOpenVPNProfiles()
+		a.mMu.Lock()
+		switch {
+		case err == nil:
+			a.mLastOVPN = profs
+		case managed.IsUnavailable(err):
+			profs = a.mLastOVPN // the server being away doesn't mean they're gone
+		}
+		a.mMu.Unlock()
+		if err != nil && !managed.IsUnavailable(err) {
 			_ = a.handleManagedAuthError(err) // fall through to local profiles
+		}
+		for _, p := range profs {
+			views = append(views, OpenVPNProfileView{
+				ID: p.ID, Name: p.Name, Source: "assigned", AutofillName: autofillName(p.AutofillName, p.Name),
+				RequiresTOTP: p.RequiresTOTP, AuthUserPass: p.AuthUserPass,
+				DevType: p.DevType, AllowCustomIP: p.AllowCustomIP, CustomIP: p.CustomIP,
+				RememberedUser: rememberedUser(p.ID), HasSavedPassword: hasSecret(ovpnPwKey(p.ID)),
+				HasSavedPassphrase: hasSecret(ovpnKeyPassKey(p.ID)),
+			})
 		}
 	}
 
@@ -185,7 +194,7 @@ func (a *App) ManagedConnectOpenVPN(id, source, username, password, totp, custom
 			if handled := a.handleManagedAuthError(err); handled != nil {
 				return nil, handled
 			}
-			return nil, err
+			return nil, a.serverErr(err)
 		}
 		cfg, name, devType, requiresTOTP = pc.Config, pc.Name, pc.DevType, pc.RequiresTOTP
 		if customIP == "" {
@@ -230,11 +239,11 @@ func (a *App) ManagedConnectOpenVPN(id, source, username, password, totp, custom
 		return nil, err
 	}
 	return a.client.ConnectOpenVPN(ipc.OpenVPNConnectParams{
-		ID:       source + ":" + id,
-		Name:     name,
-		Config:   cfg,
-		DevType:  devType,
-		CustomIP: customIP,
+		ID:            source + ":" + id,
+		Name:          name,
+		Config:        cfg,
+		DevType:       devType,
+		CustomIP:      customIP,
 		Username:      username,
 		Password:      finalPassword,
 		KeyPassphrase: passphrase,

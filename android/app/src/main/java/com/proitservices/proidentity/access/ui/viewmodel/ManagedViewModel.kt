@@ -7,18 +7,23 @@ import androidx.lifecycle.viewModelScope
 import com.proitservices.proidentity.access.R
 import com.proitservices.proidentity.access.WgVpnService
 import com.proitservices.proidentity.access.bridge.AppSettings
+import com.proitservices.proidentity.access.bridge.ApiException
 import com.proitservices.proidentity.access.bridge.AuthInvalidException
 import com.proitservices.proidentity.access.bridge.DeviceCrypto
 import com.proitservices.proidentity.access.bridge.DeviceRevokedException
 import com.proitservices.proidentity.access.bridge.EndpointCandidate
 import com.proitservices.proidentity.access.bridge.ManagedClient
+import com.proitservices.proidentity.access.bridge.ServerUnavailableException
+import com.proitservices.proidentity.access.bridge.keepaliveEndsSession
 import com.proitservices.proidentity.access.bridge.userMessage
 import com.proitservices.proidentity.access.model.ManagedSettings
+import com.proitservices.proidentity.access.model.ServerOutage
 import com.proitservices.proidentity.access.model.ServerStatus
 import com.proitservices.proidentity.access.model.TunnelInfo
 import com.proitservices.proidentity.access.model.TunnelStatus
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -28,7 +33,10 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import java.net.URI
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 data class ManagedUiState(
     val settings: ManagedSettings = ManagedSettings(),
@@ -41,8 +49,18 @@ data class ManagedUiState(
     val totpTargetServerId: String? = null,
     /** Why a push couldn't be sent, shown inside the approval sheet. */
     val pushError: String? = null,
-    val error: String? = null
+    val error: String? = null,
+    /** Set while the management server can't be reached. */
+    val serverOutage: ServerOutage? = null,
 )
+
+// How often the background check talks to the server. The first failure is
+// confirmed quickly so a real outage shows within seconds, while a single lost
+// request doesn't flash a warning at the user.
+private const val CHECK_EVERY_MS = 10_000L
+private const val CHECK_RETRY_MS = 3_000L
+private const val CHECK_OFFLINE_MS = 5_000L
+private const val SERVER_DOWN_AFTER = 2
 
 class ManagedViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -62,10 +80,17 @@ class ManagedViewModel(application: Application) : AndroidViewModel(application)
     private val _signInRequired = MutableSharedFlow<Unit>()
     val signInRequired = _signInRequired.asSharedFlow()
 
-    // Session tracking
-    private val activeSessions = mutableMapOf<String, String>()   // serverID -> sessionID
-    private val serverTunnelIds = mutableMapOf<String, String>()  // serverID -> tunnelID
-    val tunnelServerIds = mutableMapOf<String, String>()           // tunnelID -> serverID (read by TunnelViewModel)
+    // Session tracking (kept with the tunnels, see WgVpnService)
+    private val activeSessions = WgVpnService.activeSessions
+    private val serverTunnelIds = WgVpnService.serverTunnelIds
+    private val tunnelServerIds = WgVpnService.tunnelServerIds
+
+    /** Servers being connected. A second connect would create a second session for one connection. */
+    private val connectingServers: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    /** Disconnect pressed while connecting: taken down as soon as the connect finishes. */
+    private val cancelledConnects: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+    private val checkNow = Channel<Unit>(Channel.CONFLATED)
 
     private var keepaliveJob: Job? = null
     private var serverPollJob: Job? = null
@@ -90,8 +115,19 @@ class ManagedViewModel(application: Application) : AndroidViewModel(application)
     }
 
     init {
+        forgetSessionsWithoutTunnel()
         loadSettings()
         WgVpnService.stateListeners.add(tunnelStateListener)
+    }
+
+    /** A tunnel can go down while no screen is open; its session is over then too. */
+    private fun forgetSessionsWithoutTunnel() {
+        val service = WgVpnService.instance
+        for ((serverId, tunnelId) in serverTunnelIds.entries.toList()) {
+            if (service == null || !service.isTunnelUp(tunnelId)) {
+                viewModelScope.launch(Dispatchers.IO) { disconnectServerInternal(serverId) }
+            }
+        }
     }
 
     private fun loadSettings() {
@@ -122,6 +158,9 @@ class ManagedViewModel(application: Application) : AndroidViewModel(application)
     fun dismissTotpModal() { _uiState.update { it.copy(showTotpModal = false, totpTargetServerId = null) } }
     fun dismissPushAuth() { _uiState.update { it.copy(showPushAuth = false, pushStatus = "idle", pushError = null, totpTargetServerId = null) } }
     fun clearError() { _uiState.update { it.copy(error = null) } }
+
+    /** "Retry now" on the outage notice. The result shows in [ManagedUiState.serverOutage]. */
+    fun checkServerNow() { checkNow.trySend(Unit) }
 
     /** Called by TunnelViewModel when one of its API calls hits an auth failure. */
     fun onAuthFailure(revoked: Boolean) = endSession(revoked)
@@ -202,6 +241,7 @@ class ManagedViewModel(application: Application) : AndroidViewModel(application)
     fun connectServer(serverId: String, totpCode: String = "", pushAuthID: String = "") {
         val status = _uiState.value.serverStatuses[serverId]
         val serverName = status?.server?.name ?: serverId
+        if (!connectingServers.add(serverId)) return
 
         viewModelScope.launch(Dispatchers.IO) {
             setServerStatus(serverId) { it.copy(connecting = true, error = null) }
@@ -235,7 +275,13 @@ class ManagedViewModel(application: Application) : AndroidViewModel(application)
                 val config = injectPrivateKey(sessionResp.wgConfig, wgPriv)
 
                 val service = WgVpnService.instance ?: throw IllegalStateException(str(R.string.error_vpn_service_not_running))
-                val tunnelId = connectEndpointCandidates(service, serverName, config, sessionResp.endpoints, serverId, str(R.string.error_no_endpoint))
+                val tunnelId = try {
+                    connectEndpointCandidates(service, serverName, config, sessionResp.endpoints, serverId, str(R.string.error_no_endpoint))
+                } catch (e: Exception) {
+                    // No tunnel came up: don't leave the session on the server.
+                    runCatching { client.deleteSession(sessionResp.sessionId) }
+                    throw e
+                }
 
                 activeSessions[serverId] = sessionResp.sessionId
                 serverTunnelIds[serverId] = tunnelId
@@ -252,6 +298,7 @@ class ManagedViewModel(application: Application) : AndroidViewModel(application)
                 )
                 onTunnelAdded?.invoke(tunnel)
                 setServerStatus(serverId) { it.copy(connected = true, tunnelId = tunnelId, connecting = false) }
+                if (cancelledConnects.remove(serverId)) disconnectServerInternal(serverId)
             } catch (e: DeviceRevokedException) {
                 endSession(revoked = true)
             } catch (e: AuthInvalidException) {
@@ -260,6 +307,11 @@ class ManagedViewModel(application: Application) : AndroidViewModel(application)
                 val message = errorText(e)
                 setServerStatus(serverId) { it.copy(connecting = false, error = message) }
                 _uiState.update { it.copy(error = message ?: str(R.string.error_could_not_connect, serverName)) }
+                // Look at the server right away, so the notice appears with the error.
+                if (e is ServerUnavailableException) checkServerNow()
+            } finally {
+                connectingServers.remove(serverId)
+                cancelledConnects.remove(serverId)
             }
         }
     }
@@ -304,6 +356,11 @@ class ManagedViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun disconnectServer(serverId: String) {
+        // Still coming up: there is nothing to take down yet, so do it when it's up.
+        if (serverId in connectingServers) {
+            cancelledConnects.add(serverId)
+            return
+        }
         viewModelScope.launch(Dispatchers.IO) {
             try { disconnectServerInternal(serverId) }
             catch (e: Exception) { _uiState.update { it.copy(error = errorText(e)) } }
@@ -350,32 +407,75 @@ class ManagedViewModel(application: Application) : AndroidViewModel(application)
     private fun startKeepaliveMonitor() {
         stopKeepaliveMonitor()
         keepaliveJob = viewModelScope.launch(Dispatchers.IO) {
+            var fails = 0
             while (isActive) {
-                delay(10_000)
-                // Auth check — detects password change, disabled user, expiry.
-                try {
-                    buildAuthClient().checkAuth()
+                val next = try {
+                    checkServerAndSessions()
+                    fails = 0
+                    CHECK_EVERY_MS
                 } catch (e: DeviceRevokedException) {
                     endSession(revoked = true); return@launch
                 } catch (e: AuthInvalidException) {
                     endSession(revoked = false); return@launch
+                } catch (e: ServerUnavailableException) {
+                    fails++
+                    if (fails < SERVER_DOWN_AFTER) CHECK_RETRY_MS else {
+                        setServerDown(e.status)
+                        CHECK_OFFLINE_MS
+                    }
                 } catch (_: Exception) {
-                    continue // transient network error: keep monitoring
+                    // The server answered, just not with what we asked for.
+                    fails = 0
+                    setServerUp()
+                    CHECK_EVERY_MS
                 }
-                for ((_, sessionId) in activeSessions.entries.toList()) {
-                    try {
-                        buildAuthClient().keepalive(sessionId)
-                    } catch (e: DeviceRevokedException) {
-                        endSession(revoked = true); return@launch
-                    } catch (e: AuthInvalidException) {
-                        endSession(revoked = false); return@launch
-                    } catch (_: Exception) {}
+                withTimeoutOrNull(next) { checkNow.receive() }
+            }
+        }
+    }
+
+    /**
+     * Auth check (detects password change, disabled user, expiry), then keepalives.
+     * While the server can't be reached tunnels stay up: only the server saying a
+     * session no longer exists ends it. If one expires meanwhile, it says so once
+     * it is back.
+     */
+    private fun checkServerAndSessions() {
+        val client = buildAuthClient()
+        client.checkAuth()
+        setServerUp()
+        for ((serverId, sessionId) in activeSessions.entries.toList()) {
+            try {
+                client.keepalive(sessionId)
+            } catch (e: Exception) {
+                if (e is DeviceRevokedException || e is AuthInvalidException) throw e
+                if (keepaliveEndsSession(e)) {
+                    disconnectServerInternal(serverId)
+                    _uiState.update { it.copy(error = str(R.string.session_ended)) }
                 }
             }
         }
     }
 
-    private fun stopKeepaliveMonitor() { keepaliveJob?.cancel(); keepaliveJob = null }
+    private fun setServerDown(httpStatus: Int) {
+        val host = runCatching { URI(appSettings.serverURL.trim()).authority }.getOrNull() ?: appSettings.serverURL
+        _uiState.update {
+            it.copy(serverOutage = ServerOutage(host, it.serverOutage?.sinceMillis ?: System.currentTimeMillis(), httpStatus))
+        }
+    }
+
+    private fun setServerUp() {
+        val outage = _uiState.value.serverOutage ?: return
+        _uiState.update { it.copy(serverOutage = null, error = str(R.string.server_restored, outage.host)) }
+        fetchInfo()
+        fetchServers()
+    }
+
+    private fun stopKeepaliveMonitor() {
+        keepaliveJob?.cancel()
+        keepaliveJob = null
+        _uiState.update { it.copy(serverOutage = null) } // nothing is checking any more
+    }
 
     /**
      * Ends the managed session.

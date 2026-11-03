@@ -203,6 +203,28 @@ export async function managedActiveServers(): Promise<string[]> {
   return await (await App()).ManagedActiveServers() as string[]
 }
 
+/** Whether the management server can be reached. See ManagedServerStatus. */
+export interface ServerReachability {
+  reachable: boolean
+  host: string
+  down_since: number
+  http_status: number
+}
+
+export async function managedServerStatus(): Promise<ServerReachability> {
+  const ok: ServerReachability = { reachable: true, host: '', down_since: 0, http_status: 0 }
+  if (!isWails()) return ok
+  const app = await App() as { ManagedServerStatus?: () => Promise<ServerReachability> }
+  return (await app.ManagedServerStatus?.()) ?? ok
+}
+
+/** Ask for a check now; the result arrives as a server.status event. */
+export async function managedCheckServerNow(): Promise<void> {
+  if (!isWails()) return
+  const app = await App() as { ManagedCheckServerNow?: () => Promise<void> }
+  await app.ManagedCheckServerNow?.()
+}
+
 export async function managedCheckSetup(): Promise<boolean> {
   if (!isWails()) return false
   return await (await App()).ManagedCheckSetup() as boolean

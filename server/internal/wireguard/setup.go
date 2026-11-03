@@ -9,7 +9,19 @@ import (
 	"strings"
 )
 
+// CreateInterface is SetupInterface for a new server: it refuses an interface
+// that already exists, so creating a server can't take over (and on failure
+// tear down) a link that belongs to something else.
+func CreateInterface(iface, subnet string, port int, privateKeyB64 string) error {
+	if _, err := net.InterfaceByName(iface); err == nil {
+		return fmt.Errorf("interface %s already exists", iface)
+	}
+	return SetupInterface(iface, subnet, port, privateKeyB64)
+}
+
 // SetupInterface creates a WireGuard interface, assigns the gateway IP, and brings it up.
+// It reuses an existing interface of that name (used at startup, where the
+// interface may survive from the previous run).
 // subnet is e.g. "10.8.1.0/24" — the gateway (.1) is derived automatically.
 func SetupInterface(iface, subnet string, port int, privateKeyB64 string) error {
 	// Parse subnet to get gateway IP

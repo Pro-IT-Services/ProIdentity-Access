@@ -5,9 +5,11 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/go-chi/chi/v5"
 
+	"proidentity/internal/audit"
 	ovpn "proidentity/internal/openvpn"
 )
 
@@ -200,7 +202,7 @@ func (s *Server) handleAdminUpdateOpenVPNProfile(w http.ResponseWriter, r *http.
 			jsonError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		jsonOK(w, map[string]bool{"ok": true})
+		jsonOK(w, map[string]any{"ok": true, "dev_type": devType, "auth_user_pass": authUserPass})
 		return
 	}
 
@@ -219,6 +221,45 @@ func (s *Server) handleAdminUpdateOpenVPNProfile(w http.ResponseWriter, r *http.
 		return
 	}
 	jsonOK(w, map[string]bool{"ok": true})
+}
+
+// POST /api/v1/admin/openvpn/profiles/{id}/config returns the stored .ovpn text
+// for the config editor. It is a POST so the audit log records who read it:
+// the file can hold private keys and passwords.
+func (s *Server) handleAdminReadOpenVPNConfig(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	var row struct {
+		Name string `db:"name"`
+		Blob []byte `db:"config_encrypted"`
+	}
+	if err := s.db.Get(&row, `SELECT name, config_encrypted FROM openvpn_profiles WHERE id=?`, id); err != nil {
+		jsonError(w, http.StatusNotFound, "profile not found")
+		return
+	}
+	s.writeProfileConfigForEditing(w, r, "openvpn.config.read", "openvpn_profile", id, row.Name, row.Blob)
+}
+
+// writeProfileConfigForEditing decrypts a stored profile, tags the request in
+// the audit log and returns the text. A file that isn't valid UTF-8 is refused:
+// JSON would silently replace the bad bytes, and saving the edit would then
+// corrupt the file.
+func (s *Server) writeProfileConfigForEditing(w http.ResponseWriter, r *http.Request, action, targetType, id, name string, blob []byte) {
+	audit.Annotate(r, func(p *audit.PerRequest) {
+		p.Action = action
+		p.TargetType = targetType
+		p.TargetID = id
+		p.TargetLabel = name
+	})
+	config, err := s.decryptProfile(id, blob)
+	if err != nil {
+		jsonError(w, http.StatusInternalServerError, "profile decrypt failed")
+		return
+	}
+	if !utf8.ValidString(config) {
+		jsonError(w, http.StatusUnprocessableEntity, "this file isn't plain text, so it can't be edited here; upload a replacement instead")
+		return
+	}
+	jsonOK(w, map[string]string{"config": config})
 }
 
 // DELETE /api/v1/admin/openvpn/profiles/{id}

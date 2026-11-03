@@ -88,7 +88,6 @@ class MainActivity : AppCompatActivity() {
         // "Disconnect" in the ongoing notification takes the same path as the UI.
         WgVpnService.disconnectHandler = { tunnelVm.disconnectTunnel(it) }
         tunnelVm.onAuthFailure = { revoked -> managedVm.onAuthFailure(revoked) }
-        tunnelVm.tunnelToServerMap = managedVm.tunnelServerIds
 
         setContent {
             ProIdentityTheme {

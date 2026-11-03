@@ -764,13 +764,24 @@ function KV({ label, value, truncate, className }: { label: string; value: strin
   )
 }
 
+// Changing these needs a full admin and their password (server-enforced).
+const GUARDED_SETTINGS = ['push_auth_enabled', 'push_auth_api_key', 'webauthn_rp_id', 'webauthn_origin']
+
 function SettingsTab() {
   const [settings, setSettings] = useState<Record<string, string>>({})
+  const [original, setOriginal] = useState<Record<string, string>>({})
+  const [adminPassword, setAdminPassword] = useState('')
   const [saved, setSaved] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
 
-  useEffect(() => { api.getSettings().then(setSettings).catch(() => {}) }, [])
+  useEffect(() => { api.getSettings().then(s => { setSettings(s); setOriginal(s) }).catch(() => {}) }, [])
+
+  const guardedChanged = GUARDED_SETTINGS.some(key => {
+    const value = settings[key] ?? ''
+    if (key === 'push_auth_api_key') return value !== '' && value !== '__configured__'
+    return value !== (original[key] ?? '')
+  })
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -780,7 +791,10 @@ function SettingsTab() {
         const def = SETTING_DEFS.find(d => d.key === key)
         return !def?.secret || (value !== '' && value !== '__configured__')
       }))
+      if (guardedChanged) payload.admin_password = adminPassword
       await api.updateSettings(payload)
+      setOriginal(settings)
+      setAdminPassword('')
       setSaved(true)
       setTimeout(() => setSaved(false), 2000)
     } catch (e: any) { setError(e.message ?? 'Failed') }
@@ -822,6 +836,23 @@ function SettingsTab() {
           </div>
         ))}
       </div>
+
+      {guardedChanged && (
+        <div className="rounded-xl border border-border bg-card grid grid-cols-1 sm:grid-cols-[200px_1fr] gap-3 px-4 py-3.5">
+          <div>
+            <Label htmlFor="settings-admin-password" className="text-sm">Your password</Label>
+            <p className="text-[11px] text-muted-foreground mt-0.5">Required to change push authentication or passkey settings.</p>
+          </div>
+          <Input
+            id="settings-admin-password"
+            type="password"
+            autoComplete="current-password"
+            value={adminPassword}
+            onChange={e => setAdminPassword(e.target.value)}
+            required
+          />
+        </div>
+      )}
 
       <div className="flex justify-end">
         <Button type="submit" disabled={busy}><Save className="w-4 h-4" /> {busy ? 'Saving…' : 'Save settings'}</Button>

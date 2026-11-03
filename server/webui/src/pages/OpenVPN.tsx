@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import { api, type OpenVPNProfile, type OpenVPNAssignment, type User } from '../api/client'
-import { Plus, Search, FileKey, ShieldCheck, Trash2, UserPlus, X, Pencil, Users, Check } from 'lucide-react'
+import { Plus, Search, FileKey, FileCode, ShieldCheck, Trash2, UserPlus, X, Pencil, Users, Check } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -8,6 +8,7 @@ import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs'
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription, SheetBody, SheetFooter } from '@/components/ui/sheet'
 import { PageHeader } from '@/components/PageHeader'
 import { Empty } from '@/components/Empty'
+import { ConfigEditor } from '@/components/ConfigEditor'
 
 function fileToBase64(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -52,7 +53,7 @@ const AUTOFILL_HINT = 'Text your password manager searches for. While the connec
 const TOTP_HINT = "The client will append a one-time code to the password field at connect. This is the profile's own 2FA, not ProIdentity's."
 const CUSTOM_IP_HINT = 'For TAP profiles, let the user set a static adapter address in the app. Ignored for TUN and on mobile.'
 
-type ManageTab = 'settings' | 'users'
+type ManageTab = 'settings' | 'config' | 'users'
 
 export default function OpenVPN() {
   const [profiles, setProfiles] = useState<OpenVPNProfile[]>([])
@@ -207,6 +208,8 @@ function ManageSheet({ target, onClose, onChanged }: { target: { profile: OpenVP
   const [devType, setDevType] = useState<'tun' | 'tap'>('tun')
   const [newFile, setNewFile] = useState<File | null>(null)
   const [fileKey, setFileKey] = useState(0) // resets the file input
+  const [configRev, setConfigRev] = useState(0) // reloads the editor after a file replace
+  const [configDirty, setConfigDirty] = useState(false)
   // Per-user IP being edited
   const [ipEdit, setIpEdit] = useState<{ userId: string; value: string } | null>(null)
 
@@ -252,10 +255,37 @@ function ManageSheet({ target, onClose, onChanged }: { target: { profile: OpenVP
         name: name.trim(), autofill_name: autofill.trim() || undefined, description: description.trim() || undefined,
         requires_totp: requiresTotp, allow_custom_ip: allowCustomIp, dev_type: devType,
       })
+      if (newFile) setConfigRev(r => r + 1)
       setNewFile(null); setFileKey(k => k + 1)
       setSaved(true); onChanged()
     } catch (err: any) { setError(err.message ?? 'Save failed') }
     finally { setBusy(false) }
+  }
+
+  // Saves only the file, with the profile's stored settings, so unsaved edits
+  // on the Settings tab stay unsaved. No dev_type: it is detected from the file.
+  const saveConfig = async (config: string) => {
+    if (!profile) return
+    const res = await api.adminUpdateOpenVPN(profile.id, {
+      name: profile.name,
+      autofill_name: profile.autofill_name,
+      description: profile.description,
+      requires_totp: profile.requires_totp,
+      allow_custom_ip: profile.allow_custom_ip,
+      config,
+    })
+    if (res.dev_type === 'tun' || res.dev_type === 'tap') {
+      profile.dev_type = res.dev_type
+      setDevType(res.dev_type)
+    }
+    if (res.auth_user_pass !== undefined) profile.auth_user_pass = res.auth_user_pass
+    onChanged()
+  }
+
+  // Closing the sheet throws the editor away, so ask first.
+  const requestClose = () => {
+    if (configDirty && !confirm('Discard your unsaved changes to the .ovpn file?')) return
+    onClose()
   }
 
   const unassigned = useMemo(() => {
@@ -296,7 +326,7 @@ function ManageSheet({ target, onClose, onChanged }: { target: { profile: OpenVP
   }
 
   return (
-    <Sheet open={open} onOpenChange={v => { if (!v) onClose() }}>
+    <Sheet open={open} onOpenChange={v => { if (!v) requestClose() }}>
       <SheetContent>
         <SheetHeader>
           <SheetTitle>{profile?.name}</SheetTitle>
@@ -310,6 +340,7 @@ function ManageSheet({ target, onClose, onChanged }: { target: { profile: OpenVP
           <Tabs value={tab} onValueChange={v => { setTab(v as ManageTab); setError('') }}>
             <TabsList>
               <TabsTrigger value="settings"><Pencil className="w-3.5 h-3.5 mr-1.5" /> Settings</TabsTrigger>
+              <TabsTrigger value="config"><FileCode className="w-3.5 h-3.5 mr-1.5" /> .ovpn file</TabsTrigger>
               <TabsTrigger value="users"><Users className="w-3.5 h-3.5 mr-1.5" /> Users ({assignments.length})</TabsTrigger>
             </TabsList>
 
@@ -343,6 +374,22 @@ function ManageSheet({ target, onClose, onChanged }: { target: { profile: OpenVP
                   <Button type="submit" disabled={busy || !dirty || !name.trim()}>{busy ? 'Saving…' : 'Save changes'}</Button>
                 </div>
               </form>
+            </TabsContent>
+
+            {/* Stays mounted so edits survive switching tabs. */}
+            <TabsContent value="config" forceMount className="data-[state=inactive]:hidden">
+              {profile && (
+                <ConfigEditor
+                  key={`${profile.id}:${configRev}`}
+                  active={tab === 'config'}
+                  label=".ovpn"
+                  maxBytes={512 * 1024}
+                  hint="TUN/TAP and the auth mode are detected again from the saved file, replacing any manual choice in Settings. Users get the new file on their next connect."
+                  load={() => api.adminReadOpenVPNConfig(profile.id).then(r => r.config)}
+                  save={saveConfig}
+                  onDirtyChange={setConfigDirty}
+                />
+              )}
             </TabsContent>
 
             <TabsContent value="users">
@@ -409,7 +456,7 @@ function ManageSheet({ target, onClose, onChanged }: { target: { profile: OpenVP
         </SheetBody>
         <SheetFooter>
           <Button type="button" variant="ghost" onClick={del} className="text-destructive hover:text-destructive"><Trash2 className="w-4 h-4" /> Delete profile</Button>
-          <Button type="button" onClick={onClose}>Done</Button>
+          <Button type="button" onClick={requestClose}>Done</Button>
         </SheetFooter>
       </SheetContent>
     </Sheet>

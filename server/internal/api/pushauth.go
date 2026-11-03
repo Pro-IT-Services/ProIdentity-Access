@@ -114,6 +114,12 @@ func findReusablePendingPushAuth(pc *pushauth.Client, userID, purpose, context s
 	return "", pendingPushAuth{}, false
 }
 
+// verifyBoundPushAuth accepts an approved push request at most once, and only
+// for the user and purpose it was created for (the ProIdentity Cloud docs:
+// treat "approved" as valid only for a request you created, and only once).
+// The request is taken out of the registry before asking the cloud, so two
+// concurrent calls can't both see "approved"; it is put back only while the
+// person hasn't answered yet, so they can retry.
 func verifyBoundPushAuth(pc *pushauth.Client, requestID, userID, purpose string) error {
 	pushPendingMu.Lock()
 	pending, ok := pushPending[requestID]
@@ -125,25 +131,29 @@ func verifyBoundPushAuth(pc *pushauth.Client, requestID, userID, purpose string)
 		pushPendingMu.Unlock()
 		return fmt.Errorf("push auth request does not match user or purpose")
 	}
-	if time.Now().After(pending.ExpiresAt) {
-		delete(pushPending, requestID)
-		pushPendingMu.Unlock()
-		return fmt.Errorf("push auth request expired")
-	}
-	pushPendingMu.Unlock()
-
-	st, err := pc.PollStatus(requestID)
-	if err != nil {
-		return err
-	}
-	if st.Status != "approved" {
-		return fmt.Errorf("push auth not approved")
-	}
-
-	pushPendingMu.Lock()
 	delete(pushPending, requestID)
 	pushPendingMu.Unlock()
-	return nil
+	if time.Now().After(pending.ExpiresAt) {
+		return fmt.Errorf("push auth request expired")
+	}
+
+	restore := func() {
+		pushPendingMu.Lock()
+		pushPending[requestID] = pending
+		pushPendingMu.Unlock()
+	}
+	st, err := pc.PollStatus(requestID)
+	if err != nil {
+		restore()
+		return err
+	}
+	switch st.Status {
+	case "approved":
+		return nil
+	case "pending":
+		restore()
+	}
+	return fmt.Errorf("push auth not approved")
 }
 
 func lookupPendingPushAuth(requestID string) (pendingPushAuth, bool) {

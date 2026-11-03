@@ -3,6 +3,7 @@ package wireguard
 import (
 	"fmt"
 	"log"
+	"strings"
 	"sync"
 
 	"github.com/google/uuid"
@@ -115,8 +116,9 @@ func (r *Registry) Create(name, endpoint string, port int, iface, subnet, dns st
 		IsActive:      true,
 	}
 
-	// Setup the interface on the OS
-	if err := SetupInterface(iface, subnet, port, privKey); err != nil {
+	// Create the interface on the OS (an existing one is refused, so every
+	// teardown below only removes a link this call created)
+	if err := CreateInterface(iface, subnet, port, privKey); err != nil {
 		return nil, fmt.Errorf("setup interface: %w", err)
 	}
 
@@ -241,6 +243,19 @@ func (r *Registry) Delete(serverID string) error {
 		r.fw.RemoveSubnet(srv.Subnet)
 	}
 
+	// Remove the live sessions' ACCEPT rules before their rows go: once the
+	// rows are gone nothing knows those addresses, and the rules would keep
+	// granting access to the next server that reuses the interface or subnet.
+	var ips []string
+	if err := r.db.Select(&ips, "SELECT assigned_ip FROM sessions WHERE server_id=?", serverID); err != nil {
+		log.Printf("warn: list sessions of server %s: %v", serverID, err)
+	}
+	for _, ip := range ips {
+		if err := r.fw.RemoveClient(srv.InterfaceName, ip); err != nil {
+			log.Printf("warn: remove fw rules %s: %v", ip, err)
+		}
+	}
+
 	// Cascade: orphan sessions reference a non-existent server otherwise.
 	r.db.Exec("DELETE FROM sessions WHERE server_id=?", serverID)
 	r.db.Exec("DELETE FROM ip_pool WHERE server_id=?", serverID)
@@ -339,6 +354,9 @@ func (r *Registry) AllFromDB() ([]model.WGServer, error) {
 
 // startServer brings up a single server (called at Start time).
 func (r *Registry) startServer(srv *model.WGServer) error {
+	if !strings.HasPrefix(srv.InterfaceName, "wg") {
+		log.Printf("WARNING: server %q uses interface %s: the VPN firewall only filters interfaces named wg*, so its clients' traffic is NOT filtered. Recreate it on a wg* interface.", srv.Name, srv.InterfaceName)
+	}
 	if !srv.External {
 		if err := SetupInterface(srv.InterfaceName, srv.Subnet, srv.Port, srv.PrivateKey); err != nil {
 			return fmt.Errorf("setup interface: %w", err)

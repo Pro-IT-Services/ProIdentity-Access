@@ -1,7 +1,9 @@
 package admin
 
 import (
+	"fmt"
 	"net/http"
+	"net/netip"
 	"strings"
 
 	"github.com/go-chi/chi/v5"
@@ -105,6 +107,10 @@ func (h *ServerHandler) Create(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if err := h.checkNoClash(iface, subnet); err != nil {
+		jsonError(w, http.StatusConflict, err.Error())
+		return
+	}
 
 	if req.External {
 		publicKey, err := validateWireGuardPublicKey(req.PublicKey)
@@ -135,6 +141,30 @@ func (h *ServerHandler) Create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	jsonOK(w, h.safeServerResponse(*srv, true))
+}
+
+// checkNoClash refuses a server whose interface or subnet is already used by
+// another one. Two servers sharing an address range would hand the same client
+// address to different people, and firewall rules keyed by that address would
+// then apply to both.
+func (h *ServerHandler) checkNoClash(iface, subnet string) error {
+	servers, err := h.Registry.AllFromDB()
+	if err != nil {
+		return err
+	}
+	want, err := netip.ParsePrefix(subnet)
+	if err != nil {
+		return err
+	}
+	for _, s := range servers {
+		if s.InterfaceName == iface {
+			return fmt.Errorf("interface %s is already used by server %q", iface, s.Name)
+		}
+		if p, err := netip.ParsePrefix(s.Subnet); err == nil && p.Overlaps(want) {
+			return fmt.Errorf("subnet %s overlaps %s of server %q", subnet, s.Subnet, s.Name)
+		}
+	}
+	return nil
 }
 
 // Get GET /admin/servers/{id}
@@ -419,6 +449,10 @@ func (h *ServerHandler) RemoveUser(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, 500, err.Error())
 		return
 	}
+	if _, err := h.DB.Exec("DELETE FROM user_bundle_access WHERE user_id=? AND server_id=?", userID, serverID); err != nil {
+		jsonError(w, 500, err.Error())
+		return
+	}
 	jsonOK(w, map[string]bool{"ok": true})
 }
 
@@ -470,6 +504,14 @@ func (h *ServerHandler) RemoveBundle(w http.ResponseWriter, r *http.Request) {
 	bundleID := chi.URLParam(r, "bid")
 	if _, err := h.DB.Exec(
 		"DELETE FROM server_bundle_access WHERE server_id = ? AND bundle_id = ?",
+		serverID, bundleID,
+	); err != nil {
+		jsonError(w, 500, err.Error())
+		return
+	}
+	// A bundle no longer allowed on the server can't stay assigned on it.
+	if _, err := h.DB.Exec(
+		"DELETE FROM user_bundle_access WHERE server_id = ? AND bundle_id = ?",
 		serverID, bundleID,
 	); err != nil {
 		jsonError(w, 500, err.Error())

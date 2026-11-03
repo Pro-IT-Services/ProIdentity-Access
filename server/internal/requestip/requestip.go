@@ -15,8 +15,14 @@ func ClientIP(r *http.Request) string {
 	}
 	peer := PeerHost(r.RemoteAddr)
 	if TrustedForwarder(peer) {
-		if ip := forwardedHeaderIP(r.Header.Values("Forwarded")); ip != "" {
-			return ip
+		// The RFC 7239 Forwarded header is opt-in: common proxies (nginx's
+		// $proxy_add_x_forwarded_for setup) pass a client-sent Forwarded
+		// header through untouched, so trusting it by default would let any
+		// client pick its own address for lockouts, rate limits and logs.
+		if os.Getenv("PROIDENTITY_TRUST_FORWARDED_HEADER") == "1" {
+			if ip := forwardedHeaderIP(r.Header.Values("Forwarded")); ip != "" {
+				return ip
+			}
 		}
 		if os.Getenv("PROIDENTITY_DISABLE_X_FORWARDED_FOR") != "1" {
 			if ip := forwardedForIP(r.Header.Values("X-Forwarded-For")); ip != "" {

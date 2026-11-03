@@ -18,16 +18,56 @@ type UserHandler struct {
 	EndServerSessions func(userID, serverID string)
 }
 
+// canManageAdminTarget reports whether the caller may change the account
+// userID. Full admins may change anyone. A delegated admin may not change a
+// full admin, their own account (that would let them grant themselves roles
+// or reset their own 2FA here), or anyone whose permissions they don't all
+// hold themselves.
 func (h *UserHandler) canManageAdminTarget(r *http.Request, userID string) bool {
 	claims := claimsFrom(r)
-	if claims != nil && claims.IsAdmin {
-		return true
-	}
-	var isAdmin bool
-	if err := h.DB.Get(&isAdmin, "SELECT is_admin FROM users WHERE id=?", userID); err != nil {
+	if claims == nil {
 		return false
 	}
-	return !isAdmin
+	if claims.IsAdmin {
+		return true
+	}
+	if claims.UserID == userID {
+		return false
+	}
+	var isAdmin bool
+	if err := h.DB.Get(&isAdmin, "SELECT is_admin FROM users WHERE id=?", userID); err != nil || isAdmin {
+		return false
+	}
+	mine, _, err := callerPerms(h.DB, r)
+	if err != nil {
+		return false
+	}
+	theirs, err := auth.LoadUserPermissions(h.DB, userID, false)
+	if err != nil {
+		return false
+	}
+	return auth.IsSubset(theirs, mine)
+}
+
+// canAssignRole reports whether the caller may add or remove role groupID on
+// someone: changing role membership needs roles.manage, and a delegated admin
+// can only hand out roles whose permissions they all hold.
+func (h *UserHandler) canAssignRole(r *http.Request, groupID string) bool {
+	mine, full, err := callerPerms(h.DB, r)
+	if err != nil {
+		return false
+	}
+	if full {
+		return true
+	}
+	if !hasPerm(mine, auth.PermRolesManage) {
+		return false
+	}
+	var raw *string
+	if err := h.DB.Get(&raw, "SELECT permissions FROM `groups` WHERE id=?", groupID); err != nil {
+		return false
+	}
+	return auth.IsSubset(auth.DecodePerms(raw), mine)
 }
 
 // loginNameTaken reports whether name is already another account's username or
@@ -128,7 +168,7 @@ func (h *UserHandler) Update(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !h.canManageAdminTarget(r, id) {
-		jsonError(w, http.StatusForbidden, "full admin required")
+		jsonError(w, http.StatusForbidden, "not allowed to manage this account")
 		return
 	}
 	if req.Email != nil {
@@ -186,7 +226,7 @@ func (h *UserHandler) Update(w http.ResponseWriter, r *http.Request) {
 			jsonError(w, 401, "invalid admin password")
 			return
 		}
-		h.DB.Exec("UPDATE users SET totp_enabled=0, totp_secret=NULL WHERE id=?", id)
+		h.DB.Exec("UPDATE users SET totp_enabled=0, totp_secret=NULL, totp_pending_secret=NULL WHERE id=?", id)
 	}
 	var user model.User
 	h.DB.Get(&user, "SELECT * FROM users WHERE id=?", id)
@@ -197,7 +237,7 @@ func (h *UserHandler) Update(w http.ResponseWriter, r *http.Request) {
 func (h *UserHandler) Delete(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	if !h.canManageAdminTarget(r, id) {
-		jsonError(w, http.StatusForbidden, "full admin required")
+		jsonError(w, http.StatusForbidden, "not allowed to manage this account")
 		return
 	}
 	// End live tunnels first: deleting the user cascades away the session
@@ -224,13 +264,20 @@ func (h *UserHandler) ListGroups(w http.ResponseWriter, r *http.Request) {
 func (h *UserHandler) AddGroup(w http.ResponseWriter, r *http.Request) {
 	userID := chi.URLParam(r, "id")
 	if !h.canManageAdminTarget(r, userID) {
-		jsonError(w, http.StatusForbidden, "full admin required")
+		jsonError(w, http.StatusForbidden, "not allowed to manage this account")
 		return
 	}
 	var req struct {
 		GroupID string `json:"group_id"`
 	}
-	decode(r, &req)
+	if err := decode(r, &req); err != nil || req.GroupID == "" {
+		jsonError(w, 400, "group_id required")
+		return
+	}
+	if !h.canAssignRole(r, req.GroupID) {
+		jsonError(w, http.StatusForbidden, "not allowed to assign this role")
+		return
+	}
 	h.DB.Exec("INSERT IGNORE INTO user_groups (user_id, group_id) VALUES (?, ?)", userID, req.GroupID)
 	jsonOK(w, map[string]bool{"ok": true})
 }
@@ -239,10 +286,14 @@ func (h *UserHandler) AddGroup(w http.ResponseWriter, r *http.Request) {
 func (h *UserHandler) RemoveGroup(w http.ResponseWriter, r *http.Request) {
 	userID := chi.URLParam(r, "id")
 	if !h.canManageAdminTarget(r, userID) {
-		jsonError(w, http.StatusForbidden, "full admin required")
+		jsonError(w, http.StatusForbidden, "not allowed to manage this account")
 		return
 	}
 	groupID := chi.URLParam(r, "gid")
+	if !h.canAssignRole(r, groupID) {
+		jsonError(w, http.StatusForbidden, "not allowed to assign this role")
+		return
+	}
 	h.DB.Exec("DELETE FROM user_groups WHERE user_id=? AND group_id=?", userID, groupID)
 	jsonOK(w, map[string]bool{"ok": true})
 }
@@ -273,7 +324,7 @@ func (h *UserHandler) ListServers(w http.ResponseWriter, r *http.Request) {
 func (h *UserHandler) AddServer(w http.ResponseWriter, r *http.Request) {
 	userID := chi.URLParam(r, "id")
 	if !h.canManageAdminTarget(r, userID) {
-		jsonError(w, http.StatusForbidden, "full admin required")
+		jsonError(w, http.StatusForbidden, "not allowed to manage this account")
 		return
 	}
 	var req struct {
@@ -291,11 +342,14 @@ func (h *UserHandler) AddServer(w http.ResponseWriter, r *http.Request) {
 func (h *UserHandler) RemoveServer(w http.ResponseWriter, r *http.Request) {
 	userID := chi.URLParam(r, "id")
 	if !h.canManageAdminTarget(r, userID) {
-		jsonError(w, http.StatusForbidden, "full admin required")
+		jsonError(w, http.StatusForbidden, "not allowed to manage this account")
 		return
 	}
 	sID := chi.URLParam(r, "sid")
 	h.DB.Exec("DELETE FROM user_server_access WHERE user_id=? AND server_id=?", userID, sID)
+	// Drop the per-server bundle grants too, so re-adding the server later
+	// doesn't silently bring back bundles nobody re-assigned.
+	h.DB.Exec("DELETE FROM user_bundle_access WHERE user_id=? AND server_id=?", userID, sID)
 	if h.EndServerSessions != nil {
 		h.EndServerSessions(userID, sID)
 	}
@@ -377,7 +431,7 @@ func (h *UserHandler) ListBundles(w http.ResponseWriter, r *http.Request) {
 func (h *UserHandler) AddBundle(w http.ResponseWriter, r *http.Request) {
 	userID := chi.URLParam(r, "id")
 	if !h.canManageAdminTarget(r, userID) {
-		jsonError(w, http.StatusForbidden, "full admin required")
+		jsonError(w, http.StatusForbidden, "not allowed to manage this account")
 		return
 	}
 	serverID := chi.URLParam(r, "sid")
@@ -404,7 +458,7 @@ func (h *UserHandler) AddBundle(w http.ResponseWriter, r *http.Request) {
 func (h *UserHandler) RemoveBundle(w http.ResponseWriter, r *http.Request) {
 	userID := chi.URLParam(r, "id")
 	if !h.canManageAdminTarget(r, userID) {
-		jsonError(w, http.StatusForbidden, "full admin required")
+		jsonError(w, http.StatusForbidden, "not allowed to manage this account")
 		return
 	}
 	serverID := chi.URLParam(r, "sid")

@@ -104,7 +104,7 @@ func (s *Server) buildRouter() *chi.Mux {
 			r.Post("/auth/push/verify-totp", s.handlePushVerifyTOTP)
 
 			// Sessions
-			r.Post("/sessions", s.handleCreateSession)
+			r.With(rateLimit(60, time.Minute)).Post("/sessions", s.handleCreateSession)
 			r.Get("/sessions/mine", s.handleMySessions)
 			r.Post("/sessions/{id}/keepalive", s.handleKeepalive)
 			r.Delete("/sessions/{id}", s.handleDeleteSession)
@@ -134,7 +134,7 @@ func (s *Server) buildRouter() *chi.Mux {
 					_ = s.sessions.TerminateUserServerSessions(userID, serverID)
 				},
 			}
-			r.With(RequirePerm(auth.PermUsersManage)).Group(func(r chi.Router) {
+			r.With(RequirePerm(auth.PermUsersManage), s.resyncSessions).Group(func(r chi.Router) {
 				r.Get("/admin/users", uh.List)
 				r.Post("/admin/users", uh.Create)
 				r.Get("/admin/users/{id}", uh.Get)
@@ -158,7 +158,7 @@ func (s *Server) buildRouter() *chi.Mux {
 
 			// Roles (admin permissions)
 			gh := &admin.GroupHandler{DB: s.db}
-			r.With(RequirePerm(auth.PermRolesManage)).Group(func(r chi.Router) {
+			r.With(RequirePerm(auth.PermRolesManage), s.resyncSessions).Group(func(r chi.Router) {
 				r.Get("/admin/groups", gh.List)
 				r.Post("/admin/groups", gh.Create)
 				r.Get("/admin/groups/{id}", gh.Get)
@@ -174,7 +174,7 @@ func (s *Server) buildRouter() *chi.Mux {
 			// Resources + bundles
 			rh := &admin.ResourceHandler{DB: s.db}
 			rgh := &admin.ResourceGroupHandler{DB: s.db}
-			r.With(RequirePerm(auth.PermResourcesManage)).Group(func(r chi.Router) {
+			r.With(RequirePerm(auth.PermResourcesManage), s.resyncSessions).Group(func(r chi.Router) {
 				r.Get("/admin/resources", rh.List)
 				r.Post("/admin/resources", rh.Create)
 				r.Get("/admin/resources/{id}", rh.Get)
@@ -195,7 +195,7 @@ func (s *Server) buildRouter() *chi.Mux {
 
 			// WireGuard servers
 			svh := &admin.ServerHandler{Registry: s.registry, DB: s.db}
-			r.With(RequirePerm(auth.PermServersManage)).Group(func(r chi.Router) {
+			r.With(RequirePerm(auth.PermServersManage), s.resyncSessions).Group(func(r chi.Router) {
 				r.Get("/admin/servers", svh.List)
 				r.Post("/admin/servers", svh.Create)
 				r.Get("/admin/servers/{id}", svh.Get)
@@ -217,6 +217,7 @@ func (s *Server) buildRouter() *chi.Mux {
 				r.Get("/admin/openvpn/profiles", s.handleAdminListOpenVPNProfiles)
 				r.Post("/admin/openvpn/profiles", s.handleAdminCreateOpenVPNProfile)
 				r.Put("/admin/openvpn/profiles/{id}", s.handleAdminUpdateOpenVPNProfile)
+				r.Post("/admin/openvpn/profiles/{id}/config", s.handleAdminReadOpenVPNConfig)
 				r.Delete("/admin/openvpn/profiles/{id}", s.handleAdminDeleteOpenVPNProfile)
 				r.Get("/admin/openvpn/profiles/{id}/assignments", s.handleAdminListOpenVPNAssignments)
 				r.Post("/admin/openvpn/profiles/{id}/assignments", s.handleAdminAssignOpenVPN)
@@ -233,6 +234,7 @@ func (s *Server) buildRouter() *chi.Mux {
 				r.Get("/admin/wireguard/profiles", s.handleAdminListWGProfiles)
 				r.Post("/admin/wireguard/profiles", s.handleAdminCreateWGProfile)
 				r.Put("/admin/wireguard/profiles/{id}", s.handleAdminUpdateWGProfile)
+				r.Post("/admin/wireguard/profiles/{id}/config", s.handleAdminReadWGConfig)
 				r.Delete("/admin/wireguard/profiles/{id}", s.handleAdminDeleteWGProfile)
 				r.Delete("/admin/wireguard/profiles/{id}/holder", s.handleAdminReleaseWGProfile)
 				r.Get("/admin/wireguard/profiles/{id}/assignments", s.handleAdminListWGAssignments)
@@ -307,6 +309,19 @@ func (s *Server) buildRouter() *chi.Mux {
 	return r
 }
 
+// resyncSessions re-applies every live session's access after an admin change
+// to users, roles, resources, bundles or servers. Revoking a grant then takes
+// effect on connected clients at once: their firewall rules shrink to what is
+// still granted, and sessions on servers they lost are ended.
+func (s *Server) resyncSessions(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		next.ServeHTTP(w, r)
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			s.sessions.ResyncAll()
+		}
+	})
+}
+
 func realIPMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if ip := requestip.ClientIP(r); ip != "" {
@@ -368,6 +383,13 @@ func securityHeaders(next http.Handler) http.Handler {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("X-Frame-Options", "DENY")
+		// Scripts only from this origin (no inline), images only from here or
+		// data: URLs (the locally drawn TOTP QR code), API calls only to here.
+		// Styles allow inline attributes (React Flow) and Google Fonts.
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; "+
+			"style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; "+
+			"img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'self'; "+
+			"form-action 'self'; frame-ancestors 'none'")
 		if strings.HasPrefix(r.URL.Path, "/api/") {
 			w.Header().Set("Cache-Control", "no-store")
 		}

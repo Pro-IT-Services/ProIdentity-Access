@@ -32,6 +32,8 @@ export function ListTunnels():Promise<Array<ipc.TunnelInfo>>;
 
 export function ManagedActiveServers():Promise<Array<string>>;
 
+export function ManagedCheckServerNow():Promise<void>;
+
 export function ManagedCheckSetup():Promise<boolean>;
 
 export function ManagedCompleteSetup():Promise<void>;
@@ -75,6 +77,8 @@ export function ManagedPollPushAuth(arg1:string):Promise<string>;
 export function ManagedRegisterDevice(arg1:string,arg2:string):Promise<void>;
 
 export function ManagedSaveServerURL(arg1:string):Promise<void>;
+
+export function ManagedServerStatus():Promise<main.ServerStatus>;
 
 export function ManagedSetMode(arg1:string):Promise<void>;
 

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import { api, type WGProfile, type WGAssignment, type WGHolder, type User } from '../api/client'
-import { Plus, Search, KeyRound, Users, Trash2, UserPlus, X, Unplug, Pencil, Check } from 'lucide-react'
+import { Plus, Search, KeyRound, FileCode, Users, Trash2, UserPlus, X, Unplug, Pencil, Check } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -8,6 +8,7 @@ import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs'
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription, SheetBody, SheetFooter } from '@/components/ui/sheet'
 import { PageHeader } from '@/components/PageHeader'
 import { Empty } from '@/components/Empty'
+import { ConfigEditor } from '@/components/ConfigEditor'
 
 function fileToBase64(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -50,7 +51,7 @@ function holderText(h: WGHolder): string {
 
 const SHARED_HINT = 'A shared profile can be assigned to many users. It is still one WireGuard peer, so only one device can be connected at a time; the others see who is using it. A profile that is not shared can be assigned to one user only.'
 
-type ManageTab = 'settings' | 'users'
+type ManageTab = 'settings' | 'config' | 'users'
 
 export default function WireGuardProfiles() {
   const [profiles, setProfiles] = useState<WGProfile[]>([])
@@ -163,7 +164,7 @@ function UploadSheet({ open, onClose, onSaved }: { open: boolean; onClose: () =>
       <SheetContent>
         <SheetHeader>
           <SheetTitle>Upload WireGuard Profile</SheetTitle>
-          <SheetDescription>A client .conf with its [Interface] private key and the server [Peer]. It is encrypted before it is stored; keys are never shown here.</SheetDescription>
+          <SheetDescription>A client .conf with its [Interface] private key and the server [Peer]. It is encrypted before it is stored.</SheetDescription>
         </SheetHeader>
         <form onSubmit={submit} className="contents">
           <SheetBody>
@@ -212,6 +213,8 @@ function ManageSheet({ target, onClose, onChanged }: { target: { profile: WGProf
   const [editShared, setEditShared] = useState(false)
   const [newFile, setNewFile] = useState<File | null>(null)
   const [fileKey, setFileKey] = useState(0) // resets the file input
+  const [configRev, setConfigRev] = useState(0) // reloads the editor after a file replace
+  const [configDirty, setConfigDirty] = useState(false)
   const [saved, setSaved] = useState(false)
   const [holder, setHolder] = useState<WGHolder | undefined>()
   const open = profile !== null
@@ -245,9 +248,31 @@ function ManageSheet({ target, onClose, onChanged }: { target: { profile: WGProf
         config: newFile ? await fileToBase64(newFile) : undefined,
       })
       Object.assign(profile, { name: editName.trim(), description: editDescription.trim() || undefined, shared: editShared })
+      if (newFile) setConfigRev(r => r + 1)
       setNewFile(null); setFileKey(k => k + 1); setSaved(true); onChanged()
     } catch (err: any) { setError(err.message ?? 'Save failed') }
     finally { setBusy(false) }
+  }
+
+  // Saves only the file, with the profile's stored settings, so unsaved edits
+  // on the Settings tab stay unsaved. The server checks it is a usable config.
+  const saveConfig = async (config: string) => {
+    if (!profile) return
+    const res = await api.adminUpdateWGProfile(profile.id, {
+      name: profile.name,
+      description: profile.description,
+      shared: profile.shared,
+      config,
+    })
+    profile.address = res.address || undefined
+    profile.endpoint = res.endpoint || undefined
+    onChanged()
+  }
+
+  // Closing the sheet throws the editor away, so ask first.
+  const requestClose = () => {
+    if (configDirty && !confirm('Discard your unsaved changes to the .conf file?')) return
+    onClose()
   }
 
   const unassigned = useMemo(() => {
@@ -283,7 +308,7 @@ function ManageSheet({ target, onClose, onChanged }: { target: { profile: WGProf
   }
 
   return (
-    <Sheet open={open} onOpenChange={v => { if (!v) onClose() }}>
+    <Sheet open={open} onOpenChange={v => { if (!v) requestClose() }}>
       <SheetContent>
         <SheetHeader>
           <SheetTitle>{profile?.name}</SheetTitle>
@@ -296,6 +321,7 @@ function ManageSheet({ target, onClose, onChanged }: { target: { profile: WGProf
           <Tabs value={tab} onValueChange={v => { setTab(v as ManageTab); setError('') }}>
             <TabsList>
               <TabsTrigger value="settings"><Pencil className="w-3.5 h-3.5 mr-1.5" /> Settings</TabsTrigger>
+              <TabsTrigger value="config"><FileCode className="w-3.5 h-3.5 mr-1.5" /> .conf file</TabsTrigger>
               <TabsTrigger value="users"><Users className="w-3.5 h-3.5 mr-1.5" /> Users ({assignments.length})</TabsTrigger>
             </TabsList>
 
@@ -336,6 +362,22 @@ function ManageSheet({ target, onClose, onChanged }: { target: { profile: WGProf
                   </div>
                 </form>
               </div>
+            </TabsContent>
+
+            {/* Stays mounted so edits survive switching tabs. */}
+            <TabsContent value="config" forceMount className="data-[state=inactive]:hidden">
+              {profile && (
+                <ConfigEditor
+                  key={`${profile.id}:${configRev}`}
+                  active={tab === 'config'}
+                  label=".conf"
+                  maxBytes={64 * 1024}
+                  hint="Address and endpoint are read again from the saved file. Devices get the new file on their next connect."
+                  load={() => api.adminReadWGConfig(profile.id).then(r => r.config)}
+                  save={saveConfig}
+                  onDirtyChange={setConfigDirty}
+                />
+              )}
             </TabsContent>
 
             <TabsContent value="users">
@@ -385,7 +427,7 @@ function ManageSheet({ target, onClose, onChanged }: { target: { profile: WGProf
         </SheetBody>
         <SheetFooter>
           <Button type="button" variant="ghost" onClick={del} className="text-destructive hover:text-destructive"><Trash2 className="w-4 h-4" /> Delete profile</Button>
-          <Button type="button" onClick={onClose}>Done</Button>
+          <Button type="button" onClick={requestClose}>Done</Button>
         </SheetFooter>
       </SheetContent>
     </Sheet>

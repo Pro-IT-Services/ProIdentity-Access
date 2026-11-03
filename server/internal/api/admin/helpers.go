@@ -2,9 +2,11 @@ package admin
 
 import (
 	"encoding/json"
+	"fmt"
 	"log"
 	"net/http"
 
+	"github.com/jmoiron/sqlx"
 	"proidentity/internal/auth"
 )
 
@@ -33,4 +35,20 @@ func jsonError(w http.ResponseWriter, code int, msg string) {
 func decode(r *http.Request, v any) error {
 	r.Body = http.MaxBytesReader(nil, r.Body, maxRequestBodyBytes)
 	return json.NewDecoder(r.Body).Decode(v)
+}
+
+// callerPerms returns the authenticated caller's permissions and whether the
+// caller is a full admin (who holds every permission).
+func callerPerms(db *sqlx.DB, r *http.Request) ([]auth.Perm, bool, error) {
+	claims := claimsFrom(r)
+	if claims == nil {
+		return nil, false, fmt.Errorf("unauthenticated")
+	}
+	perms, err := auth.LoadUserPermissions(db, claims.UserID, claims.IsAdmin)
+	return perms, claims.IsAdmin, err
+}
+
+// hasPerm reports whether perms contains p.
+func hasPerm(perms []auth.Perm, p auth.Perm) bool {
+	return auth.IsSubset([]auth.Perm{p}, perms)
 }

@@ -241,6 +241,24 @@ export namespace main {
 	        this.has_saved_passphrase = source["has_saved_passphrase"];
 	    }
 	}
+	export class ServerStatus {
+	    reachable: boolean;
+	    host: string;
+	    down_since: number;
+	    http_status: number;
+	
+	    static createFrom(source: any = {}) {
+	        return new ServerStatus(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.reachable = source["reachable"];
+	        this.host = source["host"];
+	        this.down_since = source["down_since"];
+	        this.http_status = source["http_status"];
+	    }
+	}
 	export class WGProfileView {
 	    id: string;
 	    name: string;

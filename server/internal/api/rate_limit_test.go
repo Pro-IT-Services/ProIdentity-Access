@@ -34,3 +34,20 @@ func TestRemoteAddrTrustsExplicitProxyRealIP(t *testing.T) {
 		t.Fatalf("remoteAddr = %q, want X-Forwarded-For client", got)
 	}
 }
+
+// A sign-in name shaped like another account's 2FA key must not touch that
+// account's 2FA lockout.
+func TestLockoutKeysCannotCollide(t *testing.T) {
+	victim := "0b6f2a4e-1111-2222-3333-444455556666"
+	if signInKey(secondFactorKey(victim)) == secondFactorKey(victim) {
+		t.Fatal("sign-in key collides with a second-factor key")
+	}
+	for i := 0; i < loginLockThreshold; i++ {
+		recordLoginFailure(secondFactorKey(victim))
+	}
+	t.Cleanup(func() { clearLoginFailures(secondFactorKey(victim)) })
+	clearLoginFailures(signInKey("2fa:" + victim))
+	if _, locked := loginLocked(secondFactorKey(victim)); !locked {
+		t.Fatal("clearing a crafted sign-in name cleared another account's 2FA lockout")
+	}
+}

@@ -2,7 +2,9 @@ package api
 
 import (
 	"bytes"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"time"
@@ -29,6 +31,12 @@ func (s *Server) deviceMiddleware(next http.Handler) http.Handler {
 		// Look up the installation and derive its shared key
 		var inst model.Installation
 		if err := s.db.Get(&inst, "SELECT * FROM installations WHERE id=?", deviceID); err != nil {
+			// "unknown device" makes the client wipe its registration, so it is
+			// only for a device that really isn't there, not a database hiccup.
+			if !errors.Is(err, sql.ErrNoRows) {
+				jsonError(w, http.StatusServiceUnavailable, err.Error())
+				return
+			}
 			jsonError(w, 401, "unknown device")
 			return
 		}

@@ -45,3 +45,17 @@ func TestValidateSettingValueRejectsUnknownSetting(t *testing.T) {
 		t.Fatal("unknown setting succeeded, want error")
 	}
 }
+
+// N12: the firewall only filters wg* interfaces, so servers must use one.
+func TestValidateInterfaceNameRequiresWGPrefix(t *testing.T) {
+	for _, ok := range []string{"wg0", "wg-office", "wg_2.b"} {
+		if _, err := validateInterfaceName(ok); err != nil {
+			t.Fatalf("validateInterfaceName(%q) = %v, want ok", ok, err)
+		}
+	}
+	for _, bad := range []string{"eth0", "lo", "tun0", "Wg0", "wg0123456789abcd"} {
+		if _, err := validateInterfaceName(bad); err == nil {
+			t.Fatalf("validateInterfaceName(%q) accepted", bad)
+		}
+	}
+}

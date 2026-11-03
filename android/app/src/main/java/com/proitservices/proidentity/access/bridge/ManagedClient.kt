@@ -10,6 +10,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.IOException
 import java.net.URI
 import java.util.concurrent.TimeUnit
 
@@ -60,6 +61,55 @@ data class UserConfigInfo(val id: String, val name: String, val createdAt: Strin
 class DeviceRevokedException : Exception("device revoked")
 class AuthInvalidException : Exception("auth invalid")
 
+/** The server answered and refused this request. [message] is its own text. */
+class ApiException(val status: Int, message: String) : RuntimeException(message)
+
+/**
+ * The server gave no usable answer: nothing came back ([status] 0), a proxy or
+ * captive portal answered instead of it, or it reported a failure of its own
+ * (5xx). This says nothing about the session or this device, so callers must
+ * keep both and try again later. An IOException, so code that treats a network
+ * failure as "offline" also covers these.
+ */
+class ServerUnavailableException(
+    val host: String,
+    val status: Int = 0,
+    cause: Throwable? = null,
+) : IOException(if (status != 0) "server returned HTTP $status" else "server unreachable", cause)
+
+/**
+ * The 401 messages that mean the login itself is no longer valid (Authenticate
+ * on the server). Every other 401 is about the request, such as a wrong 2FA code,
+ * and must not sign the user out.
+ */
+private val SESSION_REJECTED = setOf("missing token", "invalid token", "user disabled", "decryption failed")
+
+/**
+ * What an error response means for the app. [message] is the "error" field of our
+ * server's JSON; it is empty when something else answered, so a proxy's 401 or
+ * 403 page can't end a session or wipe the device.
+ */
+internal fun classifyHttpError(status: Int, message: String, signedIn: Boolean, host: String): Exception = when {
+    status == 401 && (message == "device revoked" || message == "unknown device") -> DeviceRevokedException()
+    signedIn && status == 401 && message in SESSION_REJECTED -> AuthInvalidException()
+    message.isEmpty() || status >= 500 -> ServerUnavailableException(host, status)
+    else -> ApiException(status, message.replaceFirstChar { it.uppercase() })
+}
+
+/** Whether a failed keepalive means the session is over: only the server saying it no longer exists does. */
+fun keepaliveEndsSession(e: Exception): Boolean = e is ApiException && e.status == 404
+
+private fun looksLikeJson(body: String): Boolean = body.trimStart().let { it.startsWith("{") || it.startsWith("[") }
+
+/** Fails fast on a dead server. Shared, so every call doesn't get its own connection pool. */
+private val sharedHttp: OkHttpClient by lazy {
+    OkHttpClient.Builder()
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(12, TimeUnit.SECONDS)
+        .callTimeout(15, TimeUnit.SECONDS)
+        .build()
+}
+
 /**
  * An error raised by the app (not by the server) whose text is shown to the
  * user. [message] stays English for logs; the UI resolves [messageRes].
@@ -71,8 +121,12 @@ class LocalizedException(
 ) : Exception(message)
 
 /** The user-facing text of an exception: localized when the app created it, as-is otherwise. */
-fun Context.userMessage(e: Throwable): String? =
-    if (e is LocalizedException) getString(e.messageRes, *e.formatArgs) else e.message
+fun Context.userMessage(e: Throwable): String? = when {
+    e is LocalizedException -> getString(e.messageRes, *e.formatArgs)
+    e is ServerUnavailableException && e.status == 0 -> getString(R.string.error_server_unreachable, e.host)
+    e is ServerUnavailableException -> getString(R.string.error_server_problem, e.host, e.status)
+    else -> e.message
+}
 
 class ManagedClient(
     val baseURL: String,
@@ -84,10 +138,9 @@ class ManagedClient(
         validateBaseURL(baseURL)
     }
 
-    private val http = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(15, TimeUnit.SECONDS)
-        .build()
+    private val http = sharedHttp
+
+    private val host: String = runCatching { URI(baseURL.trim()).authority }.getOrNull() ?: baseURL
 
     private val JSON_TYPE = "application/json; charset=utf-8".toMediaType()
 
@@ -144,9 +197,16 @@ class ManagedClient(
         return builder.build()
     }
 
-    private fun execute(request: Request): String {
+    /** Runs the request; a network failure becomes [ServerUnavailableException]. */
+    private fun send(request: Request): Pair<okhttp3.Response, String> = try {
         val response = http.newCall(request).execute()
-        val bodyStr = response.body?.string() ?: ""
+        response to (response.body?.string() ?: "")
+    } catch (e: IOException) {
+        throw ServerUnavailableException(host, cause = e)
+    }
+
+    private fun execute(request: Request): String {
+        val (response, bodyStr) = send(request)
 
         // Encrypted endpoints encrypt their errors too, so decrypt before
         // reading either. Some errors (e.g. a revoked device) come back plain.
@@ -159,21 +219,12 @@ class ManagedClient(
         if (!response.isSuccessful) {
             val errBody = decrypted ?: bodyStr
             val errMsg = try { JSONObject(errBody).optString("error", "") } catch (_: Exception) { "" }
-            // Only 401 means the sign-in is gone. A 403 is "not allowed" (e.g. no
-            // access to that server) and must not sign the user out.
-            if (response.code == 401) {
-                if (errMsg == "device revoked" || errMsg == "unknown device") throw DeviceRevokedException()
-                if (token.isNotEmpty()) throw AuthInvalidException()
-            }
-            if (errMsg.isNotEmpty()) throw RuntimeException(errMsg.replaceFirstChar { it.uppercase() })
-            throw LocalizedException(
-                R.string.error_server_http,
-                "The server returned an error (HTTP ${response.code}).",
-                response.code,
-            )
+            throw classifyHttpError(response.code, errMsg, token.isNotEmpty(), host)
         }
 
         if (bodyStr.isEmpty()) return "{}"
+        // A success that isn't ours: a captive portal's login page, for example.
+        if (decrypted == null && !looksLikeJson(bodyStr)) throw ServerUnavailableException(host, response.code)
 
         return if (aesKey != null && deviceID.isNotEmpty()) {
             decrypted ?: String(
@@ -207,11 +258,14 @@ class ManagedClient(
         val url = "${baseURL.trimEnd('/')}/api/v1/register"
         val req = Request.Builder()
             .url(url)
+            .header("User-Agent", "ProIdentity-Access")
             .post(body.toString().toByteArray().toRequestBody(JSON_TYPE))
             .build()
-        val resp = http.newCall(req).execute()
-        val respBody = resp.body?.string() ?: ""
-        if (!resp.isSuccessful) throw RuntimeException("HTTP ${resp.code}: $respBody")
+        val (resp, respBody) = send(req)
+        if (!resp.isSuccessful) {
+            val errMsg = try { JSONObject(respBody).optString("error", "") } catch (_: Exception) { "" }
+            throw classifyHttpError(resp.code, errMsg, signedIn = false, host = host)
+        }
         val obj = JSONObject(respBody)
         return RegisterResponse(
             deviceId = obj.getString("device_id"),

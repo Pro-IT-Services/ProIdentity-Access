@@ -27,6 +27,14 @@ class WgVpnService : VpnService() {
          */
         var disconnectHandler: ((tunnelId: String) -> Unit)? = null
 
+        // Which server session each running tunnel belongs to. These live as long
+        // as the tunnels do (this process), not as long as a screen: with the app
+        // swiped away the tunnel keeps running, and a reopened app must still know
+        // it, or it shows "not connected" with the tunnel up.
+        val activeSessions = java.util.concurrent.ConcurrentHashMap<String, String>()   // serverID -> sessionID
+        val serverTunnelIds = java.util.concurrent.ConcurrentHashMap<String, String>()  // serverID -> tunnelID
+        val tunnelServerIds = java.util.concurrent.ConcurrentHashMap<String, String>()  // tunnelID -> serverID
+
         const val ACTION_DISCONNECT = "com.proitservices.proidentity.access.DISCONNECT"
         const val EXTRA_TUNNEL_ID = "tunnelId"
         // Default importance so it is shown expanded (low importance lands in the
@@ -156,6 +164,11 @@ class WgVpnService : VpnService() {
     }
 
     fun listTunnels(): List<TunnelEntry> = tunnelEntries.values.toList()
+
+    fun isTunnelUp(id: String): Boolean = activeTunnels.containsKey(id)
+
+    /** When the tunnel came up, for a screen opened after it did. */
+    fun connectedSince(id: String): Long? = connectedAt[id]
 
     fun getStats(id: String): com.wireguard.android.backend.Statistics? {
         val tunnel = activeTunnels[id] ?: return null

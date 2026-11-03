@@ -173,6 +173,7 @@ func (m *TunnelManager) ConnectTunnel(principal ipc.Principal, id string) error 
 	if !ok || !m.tunnelVisibleToOwner(t, ownerID) {
 		return fmt.Errorf("tunnel %s not found", id)
 	}
+	m.removeStaleEphemeral(t)
 	// Two VPNs routing the same network can't work: refuse with the reason.
 	if msg, bad := m.findConflict(id, ownerID, tunnelNetworks(t.Info())); bad {
 		info := t.Info()
@@ -182,6 +183,8 @@ func (m *TunnelManager) ConnectTunnel(principal ipc.Principal, id string) error 
 		return errors.New(msg)
 	}
 
+	t.setOnDown(func() { m.emitChanged(t.Info()) })
+	t.RequestUp()
 	go func() {
 		info := t.Info()
 		info.Status = ipc.StatusConnecting
@@ -286,6 +289,46 @@ func (m *TunnelManager) StopAll() {
 }
 
 // --- internal helpers ---
+
+// removeStaleEphemeral removes one-time tunnels left from an earlier attempt at
+// the same connection: same owner, name and server key. The app only ever holds
+// one tunnel per connection, so when it starts a new one the old one is stale,
+// and the user couldn't disconnect it because the app no longer shows it.
+func (m *TunnelManager) removeStaleEphemeral(t *Tunnel) {
+	if !t.Ephemeral {
+		return
+	}
+	m.mu.Lock()
+	var stale []*Tunnel
+	for id, other := range m.tunnels {
+		if other != t && other.Ephemeral && sameConnection(other, t) {
+			stale = append(stale, other)
+			delete(m.tunnels, id)
+		}
+	}
+	m.mu.Unlock()
+
+	for _, old := range stale {
+		log.Printf("one-time tunnel %q (%s) replaced by a new connection", old.Config.Name, old.Config.ID)
+		_ = old.Stop()
+		info := old.Info()
+		info.Status = ipc.StatusDisconnected
+		old.forgetKeys()
+		m.emitChanged(info)
+	}
+}
+
+func sameConnection(a, b *Tunnel) bool {
+	if a.Config.OwnerID != b.Config.OwnerID || a.Config.Name != b.Config.Name || len(a.Config.Peers) != len(b.Config.Peers) {
+		return false
+	}
+	for i := range a.Config.Peers {
+		if a.Config.Peers[i].PublicKey != b.Config.Peers[i].PublicKey {
+			return false
+		}
+	}
+	return true
+}
 
 func (m *TunnelManager) emitChanged(info ipc.TunnelInfo) {
 	if m.broadcast == nil {

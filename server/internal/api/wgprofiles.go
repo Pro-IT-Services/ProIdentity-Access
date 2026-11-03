@@ -438,7 +438,7 @@ func (s *Server) handleAdminUpdateWGProfile(w http.ResponseWriter, r *http.Reque
 			jsonError(w, http.StatusNotFound, errWGProfileAbsent)
 			return
 		}
-		jsonOK(w, map[string]bool{"ok": true})
+		jsonOK(w, map[string]any{"ok": true, "address": meta.Address, "endpoint": meta.Endpoint})
 		return
 	}
 
@@ -453,6 +453,22 @@ func (s *Server) handleAdminUpdateWGProfile(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	jsonOK(w, map[string]bool{"ok": true})
+}
+
+// POST /api/v1/admin/wireguard/profiles/{id}/config returns the stored .conf
+// text for the config editor. It is a POST so the audit log records who read
+// it: the file holds the profile's private key.
+func (s *Server) handleAdminReadWGConfig(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	var row struct {
+		Name string `db:"name"`
+		Blob []byte `db:"config_encrypted"`
+	}
+	if err := s.db.Get(&row, `SELECT name, config_encrypted FROM wireguard_profiles WHERE id=?`, id); err != nil {
+		jsonError(w, http.StatusNotFound, errWGProfileAbsent)
+		return
+	}
+	s.writeProfileConfigForEditing(w, r, "wireguard.config.read", "wireguard_profile", id, row.Name, row.Blob)
 }
 
 // DELETE /api/v1/admin/wireguard/profiles/{id}

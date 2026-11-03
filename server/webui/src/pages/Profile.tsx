@@ -3,6 +3,7 @@ import { api, type Passkey } from '../api/client'
 import { useAuthStore } from '../stores/useAuthStore'
 import { Shield, Fingerprint, Trash2, Plus, CheckCircle, KeyRound, Smartphone } from 'lucide-react'
 import { startRegistration } from '@simplewebauthn/browser'
+import QRCode from 'qrcode'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -15,6 +16,17 @@ export default function Profile() {
   const user = useAuthStore(s => s.user)
   const [passkeys, setPasskeys] = useState<Passkey[]>([])
   const [totpSetup, setTotpSetup] = useState<{ secret: string; uri: string } | null>(null)
+  // The QR code is drawn in the browser: the otpauth URI holds the TOTP
+  // secret, so it must never be sent to a QR-code web service.
+  const [totpQR, setTotpQR] = useState('')
+  useEffect(() => {
+    if (!totpSetup) { setTotpQR(''); return }
+    let cancelled = false
+    QRCode.toDataURL(totpSetup.uri, { width: 180, margin: 1 })
+      .then(url => { if (!cancelled) setTotpQR(url) })
+      .catch(() => { if (!cancelled) setTotpQR('') })
+    return () => { cancelled = true }
+  }, [totpSetup])
   const [totpCode, setTotpCode] = useState('')
   const [totpEnabled, setTotpEnabled] = useState(user?.totp_enabled ?? false)
   const [pushAuthEnabled, setPushAuthEnabled] = useState(false)
@@ -176,11 +188,15 @@ export default function Profile() {
             <div className="space-y-3 bg-secondary/50 rounded-lg p-4">
               <p className="text-xs text-muted-foreground">Scan this QR code with your authenticator app, then enter the 6-digit code to confirm.</p>
               <div className="flex justify-center">
-                <img
-                  src={`https://api.qrserver.com/v1/create-qr-code/?size=180x180&data=${encodeURIComponent(totpSetup.uri)}`}
-                  alt="TOTP QR Code"
-                  className="rounded-lg border border-border"
-                />
+                {totpQR && (
+                  <img
+                    src={totpQR}
+                    width={180}
+                    height={180}
+                    alt="TOTP QR Code"
+                    className="rounded-lg border border-border bg-white"
+                  />
+                )}
               </div>
               <p className="text-xs text-center text-muted-foreground font-mono">{totpSetup.secret}</p>
               <form onSubmit={confirmTOTP} className="flex gap-2">

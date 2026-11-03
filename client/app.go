@@ -37,13 +37,19 @@ type App struct {
 	mMu                sync.Mutex
 	mSettings          *managed.Settings
 	mClient            *managed.Client
-	mSessions          map[string]*activeSession // serverID → active session
-	mConfigKey         []byte                    // user's server-side config key (cached in memory)
-	mUserConfigs       map[string]string         // "uconf:{serverID}" → config name
-	mUserConfigTunnels map[string]string         // "uconf:{serverID}" → ephemeral daemon tunnel ID (connected only)
-	mWGP               map[string]*wgpSession    // assigned WireGuard profile ID → its connection (connected only)
-	mPollCancel        context.CancelFunc        // cancels background poll loop
-	mAllowImport       bool                      // server policy: may the user import personal profiles
+	mSessions          map[string]*activeSession    // serverID → active session
+	mConfigKey         []byte                       // user's server-side config key (cached in memory)
+	mUserConfigs       map[string]string            // "uconf:{serverID}" → config name
+	mUserConfigTunnels map[string]string            // "uconf:{serverID}" → ephemeral daemon tunnel ID (connected only)
+	mWGP               map[string]*wgpSession       // assigned WireGuard profile ID → its connection (connected only)
+	mPollCancel        context.CancelFunc           // cancels background poll loop
+	mAllowImport       bool                         // server policy: may the user import personal profiles
+	mConnecting        map[string]bool              // connections being brought up, by server or profile
+	mServerDownSince   time.Time                    // when the server stopped answering; zero while it answers
+	mServerHTTPStatus  int                          // what answered instead of it, 0 = nothing
+	mLastOVPN          []managed.OpenVPNProfileInfo // last assigned lists, shown while the server can't be reached
+	mLastWGP           []managed.WGProfileInfo
+	pollKick           chan struct{} // asks the poll loop to check the server now
 
 	quitForUpdate sync.Once // quit once when the service starts installing an update
 }
@@ -61,6 +67,8 @@ func NewApp() *App {
 		mUserConfigTunnels: make(map[string]string),
 		mWGP:               make(map[string]*wgpSession),
 		mAllowImport:       true, // allowed until the server says otherwise
+		mConnecting:        make(map[string]bool),
+		pollKick:           make(chan struct{}, 1),
 	}
 	// Restore encrypted client if device is registered and token exists.
 	// NEVER fall back to unencrypted client when a device ID is present.
@@ -355,6 +363,9 @@ func (a *App) ImportTunnel(name, configContent string) (*ipc.TunnelInfo, error) 
 			if handled := a.handleManagedAuthError(err); handled != nil {
 				return nil, handled
 			}
+			if managed.IsUnavailable(err) {
+				return nil, a.serverErr(err)
+			}
 			return nil, fmt.Errorf("upload config to server: %w", err)
 		}
 		uconfKey := "uconf:" + serverID
@@ -441,6 +452,11 @@ func (a *App) ConnectTunnel(id string) error {
 
 // connectUserConfig fetches a user config from the server, imports it ephemerally, and connects it.
 func (a *App) connectUserConfig(uconfKey string) error {
+	done, err := a.beginConnect(uconfKey)
+	if err != nil {
+		return err
+	}
+	defer done()
 	serverID := strings.TrimPrefix(uconfKey, "uconf:")
 
 	a.mMu.Lock()
@@ -463,6 +479,9 @@ func (a *App) connectUserConfig(uconfKey string) error {
 	// Fetch config encryption key
 	key, err := a.getOrFetchConfigKey(mc)
 	if err != nil {
+		if managed.IsUnavailable(err) {
+			return a.serverErr(err)
+		}
 		return fmt.Errorf("get config key: %w", err)
 	}
 
@@ -471,6 +490,9 @@ func (a *App) connectUserConfig(uconfKey string) error {
 	if err != nil {
 		if handled := a.handleManagedAuthError(err); handled != nil {
 			return handled
+		}
+		if managed.IsUnavailable(err) {
+			return a.serverErr(err)
 		}
 		return fmt.Errorf("download config: %w", err)
 	}
@@ -672,7 +694,7 @@ func (a *App) ManagedLogin(username, password, totpCode string) (*ManagedLoginRe
 
 	resp, err := loginClient.Login(username, password, totpCode)
 	if err != nil {
-		return nil, err
+		return nil, a.serverErr(err)
 	}
 
 	if resp.RequireTOTP {
@@ -745,7 +767,7 @@ func (a *App) ManagedLoginWithPush(username, password, pushAuthID string) (*Mana
 
 	resp, err := loginClient.LoginWithPush(username, password, pushAuthID)
 	if err != nil {
-		return nil, err
+		return nil, a.serverErr(err)
 	}
 
 	a.mMu.Lock()
@@ -799,6 +821,7 @@ func (a *App) ManagedLogout() error {
 	a.mUserConfigs = make(map[string]string)
 	a.mUserConfigTunnels = make(map[string]string)
 	a.mConfigKey = nil
+	a.mLastOVPN, a.mLastWGP = nil, nil
 	a.mClient = nil
 	a.mSettings.Token = ""
 	a.mSettings.Username = ""
@@ -843,7 +866,7 @@ func (a *App) ManagedCreatePushAuth(context string) (map[string]any, error) {
 		if handled := a.handleManagedAuthError(err); handled != nil {
 			return nil, handled
 		}
-		return nil, err
+		return nil, a.serverErr(err)
 	}
 	return map[string]any{
 		"request_id": resp.RequestID,
@@ -894,6 +917,11 @@ func (a *App) managedConnectInternal(serverID, serverName, totpCode, pushAuthID 
 	if err := a.ensureConnected(); err != nil {
 		return nil, err
 	}
+	done, err := a.beginConnect(serverID)
+	if err != nil {
+		return nil, err
+	}
+	defer done()
 
 	a.mMu.Lock()
 	mc := a.mClient
@@ -922,6 +950,9 @@ func (a *App) managedConnectInternal(serverID, serverName, totpCode, pushAuthID 
 	if err != nil {
 		if handled := a.handleManagedAuthError(err); handled != nil {
 			return nil, handled
+		}
+		if managed.IsUnavailable(err) {
+			return nil, a.serverErr(err)
 		}
 		return nil, fmt.Errorf("session creation failed: %w", err)
 	}
@@ -967,8 +998,16 @@ func (a *App) managedConnectInternal(serverID, serverName, totpCode, pushAuthID 
 
 func (a *App) connectManagedEndpointCandidates(tunnelName, wgConfig string, endpoints []managed.EndpointCandidate) (*ipc.TunnelInfo, error) {
 	configs := endpointConfigs(wgConfig, endpoints)
+	deadline := time.Now().Add(connectCandidatesTimeout)
 	var lastErr error
 	for i, cfg := range configs {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			break
+		}
+		if remaining > handshakeTimeout {
+			remaining = handshakeTimeout
+		}
 		tunnel, err := a.client.ImportEphemeralTunnel(tunnelName, cfg)
 		if err != nil {
 			lastErr = fmt.Errorf("tunnel import failed: %w", err)
@@ -979,7 +1018,7 @@ func (a *App) connectManagedEndpointCandidates(tunnelName, wgConfig string, endp
 			lastErr = fmt.Errorf("tunnel connect failed: %w", err)
 			continue
 		}
-		if waitForHandshake(a.client, tunnel.ID, 10*time.Second) {
+		if waitForHandshake(a.client, tunnel.ID, remaining) {
 			return tunnel, nil
 		}
 		a.client.DisconnectTunnel(tunnel.ID)
@@ -990,6 +1029,30 @@ func (a *App) connectManagedEndpointCandidates(tunnelName, wgConfig string, endp
 		lastErr = fmt.Errorf("tunnel connect failed")
 	}
 	return nil, lastErr
+}
+
+// The connect button waits for these (see CONNECT_TIMEOUT_MS in App.tsx). If it
+// gave up first it would say "not connected" while the tunnel was coming up.
+const (
+	handshakeTimeout         = 10 * time.Second
+	connectCandidatesTimeout = 25 * time.Second
+)
+
+// beginConnect claims key (a server or profile) until the returned function is
+// called. A second connect while one is running would create a second session
+// and tunnel for the same connection, one of which nothing would track.
+func (a *App) beginConnect(key string) (func(), error) {
+	a.mMu.Lock()
+	defer a.mMu.Unlock()
+	if a.mConnecting[key] {
+		return nil, errors.New(tr("err.connectInProgress"))
+	}
+	a.mConnecting[key] = true
+	return func() {
+		a.mMu.Lock()
+		delete(a.mConnecting, key)
+		a.mMu.Unlock()
+	}, nil
 }
 
 func endpointConfigs(base string, endpoints []managed.EndpointCandidate) []string {
@@ -1161,6 +1224,7 @@ func (a *App) handleRevoked() {
 	a.mUserConfigs = make(map[string]string)
 	a.mUserConfigTunnels = make(map[string]string)
 	a.mConfigKey = nil
+	a.mLastOVPN, a.mLastWGP = nil, nil
 	a.mClient = nil
 
 	// Replace settings with a blank struct so in-memory state is clean
@@ -1206,6 +1270,7 @@ func (a *App) softLogout(reason string) {
 	a.mUserConfigs = make(map[string]string)
 	a.mUserConfigTunnels = make(map[string]string)
 	a.mConfigKey = nil
+	a.mLastOVPN, a.mLastWGP = nil, nil
 	a.mClient = nil
 	// Clear only the session; keep ServerURL, Username, VPNName, TOTPEnabled,
 	// DeviceID, keys, Mode and SetupDone so re-login needs password/2FA only.
@@ -1376,6 +1441,9 @@ func (a *App) ManagedRegisterDevice(serverURL, deviceName string) error {
 	client := managed.NewClient(serverURL, "")
 	resp, err := client.Register(deviceName, pubKey)
 	if err != nil {
+		if managed.IsUnavailable(err) {
+			return friendlyServerErr(err, serverURL)
+		}
 		return fmt.Errorf("registration failed: %w", err)
 	}
 	a.mMu.Lock()
@@ -1493,49 +1561,29 @@ func (a *App) stopPollLoop() {
 		a.mPollCancel = nil
 	}
 	a.mMu.Unlock()
+	a.setServerUp() // nothing is checking it any more, so don't keep warning
 }
 
-// pollLoop syncs server config metadata every 10 seconds and checks for revocation
-// and token validity (catches password changes, user disabled, etc.).
+// pollLoop syncs server config metadata, checks for revocation and token validity
+// (catches password changes, user disabled, etc.) and notices when the server
+// can't be reached. It runs until the session ends, whatever the server does.
 func (a *App) pollLoop(ctx context.Context, mc *managed.Client) {
-	ticker := time.NewTicker(10 * time.Second)
-	defer ticker.Stop()
+	fails := 0
+	timer := time.NewTimer(0) // check right away: the app may have started during an outage
+	defer timer.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
-			// Check token is still valid (detects password change, user disabled, etc.)
-			// The server may hand back a renewed token to keep an active session alive.
-			refreshed, err := mc.CheckAuth()
-			if err != nil {
-				if handled := a.handleManagedAuthError(err); handled != nil {
-					return
-				}
-				log.Printf("poll: auth check failed: %v — forcing re-login", err)
-				return
-			}
-			if refreshed != "" {
-				a.mMu.Lock()
-				a.mSettings.Token = refreshed
-				err := a.mSettings.Save()
-				a.mMu.Unlock()
-				if err != nil {
-					log.Printf("poll: persist refreshed token: %v", err)
-				}
-			}
-
-			if err := a.syncServerConfigs(mc); err != nil {
-				if handled := a.handleManagedAuthError(err); handled != nil {
-					return
-				}
-				log.Printf("poll: sync error: %v", err)
-			}
-			// Notify the frontend so it can refresh the server list.
-			if a.ctx != nil {
-				runtime.EventsEmit(a.ctx, "servers.changed")
-			}
+		case <-a.pollKick:
+		case <-timer.C:
 		}
+		next, stop := a.checkServer(ctx, mc, &fails)
+		if stop {
+			return
+		}
+		timer.Stop()
+		timer.Reset(next)
 	}
 }
 
@@ -1552,7 +1600,11 @@ func (a *App) keepaliveLoop(ctx context.Context, mc *managed.Client, serverID, s
 				if handled := a.handleManagedAuthError(err); handled != nil {
 					return
 				}
-				log.Printf("Keepalive failed for session %s (server %s): %v — tearing down", sessionID, serverID, err)
+				if !keepaliveEndsSession(err) {
+					log.Printf("Keepalive failed for session %s (server %s): %v — keeping the tunnel up", sessionID, serverID, err)
+					continue
+				}
+				log.Printf("Session %s (server %s) ended by the server: %v — tearing down", sessionID, serverID, err)
 				a.mMu.Lock()
 				if s, ok := a.mSessions[serverID]; ok && s.sessionID == sessionID {
 					delete(a.mSessions, serverID)

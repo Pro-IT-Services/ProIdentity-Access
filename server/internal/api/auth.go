@@ -1,7 +1,9 @@
 package api
 
 import (
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -41,7 +43,20 @@ const (
 	loginFailureWindow = 15 * time.Minute
 	loginLockDuration  = 15 * time.Minute
 	loginLockThreshold = 5
+
+	maxLoginNameBytes = 254 // longest valid email address
+	maxPasswordBytes  = 1024
 )
+
+// dummyPasswordHash is a bcrypt hash of a random string, checked against
+// sign-ins for unknown names so they cost the same time as real ones.
+var dummyPasswordHash = func() string {
+	h, err := auth.HashPassword(newUUID())
+	if err != nil {
+		panic(err)
+	}
+	return h
+}()
 
 // POST /api/v1/auth/login
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
@@ -58,6 +73,11 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	req.Username = strings.TrimSpace(req.Username)
 	if req.Username == "" || req.Password == "" {
 		jsonError(w, http.StatusBadRequest, "username and password required")
+		return
+	}
+	// Bound what a single request can make the server hash, store and log.
+	if len(req.Username) > maxLoginNameBytes || len(req.Password) > maxPasswordBytes {
+		jsonError(w, http.StatusBadRequest, "username or password too long")
 		return
 	}
 
@@ -81,27 +101,36 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Retry-After", fmt.Sprintf("%.0f", time.Until(lockedUntil).Seconds()))
 		jsonError(w, http.StatusTooManyRequests, "too many failed login attempts")
 	}
-	if lockedUntil, locked := loginLocked(req.Username); locked {
+	if lockedUntil, locked := loginLocked(signInKey(req.Username)); locked {
 		lockedOut(lockedUntil)
 		return
 	}
 
 	user, err := s.findLoginUser(req.Username)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		// Not "wrong password": the user would keep retrying a correct one.
+		jsonError(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
 	if err != nil {
-		recordLoginFailure(req.Username)
+		// No lockout state for names that aren't accounts: that state would
+		// grow with every random string sent (the per-IP rate limit covers
+		// guessing here). Hash anyway so the reply takes as long as for a
+		// real account and doesn't reveal which names exist.
+		auth.CheckPassword(dummyPasswordHash, req.Password)
 		logFail("unknown user", http.StatusUnauthorized)
 		jsonError(w, http.StatusUnauthorized, "invalid credentials")
 		return
 	}
 	// From here failures count against the account, not what was typed, so
 	// alternating between username and email gives no extra attempts.
-	if lockedUntil, locked := loginLocked(user.Username); locked {
+	if lockedUntil, locked := loginLocked(signInKey(user.Username)); locked {
 		lockedOut(lockedUntil)
 		return
 	}
 
 	if !auth.CheckPassword(user.PasswordHash, req.Password) {
-		recordLoginFailure(user.Username)
+		recordLoginFailure(signInKey(user.Username))
 		logFail("bad password", http.StatusUnauthorized)
 		jsonError(w, http.StatusUnauthorized, "invalid credentials")
 		return
@@ -148,20 +177,20 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		// Push auth path — verify the push request is approved.
 		if req.PushAuthID != "" {
 			pc := s.pushAuthClient()
-			if pc == nil {
+			if pc == nil || !s.pushAuthEnabled() {
 				jsonError(w, http.StatusInternalServerError, "push auth not configured")
 				return
 			}
 			if err := verifyBoundPushAuth(pc, req.PushAuthID, user.ID, "login"); err != nil {
-				recordLoginFailure(user.Username)
+				recordLoginFailure(signInKey(user.Username))
 				logFail("push auth not approved", http.StatusUnauthorized)
 				jsonError(w, http.StatusUnauthorized, "push auth not approved")
 				return
 			}
 		} else if req.TOTPCode != "" {
 			// TOTP code path — verify locally.
-			if user.TOTPSecret == nil || !auth.ValidateTOTP(*user.TOTPSecret, req.TOTPCode) {
-				recordLoginFailure(user.Username)
+			if !checkTOTP(user.ID, "login", user.TOTPSecret, req.TOTPCode) {
+				recordLoginFailure(signInKey(user.Username))
 				logFail("bad totp", http.StatusUnauthorized)
 				jsonError(w, http.StatusUnauthorized, "invalid 2FA code")
 				return
@@ -174,8 +203,8 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusInternalServerError, "token error")
 		return
 	}
-	clearLoginFailures(req.Username)
-	clearLoginFailures(user.Username)
+	clearLoginFailures(signInKey(req.Username))
+	clearLoginFailures(signInKey(user.Username))
 
 	// Link installation to user if this request came from a registered device
 	if deviceID := r.Header.Get("X-Device-ID"); deviceID != "" {
@@ -213,12 +242,27 @@ func (s *Server) findLoginUser(login string) (model.User, error) {
 	return user, err
 }
 
-func loginFailureKey(username string) string {
-	return strings.ToLower(strings.TrimSpace(username))
+// Lockout state is keyed by a namespaced key, so no typed sign-in name can
+// collide with another account's second-factor key.
+
+// signInKey is the lockout key for failed sign-ins to an account name.
+func signInKey(name string) string {
+	name = strings.ToLower(strings.TrimSpace(name))
+	if name == "" {
+		return ""
+	}
+	return "login:" + name
 }
 
-func loginLocked(username string) (time.Time, bool) {
-	key := loginFailureKey(username)
+// secondFactorKey is the lockout key for wrong 2FA codes from someone who is
+// already signed in (connect, turning 2FA off). It is separate from the
+// sign-in key so that strangers guessing a person's password can't stop that
+// person from connecting.
+func secondFactorKey(userID string) string {
+	return "2fa:" + userID
+}
+
+func loginLocked(key string) (time.Time, bool) {
 	if key == "" {
 		return time.Time{}, false
 	}
@@ -235,14 +279,20 @@ func loginLocked(username string) (time.Time, bool) {
 	return state.LockedUntil, true
 }
 
-func recordLoginFailure(username string) {
-	key := loginFailureKey(username)
+func recordLoginFailure(key string) {
 	if key == "" {
 		return
 	}
 	now := time.Now()
 	loginFailMu.Lock()
 	defer loginFailMu.Unlock()
+	if len(loginFails) > 1000 {
+		for k, st := range loginFails {
+			if now.Sub(st.WindowStart) > loginFailureWindow && now.After(st.LockedUntil) {
+				delete(loginFails, k)
+			}
+		}
+	}
 	state := loginFails[key]
 	if state == nil || now.Sub(state.WindowStart) > loginFailureWindow {
 		state = &loginFailure{WindowStart: now}
@@ -254,14 +304,59 @@ func recordLoginFailure(username string) {
 	}
 }
 
-func clearLoginFailures(username string) {
-	key := loginFailureKey(username)
+func clearLoginFailures(key string) {
 	if key == "" {
 		return
 	}
 	loginFailMu.Lock()
 	delete(loginFails, key)
 	loginFailMu.Unlock()
+}
+
+var (
+	totpUsedMu sync.Mutex
+	totpUsed   = map[string]int64{} // userID|purpose -> last accepted step
+)
+
+// checkTOTP validates code against the user's active secret and consumes its
+// time step for purpose ("login", "session", "disable"): a later call for the
+// same purpose only accepts a code from a later step, so an observed code
+// can't be replayed. Purposes are separate so signing in and then connecting
+// within the same 30 seconds, with the same code on screen, still works.
+func checkTOTP(userID, purpose string, secret *string, code string) bool {
+	if secret == nil || *secret == "" {
+		return false
+	}
+	step, ok := auth.MatchTOTPStep(*secret, strings.TrimSpace(code), time.Now())
+	if !ok {
+		return false
+	}
+	key := userID + "|" + purpose
+	totpUsedMu.Lock()
+	defer totpUsedMu.Unlock()
+	if last, seen := totpUsed[key]; seen && step <= last {
+		return false
+	}
+	// Turning 2FA off must not accept a code already used for anything else
+	// (say, one seen at sign-in by someone holding a stolen session token).
+	if purpose == "disable" {
+		for _, other := range []string{"login", "session"} {
+			if last, seen := totpUsed[userID+"|"+other]; seen && step <= last {
+				return false
+			}
+		}
+	}
+	totpUsed[key] = step
+	// Entries older than the skew window can't block anything any more.
+	if len(totpUsed) > 10000 {
+		cur := time.Now().Unix() / 30
+		for k, v := range totpUsed {
+			if v < cur-2 {
+				delete(totpUsed, k)
+			}
+		}
+	}
+	return true
 }
 
 // GET /api/v1/auth/me
@@ -329,16 +424,28 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 	jsonOK(w, map[string]bool{"ok": true})
 }
 
-// POST /api/v1/auth/totp/setup — initiate TOTP setup for authenticated user
+// POST /api/v1/auth/totp/setup — initiate TOTP setup for authenticated user.
+// The new secret is staged; the active one (if any) is untouched until
+// /auth/totp/confirm proves the new one works. While 2FA is on, setup is
+// refused: turning it off first needs a current code, so a stolen session
+// token alone can't swap in an attacker's authenticator.
 func (s *Server) handleTOTPSetup(w http.ResponseWriter, r *http.Request) {
 	claims := claimsFrom(r)
+	var enabled bool
+	if err := s.db.Get(&enabled, "SELECT totp_enabled FROM users WHERE id=?", claims.UserID); err != nil {
+		jsonError(w, http.StatusNotFound, "user not found")
+		return
+	}
+	if enabled {
+		jsonError(w, http.StatusConflict, "2FA is already on: turn it off first, then set it up again")
+		return
+	}
 	secret, uri, err := auth.GenerateTOTP(claims.Username, "ProIdentity Access")
 	if err != nil {
 		jsonError(w, http.StatusInternalServerError, "generate totp failed")
 		return
 	}
-	// Store secret temporarily (user must confirm before enabling)
-	_, err = s.db.Exec("UPDATE users SET totp_secret=? WHERE id=?", secret, claims.UserID)
+	_, err = s.db.Exec("UPDATE users SET totp_pending_secret=? WHERE id=?", secret, claims.UserID)
 	if err != nil {
 		jsonError(w, http.StatusInternalServerError, "store secret failed")
 		return
@@ -357,15 +464,17 @@ func (s *Server) handleTOTPConfirm(w http.ResponseWriter, r *http.Request) {
 	}
 	claims := claimsFrom(r)
 	var secret *string
-	if err := s.db.Get(&secret, "SELECT totp_secret FROM users WHERE id=?", claims.UserID); err != nil || secret == nil {
+	if err := s.db.Get(&secret, "SELECT totp_pending_secret FROM users WHERE id=?", claims.UserID); err != nil || secret == nil {
 		jsonError(w, http.StatusBadRequest, "no pending TOTP setup")
 		return
 	}
-	if !auth.ValidateTOTP(*secret, req.Code) {
+	if _, ok := auth.MatchTOTPStep(*secret, strings.TrimSpace(req.Code), time.Now()); !ok {
 		jsonError(w, http.StatusBadRequest, "invalid code")
 		return
 	}
-	_, err := s.db.Exec("UPDATE users SET totp_enabled=1 WHERE id=?", claims.UserID)
+	_, err := s.db.Exec(`UPDATE users
+		SET totp_secret=totp_pending_secret, totp_pending_secret=NULL, totp_enabled=1
+		WHERE id=? AND totp_pending_secret=?`, claims.UserID, *secret)
 	if err != nil {
 		jsonError(w, http.StatusInternalServerError, "enable totp failed")
 		return
@@ -388,11 +497,19 @@ func (s *Server) handleTOTPDisable(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusNotFound, "user not found")
 		return
 	}
-	if user.TOTPEnabled && (user.TOTPSecret == nil || !auth.ValidateTOTP(*user.TOTPSecret, req.Code)) {
-		jsonError(w, http.StatusUnauthorized, "invalid code")
-		return
+	if user.TOTPEnabled {
+		if lockedUntil, locked := loginLocked(secondFactorKey(user.ID)); locked {
+			w.Header().Set("Retry-After", fmt.Sprintf("%.0f", time.Until(lockedUntil).Seconds()))
+			jsonError(w, http.StatusTooManyRequests, "too many failed attempts")
+			return
+		}
+		if !checkTOTP(user.ID, "disable", user.TOTPSecret, req.Code) {
+			recordLoginFailure(secondFactorKey(user.ID))
+			jsonError(w, http.StatusUnauthorized, "invalid code")
+			return
+		}
 	}
-	_, err := s.db.Exec("UPDATE users SET totp_enabled=0, totp_secret=NULL WHERE id=?", claims.UserID)
+	_, err := s.db.Exec("UPDATE users SET totp_enabled=0, totp_secret=NULL, totp_pending_secret=NULL WHERE id=?", claims.UserID)
 	if err != nil {
 		jsonError(w, http.StatusInternalServerError, "disable totp failed")
 		return

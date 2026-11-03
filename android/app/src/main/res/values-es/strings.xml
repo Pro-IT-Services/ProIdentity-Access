@@ -209,6 +209,16 @@
     <string name="error_server_url_https">La URL del servidor debe usar HTTPS</string>
     <string name="error_server_url_query">La URL del servidor no debe incluir una consulta ni un fragmento</string>
     <string name="error_server_http">El servidor devolvió un error (HTTP %1$d).</string>
+    <string name="server_unreachable_title">No se puede conectar con %1$s</string>
+    <string name="server_problem_title">%1$s tiene un problema (HTTP %2$d)</string>
+    <string name="server_check_internet">Compruebe su conexión a Internet; es posible que el servidor tampoco esté disponible.</string>
+    <string name="server_status_body">Las conexiones ya activas se mantienen. No se pueden iniciar nuevas conexiones desde este servidor hasta que vuelva a estar disponible.</string>
+    <string name="server_down_since">Desde las %1$s. Reintentando automáticamente.</string>
+    <string name="server_retry_now">Reintentar ahora</string>
+    <string name="server_restored">Se ha restablecido la conexión con %1$s.</string>
+    <string name="session_ended">El servidor finalizó esta sesión de VPN. Conéctese de nuevo.</string>
+    <string name="error_server_unreachable">No se puede conectar con %1$s. Compruebe su conexión a Internet; es posible que el servidor tampoco esté disponible.</string>
+    <string name="error_server_problem">%1$s tiene un problema en este momento (HTTP %2$d). Inténtelo de nuevo en un momento.</string>
     <string name="settings_language">Idioma</string>
     <string name="settings_language_system">Predeterminado del sistema</string>
     <string name="home_section_access">ProIdentity Access</string>

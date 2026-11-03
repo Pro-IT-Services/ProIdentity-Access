@@ -212,6 +212,16 @@
     <string name="error_server_url_https">Adresa servera musí používať HTTPS</string>
     <string name="error_server_url_query">Adresa servera nesmie obsahovať parametre ani fragment</string>
     <string name="error_server_http">Server vrátil chybu (HTTP %1$d).</string>
+    <string name="server_unreachable_title">Nedá sa spojiť so serverom %1$s</string>
+    <string name="server_problem_title">Server %1$s má problém (HTTP %2$d)</string>
+    <string name="server_check_internet">Skontrolujte pripojenie na internet; server môže byť aj mimo prevádzky.</string>
+    <string name="server_status_body">Pripojenia, ktoré už bežia, zostanú zachované. Nové pripojenia z tohto servera sa nedajú spustiť, kým nebude opäť dostupný.</string>
+    <string name="server_down_since">Od %1$s. Automaticky skúšam znova.</string>
+    <string name="server_retry_now">Skúsiť znova</string>
+    <string name="server_restored">Spojenie so serverom %1$s je obnovené.</string>
+    <string name="session_ended">Server ukončil túto reláciu VPN. Pripojte sa znova.</string>
+    <string name="error_server_unreachable">Nedá sa spojiť so serverom %1$s. Skontrolujte pripojenie na internet; server môže byť aj mimo prevádzky.</string>
+    <string name="error_server_problem">Server %1$s má momentálne problém (HTTP %2$d). Skúste to znova o chvíľu.</string>
     <string name="settings_language">Jazyk</string>
     <string name="settings_language_system">Podľa systému</string>
     <string name="home_section_access">ProIdentity Access</string>

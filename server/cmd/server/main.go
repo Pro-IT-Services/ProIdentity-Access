@@ -66,6 +66,12 @@ func main() {
 	if err != nil {
 		log.Fatalf("firewall: %v", err)
 	}
+	// No session survives a restart (see TerminateAll below), so no per-client
+	// ACCEPT rule should either. Rules left by a crash or by an older version
+	// would otherwise keep granting access to whoever gets that address next.
+	if err := fwMgr.FlushAll(); err != nil {
+		log.Fatalf("firewall: %v", err)
+	}
 
 	// WireGuard registry — starts all active servers from DB
 	registry := wireguard.NewRegistry(database, fwMgr)

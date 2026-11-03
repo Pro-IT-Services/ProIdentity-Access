@@ -1,12 +1,12 @@
 {
   "platform": "windows-amd64",
-  "version": "0.7.24",
-  "filename": "ProIdentity-Access-0.7.24.msi",
-  "url": "/api/v1/client-updates/windows-amd64/ProIdentity-Access-0.7.24.msi",
-  "sha256": "32840432d508839691f4e0ece08329f34597d4a7d69e47142346b66ab36499d7",
-  "size": 11268096,
-  "published_at": "2026-10-26T17:41:32Z",
+  "version": "0.7.25",
+  "filename": "ProIdentity-Access-0.7.25.msi",
+  "url": "/api/v1/client-updates/windows-amd64/ProIdentity-Access-0.7.25.msi",
+  "sha256": "50e5a72dd8611c4c2bef459634423c941a6d09ac5b8a157e22ab070f1a5434b6",
+  "size": 11288576,
+  "published_at": "2026-11-03T16:09:34Z",
   "mandatory": false,
-  "signature": "YuNXXdTHAOWqqveee6hmf8HPyo3NeI0ZSblulM/TZXGglR9dmXy0Piw6kuqeJvSvEafnPid6YFCfZphNx61RAA==",
-  "latest_version": "0.7.24"
+  "signature": "Q1aA2+OLvuZhrmCPrGIoY0YBd8R3syAgWQRKPRo9RCj7ySs/M716BV86bbLmAJi0MtSo7+p7BzxFqfe+VIiwCg==",
+  "latest_version": "0.7.25"
 }

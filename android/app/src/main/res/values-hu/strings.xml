@@ -209,6 +209,16 @@
     <string name="error_server_url_https">A kiszolgáló URL-címének HTTPS-t kell használnia</string>
     <string name="error_server_url_query">A kiszolgáló URL-címe nem tartalmazhat lekérdezést vagy töredéket</string>
     <string name="error_server_http">A kiszolgáló hibát adott vissza (HTTP %1$d).</string>
+    <string name="server_unreachable_title">A(z) %1$s nem érhető el</string>
+    <string name="server_problem_title">A(z) %1$s kiszolgálónál hiba van (HTTP %2$d)</string>
+    <string name="server_check_internet">Ellenőrizze az internetkapcsolatot; a kiszolgáló is leállhatott.</string>
+    <string name="server_status_body">A már aktív kapcsolatok megmaradnak. Erről a kiszolgálóról új kapcsolat nem indítható, amíg újra elérhető nem lesz.</string>
+    <string name="server_down_since">Ennyi óta: %1$s. Automatikus újrapróbálás.</string>
+    <string name="server_retry_now">Újrapróbálás</string>
+    <string name="server_restored">A kapcsolat a(z) %1$s kiszolgálóval helyreállt.</string>
+    <string name="session_ended">A kiszolgáló befejezte ezt a VPN-munkamenetet. Csatlakozzon újra.</string>
+    <string name="error_server_unreachable">A(z) %1$s nem érhető el. Ellenőrizze az internetkapcsolatot; a kiszolgáló is leállhatott.</string>
+    <string name="error_server_problem">A(z) %1$s kiszolgálónál most hiba van (HTTP %2$d). Próbálja újra kicsit később.</string>
     <string name="settings_language">Nyelv</string>
     <string name="settings_language_system">Rendszer szerinti</string>
     <string name="home_section_access">ProIdentity Access</string>

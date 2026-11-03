@@ -11,6 +11,7 @@ type User struct {
 	PasswordHash       string     `db:"password_hash" json:"-"`
 	TOTPSecret         *string    `db:"totp_secret"   json:"-"`
 	TOTPEnabled        bool       `db:"totp_enabled"  json:"totp_enabled"`
+	TOTPPendingSecret  *string    `db:"totp_pending_secret" json:"-"`
 	IsAdmin            bool       `db:"is_admin"      json:"is_admin"`
 	IsActive           bool       `db:"is_active"     json:"is_active"`
 	ConfigKey          []byte     `db:"config_key"    json:"-"`

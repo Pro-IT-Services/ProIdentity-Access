@@ -100,3 +100,39 @@ func LoadUserPermissions(db *sqlx.DB, userID string, isAdmin bool) ([]Perm, erro
 	}
 	return out, nil
 }
+
+// IsKnownPerm reports whether p is in the catalog.
+func IsKnownPerm(p Perm) bool {
+	for _, k := range AllPerms() {
+		if k == p {
+			return true
+		}
+	}
+	return false
+}
+
+// IsSubset reports whether every permission in sub is also in super. Admin
+// delegation uses it so nobody can grant, or act on someone holding, more
+// than they hold themselves.
+func IsSubset(sub, super []Perm) bool {
+	have := make(map[Perm]struct{}, len(super))
+	for _, p := range super {
+		have[p] = struct{}{}
+	}
+	for _, p := range sub {
+		if _, ok := have[p]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// DecodePerms parses a role's permissions column (a JSON array).
+func DecodePerms(raw *string) []Perm {
+	if raw == nil || *raw == "" {
+		return nil
+	}
+	var perms []Perm
+	_ = json.Unmarshal([]byte(*raw), &perms)
+	return perms
+}

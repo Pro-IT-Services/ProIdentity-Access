@@ -7,10 +7,33 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/jmoiron/sqlx"
+	"proidentity/internal/auth"
 	"proidentity/internal/model"
 )
 
 type GroupHandler struct{ DB *sqlx.DB }
+
+// canChangeRole reports whether the caller may change or delete role id. A
+// delegated admin may not touch a role they belong to (that would let them
+// grant themselves anything) or a role holding permissions they lack.
+func (h *GroupHandler) canChangeRole(r *http.Request, id string) bool {
+	mine, full, err := callerPerms(h.DB, r)
+	if err != nil {
+		return false
+	}
+	if full {
+		return true
+	}
+	var member int
+	if err := h.DB.Get(&member, "SELECT COUNT(*) FROM user_groups WHERE user_id=? AND group_id=?", claimsFrom(r).UserID, id); err != nil || member > 0 {
+		return false
+	}
+	var raw *string
+	if err := h.DB.Get(&raw, "SELECT permissions FROM `groups` WHERE id=?", id); err != nil {
+		return false
+	}
+	return auth.IsSubset(auth.DecodePerms(raw), mine)
+}
 
 // listRow extends model.Group with permissions decoded from JSON.
 type listRow struct {
@@ -89,6 +112,10 @@ func (h *GroupHandler) Update(w http.ResponseWriter, r *http.Request) {
 
 func (h *GroupHandler) Delete(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
+	if !h.canChangeRole(r, id) {
+		jsonError(w, http.StatusForbidden, "not allowed to change this role")
+		return
+	}
 	h.DB.Exec("DELETE FROM `groups` WHERE id=?", id)
 	jsonOK(w, map[string]bool{"ok": true})
 }
@@ -105,6 +132,22 @@ func (h *GroupHandler) UpdatePermissions(w http.ResponseWriter, r *http.Request)
 	}
 	if req.Permissions == nil {
 		req.Permissions = []string{}
+	}
+	perms := make([]auth.Perm, 0, len(req.Permissions))
+	for _, p := range req.Permissions {
+		if !auth.IsKnownPerm(auth.Perm(p)) {
+			jsonError(w, 400, "unknown permission: "+p)
+			return
+		}
+		perms = append(perms, auth.Perm(p))
+	}
+	if !h.canChangeRole(r, id) {
+		jsonError(w, http.StatusForbidden, "not allowed to change this role")
+		return
+	}
+	if mine, full, err := callerPerms(h.DB, r); err != nil || (!full && !auth.IsSubset(perms, mine)) {
+		jsonError(w, http.StatusForbidden, "cannot grant permissions you don't have")
+		return
 	}
 	b, err := json.Marshal(req.Permissions)
 	if err != nil {

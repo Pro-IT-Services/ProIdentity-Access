@@ -104,6 +104,8 @@ nano .env
 | `PROIDENTITY_TRUSTED_PROXIES` | Recommended | private networks | Reverse proxy IPs/CIDRs allowed to pass client IP headers. |
 | `PROIDENTITY_TRUST_LOOPBACK_PROXY` | Recommended | `1` | Trust proxy headers from same-host reverse proxies. |
 | `PROIDENTITY_DISABLE_X_FORWARDED_FOR` | Optional | empty | Set to `1` to ignore `X-Forwarded-For`. |
+| `PROIDENTITY_TRUST_FORWARDED_HEADER` | Optional | empty | Set to `1` to read the RFC 7239 `Forwarded` header from trusted proxies. Only do this if your proxy overwrites it; nginx passes a client-sent one through unless you add `proxy_set_header Forwarded "";`. |
+| `PROIDENTITY_WG_INPUT_FILTER` | Optional | empty | Set to `off` to stop filtering what VPN clients can reach on the gateway host itself (by default only ping, DNS and granted resources are allowed). |
 | `WG_ADMIN_USER` | Yes on first boot | `admin` | Initial admin username. |
 | `WG_ADMIN_EMAIL` | Recommended | `admin@localhost` | Initial admin email. |
 | `WG_ADMIN_PASS` | Yes on first boot | generated or placeholder | Initial admin password. |
@@ -148,6 +150,7 @@ server {
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Forwarded "";
     }
 }
 ```

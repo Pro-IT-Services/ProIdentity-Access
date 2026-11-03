@@ -2,6 +2,8 @@ package api
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"net/http"
 	"strings"
 
@@ -36,6 +38,12 @@ func (s *Server) Authenticate(next http.Handler) http.Handler {
 			IsActive bool   `db:"is_active"`
 		}
 		if err := s.db.Get(&current, "SELECT username, is_admin, is_active FROM users WHERE id=?", claims.UserID); err != nil {
+			// Only a missing account invalidates the token. If the database is
+			// briefly unavailable, a 401 would sign every client out.
+			if !errors.Is(err, sql.ErrNoRows) {
+				jsonError(w, http.StatusServiceUnavailable, err.Error())
+				return
+			}
 			jsonError(w, http.StatusUnauthorized, "invalid token")
 			return
 		}

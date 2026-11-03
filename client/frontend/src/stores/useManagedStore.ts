@@ -51,8 +51,15 @@ export const useManagedStore = create<ManagedStore>((set, get) => ({
         error: null,
       }))
       set({ servers })
-    } catch (e) {
-      set({ error: String(e) })
+    } catch {
+      // Keep the list: a failed refresh doesn't mean the servers are gone, and
+      // the status banner explains why it isn't updating. What's connected on
+      // this device doesn't depend on the server.
+      const active = await api.managedActiveServers().catch(() => null)
+      if (active) {
+        const activeSet = new Set(active)
+        set(s => ({ servers: s.servers.map(ss => ({ ...ss, connected: activeSet.has(ss.server.id) })) }))
+      }
     }
   },
 

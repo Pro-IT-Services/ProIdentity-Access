@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { WindowSetTitle } from '../../wailsjs/runtime/runtime'
 import { MonoChip } from './ui/MonoChip'
 import { useOpenVPNStore, ovpnErrorText } from '../stores/useOpenVPNStore'
+import { useServerStatusStore } from '../stores/useServerStatusStore'
 import { Trash2, ShieldCheck, Plus, FileKey, Building2 } from 'lucide-react'
 import { ConnRow, RowTag } from './ConnRow'
 import type { Status } from './ui/StatusDot'
@@ -36,14 +37,15 @@ export function useOpenVPN() {
   const [openForm, setOpenForm] = useState<string | null>(null)
   const sessions = useOpenVPNStore(s => s.sessions)
   const reloadSessions = useOpenVPNStore(s => s.load)
+  const reachable = useServerStatusStore(s => s.status.reachable)
 
   const reload = useCallback(() => {
     Promise.all([
-      managedListOpenVPNProfiles().then(setProfiles).catch(() => setProfiles([])),
+      managedListOpenVPNProfiles().then(setProfiles).catch(() => {}),
       reloadSessions(),
     ]).finally(() => setLoaded(true))
   }, [reloadSessions])
-  useEffect(() => { reload() }, [reload])
+  useEffect(() => { reload() }, [reload, reachable])
 
   // A connect that stopped for the key passphrase reopens its form to ask for it.
   const askedFor = useRef<Set<string>>(new Set())

@@ -211,6 +211,16 @@
     <string name="error_server_url_https">Adres URL serwera musi używać HTTPS</string>
     <string name="error_server_url_query">Adres URL serwera nie może zawierać zapytania ani fragmentu</string>
     <string name="error_server_http">Serwer zwrócił błąd (HTTP %1$d).</string>
+    <string name="server_unreachable_title">Nie można połączyć się z %1$s</string>
+    <string name="server_problem_title">Serwer %1$s ma problem (HTTP %2$d)</string>
+    <string name="server_check_internet">Proszę sprawdzić połączenie z internetem; serwer może być też niedostępny.</string>
+    <string name="server_status_body">Aktywne połączenia pozostają bez zmian. Nowych połączeń z tego serwera nie można uruchomić, dopóki nie będzie znów dostępny.</string>
+    <string name="server_down_since">Od %1$s. Automatyczne ponawianie.</string>
+    <string name="server_retry_now">Ponów teraz</string>
+    <string name="server_restored">Połączenie z %1$s zostało przywrócone.</string>
+    <string name="session_ended">Serwer zakończył tę sesję VPN. Proszę połączyć się ponownie.</string>
+    <string name="error_server_unreachable">Nie można połączyć się z %1$s. Proszę sprawdzić połączenie z internetem; serwer może być też niedostępny.</string>
+    <string name="error_server_problem">Serwer %1$s ma teraz problem (HTTP %2$d). Proszę spróbować ponownie za chwilę.</string>
     <string name="settings_language">Język</string>
     <string name="settings_language_system">Domyślny systemowy</string>
     <string name="home_section_access">ProIdentity Access</string>

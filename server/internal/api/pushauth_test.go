@@ -65,3 +65,59 @@ func TestFindReusablePendingPushAuthDropsDeniedRequest(t *testing.T) {
 		t.Fatal("denied request stayed in pending registry")
 	}
 }
+
+// An approved push request is accepted once, even when two requests race to
+// use it (the ProIdentity Cloud docs: "approved" counts only once).
+func TestVerifyBoundPushAuthIsSingleUse(t *testing.T) {
+	resetPushAuthStateForTest()
+	t.Cleanup(resetPushAuthStateForTest)
+
+	release := make(chan struct{})
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-release
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"approved"}`))
+	}))
+	defer ts.Close()
+	pc := pushauth.NewClientWithBaseURL("test-key", ts.URL, ts.Client())
+	rememberPushAuth("push-ok", "user-1", "session", "Connect", 120)
+
+	results := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		go func() { results <- verifyBoundPushAuth(pc, "push-ok", "user-1", "session") }()
+	}
+	close(release)
+	var accepted int32
+	for i := 0; i < 2; i++ {
+		if err := <-results; err == nil {
+			atomic.AddInt32(&accepted, 1)
+		}
+	}
+	if accepted != 1 {
+		t.Fatalf("approval accepted %d times, want exactly 1", accepted)
+	}
+	if err := verifyBoundPushAuth(pc, "push-ok", "user-1", "session"); err == nil {
+		t.Fatal("approval accepted again after use")
+	}
+}
+
+// While the person hasn't answered, the request stays usable for a retry.
+func TestVerifyBoundPushAuthKeepsPendingRequest(t *testing.T) {
+	resetPushAuthStateForTest()
+	t.Cleanup(resetPushAuthStateForTest)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"pending"}`))
+	}))
+	defer ts.Close()
+	pc := pushauth.NewClientWithBaseURL("test-key", ts.URL, ts.Client())
+	rememberPushAuth("push-wait", "user-1", "login", "Admin login", 120)
+
+	if err := verifyBoundPushAuth(pc, "push-wait", "user-1", "login"); err == nil {
+		t.Fatal("pending request accepted")
+	}
+	if _, ok := lookupPendingPushAuth("push-wait"); !ok {
+		t.Fatal("pending request dropped; the person could not finish approving")
+	}
+}

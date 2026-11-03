@@ -32,6 +32,54 @@ type APIError struct {
 
 func (e *APIError) Error() string { return e.Message }
 
+// UnavailableError means the server gave no usable answer: nothing came back,
+// a proxy or captive portal answered instead of it, or it reported a failure of
+// its own (5xx). It says nothing about the session or this device, so callers
+// must keep both and try again later.
+type UnavailableError struct {
+	Status int   // the HTTP status that came back, 0 when nothing did
+	Err    error // the network error, if any
+}
+
+func (e *UnavailableError) Error() string {
+	if e.Status != 0 {
+		return fmt.Sprintf("server returned HTTP %d", e.Status)
+	}
+	return fmt.Sprintf("connection failed: %v", e.Err)
+}
+
+func (e *UnavailableError) Unwrap() error { return e.Err }
+
+// IsUnavailable reports whether err means the server could not be used right now.
+func IsUnavailable(err error) bool {
+	var u *UnavailableError
+	return errors.As(err, &u)
+}
+
+// sessionRejected lists the 401 messages that mean the login itself is no
+// longer valid (see Authenticate on the server). Every other 401 is about the
+// request, such as a wrong 2FA code, and must not sign the user out.
+var sessionRejected = map[string]bool{
+	"missing token":     true,
+	"invalid token":     true,
+	"user disabled":     true,
+	"decryption failed": true,
+}
+
+// httpTransport fails fast on a dead server. The client-wide timeout alone would
+// leave the app waiting 15 seconds on every call before saying anything.
+var httpTransport = func() *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.DialContext = (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext
+	t.TLSHandshakeTimeout = 5 * time.Second
+	t.ResponseHeaderTimeout = 12 * time.Second
+	return t
+}()
+
+func newHTTPClient() *http.Client {
+	return &http.Client{Timeout: 15 * time.Second, Transport: httpTransport}
+}
+
 // Client is an HTTP client for the ProIdentity management API.
 type Client struct {
 	BaseURL    string
@@ -45,7 +93,7 @@ func NewClient(baseURL, token string) *Client {
 	return &Client{
 		BaseURL:    strings.TrimRight(baseURL, "/"),
 		Token:      token,
-		httpClient: &http.Client{Timeout: 15 * time.Second},
+		httpClient: newHTTPClient(),
 	}
 }
 
@@ -61,7 +109,7 @@ func NewEncryptedClient(baseURL, token, deviceID, clientPrivKey, serverPubKey st
 		Token:      token,
 		DeviceID:   deviceID,
 		aesKey:     key,
-		httpClient: &http.Client{Timeout: 15 * time.Second},
+		httpClient: newHTTPClient(),
 	}, nil
 }
 
@@ -157,14 +205,18 @@ func (c *Client) GetInfo() (*InfoResponse, error) {
 	if err != nil {
 		return nil, err
 	}
+	req.Header.Set("User-Agent", "ProIdentity-Access")
 	res, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("connection failed: %w", err)
+		return nil, &UnavailableError{Err: err}
 	}
 	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return nil, &UnavailableError{Status: res.StatusCode}
+	}
 	var info InfoResponse
 	if err := json.NewDecoder(res.Body).Decode(&info); err != nil {
-		return nil, err
+		return nil, &UnavailableError{Status: res.StatusCode, Err: err}
 	}
 	return &info, nil
 }
@@ -535,13 +587,13 @@ func (c *Client) do(method, path string, headers map[string]string, body any, ou
 
 	res, err := c.httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("connection failed: %w", err)
+		return &UnavailableError{Err: err}
 	}
 	defer res.Body.Close()
 
 	respBytes, err := io.ReadAll(res.Body)
 	if err != nil {
-		return fmt.Errorf("read response: %w", err)
+		return &UnavailableError{Err: err}
 	}
 
 	// Decrypt the response if this client has a device key
@@ -553,14 +605,13 @@ func (c *Client) do(method, path string, headers map[string]string, body any, ou
 			var plainErr struct {
 				Error string `json:"error"`
 			}
+			if !json.Valid(respBytes) {
+				// Not from our server, which only ever sends JSON: a proxy's
+				// error page or a captive portal.
+				return &UnavailableError{Status: res.StatusCode}
+			}
 			if json.Unmarshal(respBytes, &plainErr) == nil && plainErr.Error != "" {
-				if res.StatusCode == 401 && (plainErr.Error == "device revoked" || plainErr.Error == "unknown device") {
-					return ErrDeviceRevoked
-				}
-				if authRequest && (res.StatusCode == 401 || res.StatusCode == 403) {
-					return ErrAuthInvalid
-				}
-				return fmt.Errorf("%s", plainErr.Error)
+				return classifyHTTPError(res.StatusCode, plainErr.Error, respBytes, authRequest)
 			}
 			return fmt.Errorf("decrypt response: %w", err)
 		}
@@ -572,25 +623,30 @@ func (c *Client) do(method, path string, headers map[string]string, body any, ou
 			Error string `json:"error"`
 		}
 		json.Unmarshal(respBytes, &errResp)
-		if errResp.Error != "" {
-			if res.StatusCode == 401 && (errResp.Error == "device revoked" || errResp.Error == "unknown device") {
-				return ErrDeviceRevoked
-			}
-			if authRequest && (res.StatusCode == 401 || res.StatusCode == 403) {
-				return ErrAuthInvalid
-			}
-			return &APIError{Status: res.StatusCode, Message: errResp.Error, Body: respBytes}
-		}
-		if authRequest && (res.StatusCode == 401 || res.StatusCode == 403) {
-			return ErrAuthInvalid
-		}
-		return fmt.Errorf("HTTP %d", res.StatusCode)
+		return classifyHTTPError(res.StatusCode, errResp.Error, respBytes, authRequest)
 	}
 
 	if out != nil {
-		return json.Unmarshal(respBytes, out)
+		if err := json.Unmarshal(respBytes, out); err != nil {
+			return &UnavailableError{Status: res.StatusCode, Err: err}
+		}
 	}
 	return nil
+}
+
+// classifyHTTPError turns an error response into what it means for the app.
+// msg is the "error" field of our server's JSON body; it is empty when something
+// else answered, so a proxy's 401 or 403 page can't end a session.
+func classifyHTTPError(status int, msg string, body []byte, authRequest bool) error {
+	switch {
+	case status == 401 && (msg == "device revoked" || msg == "unknown device"):
+		return ErrDeviceRevoked
+	case authRequest && status == 401 && sessionRejected[msg]:
+		return ErrAuthInvalid
+	case msg == "" || status >= 500:
+		return &UnavailableError{Status: status}
+	}
+	return &APIError{Status: status, Message: msg, Body: body}
 }
 
 // NormalizeServerURL turns what the user typed into the server's base URL:
