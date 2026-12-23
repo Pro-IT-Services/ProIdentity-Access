@@ -86,8 +86,49 @@ func csvBytes(rows [][]string) []byte {
 	buf.Write([]byte{0xEF, 0xBB, 0xBF}) // UTF-8 BOM
 	cw := csv.NewWriter(&buf)
 	cw.Comma = ';'
-	_ = cw.WriteAll(rows)
+	for _, row := range rows {
+		safe := make([]string, len(row))
+		for i, cell := range row {
+			safe[i] = neutralizeCSVCell(cell)
+		}
+		_ = cw.Write(safe)
+	}
+	cw.Flush()
 	return buf.Bytes()
+}
+
+// neutralizeCSVCell stops a value from running as a formula when the report is
+// opened in a spreadsheet: names and descriptions in reports come from users. A
+// leading apostrophe makes Excel and LibreOffice treat the cell as text.
+//
+// The same goes for text after a separator inside the cell: where Excel expects
+// commas between fields it splits our cells there, and each part is a cell of
+// its own, also when a space or a quote comes first.
+func neutralizeCSVCell(cell string) string {
+	if cell == "-" || cell == "+" { // a lone "-" is the reports' empty placeholder
+		return cell
+	}
+	var b strings.Builder
+	if cell != "" && (cell[0] == '\t' || cell[0] == '\r') {
+		b.WriteByte('\'')
+	}
+	first := true // nothing but spaces and quotes since the last separator
+	for i := 0; i < len(cell); i++ {
+		switch c := cell[i]; c {
+		case ',', ';', '\t', '\r', '\n':
+			first = true
+		case ' ', '"':
+		case '=', '+', '-', '@':
+			if first {
+				b.WriteByte('\'')
+			}
+			first = false
+		default:
+			first = false
+		}
+		b.WriteByte(cell[i])
+	}
+	return b.String()
 }
 
 // ── Access report ─────────────────────────────────────────────────────────

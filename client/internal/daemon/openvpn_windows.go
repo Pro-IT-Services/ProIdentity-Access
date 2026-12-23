@@ -32,6 +32,12 @@ const (
 
 var adapterMu sync.Mutex
 
+// openvpn sets the DNS servers of its adapter itself.
+var (
+	openvpnSetDNS   func(id string, order int, c dnsConfig) error
+	openvpnClearDNS func(id string)
+)
+
 func prepareOpenVPNAdapter(bin, devType string, inUse int) ([]string, error) {
 	tapctl := filepath.Join(filepath.Dir(bin), "tapctl.exe")
 	if _, err := os.Stat(tapctl); err != nil {
@@ -105,6 +111,15 @@ func listAdapters(tapctl, hwid string) (int, map[string]bool, error) {
 		}
 	}
 	return count, names, nil
+}
+
+// createLog creates name in dir, replacing an earlier one. Users can't write to
+// the folder: hardenStorageACL locked it when the service started.
+func createLog(dir, name string) (*os.File, error) {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, err
+	}
+	return os.OpenFile(filepath.Join(dir, name), os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o640)
 }
 
 func runTapctl(tapctl string, args ...string) (string, error) {

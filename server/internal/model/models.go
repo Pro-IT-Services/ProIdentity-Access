@@ -3,21 +3,29 @@ package model
 import "time"
 
 type User struct {
-	ID                 string     `db:"id"            json:"id"`
-	Username           string     `db:"username"      json:"username"`
-	Email              string     `db:"email"         json:"email"`
-	FirstName          string     `db:"first_name"    json:"first_name"`
-	LastName           string     `db:"last_name"     json:"last_name"`
-	PasswordHash       string     `db:"password_hash" json:"-"`
-	TOTPSecret         *string    `db:"totp_secret"   json:"-"`
-	TOTPEnabled        bool       `db:"totp_enabled"  json:"totp_enabled"`
-	TOTPPendingSecret  *string    `db:"totp_pending_secret" json:"-"`
-	IsAdmin            bool       `db:"is_admin"      json:"is_admin"`
-	IsActive           bool       `db:"is_active"     json:"is_active"`
-	ConfigKey          []byte     `db:"config_key"    json:"-"`
+	ID                string  `db:"id"            json:"id"`
+	Username          string  `db:"username"      json:"username"`
+	Email             string  `db:"email"         json:"email"`
+	FirstName         string  `db:"first_name"    json:"first_name"`
+	LastName          string  `db:"last_name"     json:"last_name"`
+	PasswordHash      string  `db:"password_hash" json:"-"`
+	TOTPSecret        *string `db:"totp_secret"   json:"-"`
+	TOTPEnabled       bool    `db:"totp_enabled"  json:"totp_enabled"`
+	TOTPPendingSecret *string `db:"totp_pending_secret" json:"-"`
+	TokenVersion      int     `db:"token_version" json:"-"`
+	IsAdmin           bool    `db:"is_admin"      json:"is_admin"`
+	IsActive          bool    `db:"is_active"     json:"is_active"`
+	ConfigKey         []byte  `db:"config_key"    json:"-"`
+	// Who is monitored is for full admins only (the notification endpoints).
+	NotifyLogin        bool       `db:"notify_login"      json:"-"`
+	NotifyConnect      bool       `db:"notify_connect"    json:"-"`
+	NotifyDisconnect   bool       `db:"notify_disconnect" json:"-"`
 	PushAuthSyncedAt   *time.Time `db:"push_auth_synced_at"   json:"push_auth_synced_at,omitempty"`
 	PushAuthSyncStatus *string    `db:"push_auth_sync_status" json:"push_auth_sync_status,omitempty"`
 	PushAuthSyncError  *string    `db:"push_auth_sync_error"  json:"push_auth_sync_error,omitempty"`
+	MustChangePassword bool       `db:"must_change_password" json:"must_change_password"`
+	SetupComplete      bool       `db:"setup_complete" json:"setup_complete"`
+	TOTPMethod         string     `db:"totp_method" json:"totp_method"`
 	CreatedAt          time.Time  `db:"created_at"    json:"created_at"`
 	UpdatedAt          time.Time  `db:"updated_at"    json:"updated_at"`
 }
@@ -32,6 +40,14 @@ type Passkey struct {
 	AAGUID       string    `db:"aaguid"        json:"-"`
 	CreatedAt    time.Time `db:"created_at"    json:"created_at"`
 }
+
+// GroupColumns are the columns of `groups` that Group holds. The table has
+// more (permissions), so select these rather than *: sqlx refuses a row with
+// a column the struct lacks.
+const GroupColumns = "id, name, description, created_at, updated_at"
+
+// GroupColumnsG is GroupColumns for a query that names the table g.
+const GroupColumnsG = "g.id, g.name, g.description, g.created_at, g.updated_at"
 
 type Group struct {
 	ID          string    `db:"id"          json:"id"`

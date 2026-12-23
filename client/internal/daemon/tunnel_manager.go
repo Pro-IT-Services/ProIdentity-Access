@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"wg-client/internal/config"
 	"wg-client/internal/ipc"
@@ -33,14 +34,20 @@ type TunnelManager struct {
 	openvpn *OpenVPNManager // OpenVPN sessions (parallel to WireGuard tunnels)
 }
 
+// RemoveStaleOpenVPNFiles clears what an earlier run left behind. Call it once
+// at service start, before any connection.
+func (m *TunnelManager) RemoveStaleOpenVPNFiles() { m.openvpn.removeStaleSessions() }
+
 // NewTunnelManager creates a TunnelManager that persists configs to storageDir
 // and uses broadcast to push events to connected GUI clients.
 func NewTunnelManager(storageDir string, broadcast func(ipc.Event)) (*TunnelManager, error) {
+	// Before creating anything: a folder prepared by a user must not be used
+	// (it holds what this service trusts), so failing to lock it is fatal.
+	if err := hardenStorageACL(storageDir); err != nil {
+		return nil, fmt.Errorf("lock storage dir %s: %w", storageDir, err)
+	}
 	if err := os.MkdirAll(storageDir, 0700); err != nil {
 		return nil, fmt.Errorf("create storage dir: %w", err)
-	}
-	if err := hardenStorageACL(storageDir); err != nil {
-		log.Printf("warn: harden storage ACL %s: %v", storageDir, err)
 	}
 	m := &TunnelManager{
 		storageDir: storageDir,
@@ -448,9 +455,6 @@ func (m *TunnelManager) persistConfig(cfg *config.TunnelConfig) error {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return fmt.Errorf("create owner storage dir: %w", err)
 	}
-	if err := hardenStorageACL(dir); err != nil {
-		log.Printf("warn: harden storage ACL %s: %v", dir, err)
-	}
 	path := filepath.Join(dir, cfg.ID+".json")
 	return os.WriteFile(path, toWrite, 0600)
 }
@@ -498,8 +502,9 @@ func (m *TunnelManager) loadPersistedConfigDir(ownerID, dir string, key []byte, 
 			continue
 		}
 
-		// Detect format: plaintext JSON starts with '{', otherwise treat as encrypted.
-		isPlaintext := len(data) > 0 && data[0] == '{'
+		// Detect format: plaintext JSON is text that starts with '{', otherwise treat
+		// as encrypted. That's random bytes, and one in 256 starts with '{' too.
+		isPlaintext := len(data) > 0 && data[0] == '{' && utf8.Valid(data)
 
 		var jsonData []byte
 		if isPlaintext {
@@ -529,6 +534,12 @@ func (m *TunnelManager) loadPersistedConfigDir(ownerID, dir string, key []byte, 
 		}
 		if pt.OwnerID != "" && pt.OwnerID != ownerID && !migrateLegacy {
 			log.Printf("skip config %s: owner mismatch", e.Name())
+			continue
+		}
+		// The ID becomes a path again when the tunnel is deleted. One that isn't this
+		// file's name wasn't saved by persistConfig and could lead anywhere.
+		if pt.ID+".json" != e.Name() {
+			log.Printf("skip config %s: made for another file", e.Name())
 			continue
 		}
 		cfg := &config.TunnelConfig{

@@ -7,10 +7,20 @@ import (
 	"net"
 	"sync"
 	"sync/atomic"
+	"time"
 )
+
+// authTimeout is how long the service may take to accept the token. (A variable
+// for tests.)
+var authTimeout = 5 * time.Second
 
 // Client connects to the daemon IPC socket and sends RPC calls.
 type Client struct {
+	// Dial opens a connection to the service. Tests replace it.
+	Dial func() (net.Conn, error)
+	// readToken returns the token that old services ask for.
+	readToken func() (string, error)
+
 	mu   sync.Mutex
 	conn net.Conn
 
@@ -24,44 +34,50 @@ type Client struct {
 // NewClient creates a new IPC client (not yet connected).
 func NewClient() *Client {
 	return &Client{
-		eventCh: make(chan Event, 64),
+		Dial:      Dial,
+		readToken: ReadToken,
+		eventCh:   make(chan Event, 64),
 	}
 }
 
 // Connect dials the daemon socket and performs the token handshake.
-// Safe to call multiple times.
-func (c *Client) Connect() error {
+// Safe to call multiple times: opened is true only when this call made a new
+// connection.
+func (c *Client) Connect() (opened bool, err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	if c.conn != nil {
-		return nil
+		return false, nil
 	}
 
-	conn, err := Dial()
+	conn, err := c.Dial()
 	if err != nil {
-		return fmt.Errorf("connect to daemon: %w", err)
+		return false, fmt.Errorf("connect to daemon: %w", err)
 	}
 
 	// Send auth token if one is present on disk.
-	if token, err := ReadToken(); err == nil && token != "" {
+	if token, err := c.readToken(); err == nil && token != "" {
+		// Everything else of this client waits for this call, even closing it.
+		_ = conn.SetDeadline(time.Now().Add(authTimeout))
 		if _, err := fmt.Fprintf(conn, "AUTH %s\n", token); err != nil {
 			conn.Close()
-			return fmt.Errorf("send auth token: %w", err)
+			return false, fmt.Errorf("send auth token: %w", err)
 		}
 		// Read server OK / DENIED.
 		buf := make([]byte, 8)
 		n, _ := conn.Read(buf)
 		if string(buf[:n]) != "OK\n" {
 			conn.Close()
-			return fmt.Errorf("daemon rejected auth token")
+			return false, fmt.Errorf("daemon rejected auth token")
 		}
+		_ = conn.SetDeadline(time.Time{})
 	}
 
 	c.conn = conn
 	c.pending = make(map[int]chan *Response)
 	go c.readerLoop(conn)
-	return nil
+	return true, nil
 }
 
 // Close disconnects from the daemon.

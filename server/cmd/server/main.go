@@ -9,6 +9,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"syscall"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jmoiron/sqlx"
@@ -19,6 +20,7 @@ import (
 	"proidentity/internal/denial"
 	"proidentity/internal/firewall"
 	"proidentity/internal/flowmeter"
+	"proidentity/internal/retention"
 	"proidentity/internal/session"
 	"proidentity/internal/wireguard"
 )
@@ -66,7 +68,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("firewall: %v", err)
 	}
-	// No session survives a restart (see TerminateAll below), so no per-client
+	// No session survives a restart (see ClearPrevious below), so no per-client
 	// ACCEPT rule should either. Rules left by a crash or by an older version
 	// would otherwise keep granting access to whoever gets that address next.
 	if err := fwMgr.FlushAll(); err != nil {
@@ -83,13 +85,19 @@ func main() {
 	if err := maybeImportLegacyServer(database, registry, settings); err != nil {
 		log.Printf("warn: legacy server import: %v", err)
 	}
+	if err := fwMgr.EnsureCatchAll(); err != nil {
+		log.Printf("warn: firewall: %v", err)
+	}
 
 	// Session manager + watchdog
 	sessMgr := session.NewManager(database, registry, fwMgr, settings)
 	// Sessions from a previous run can't continue: their preshared keys lived
 	// only in that process. End them now; clients reconnect with a fresh config.
-	sessMgr.TerminateAll()
+	sessMgr.ClearPrevious()
 	sessMgr.StartWatchdog()
+	// If the whole firewall was cleared, the rules of the sessions are gone too.
+	fwMgr.WatchHooks(sessMgr.ResyncAll)
+	retention.Start(context.Background(), database, settings)
 
 	// WebAuthn
 	wa, err := auth.NewWebAuthn(
@@ -131,11 +139,12 @@ func main() {
 
 	// HTTP server
 	srv := api.NewServer(cfg, database, sessMgr, registry, wa)
+	srv.StartBackground(context.Background())
 	addr := fmt.Sprintf("%s:%d", cfg.Server.Host, cfg.Server.Port)
 	log.Printf("listening on http://%s", addr)
 
 	go func() {
-		if err := http.ListenAndServe(addr, srv); err != nil && err != http.ErrServerClosed {
+		if err := newHTTPServer(addr, srv).ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("http: %v", err)
 		}
 	}()
@@ -145,6 +154,21 @@ func main() {
 	<-sig
 	log.Println("shutting down, terminating all sessions...")
 	sessMgr.TerminateAll()
+}
+
+// newHTTPServer limits how long a connection may take to say what it wants, so
+// slow or silent ones can't use up the server. Bodies are at most about 1 MB.
+// There is no limit for the answer: app installers are big, and a slow line
+// needs many minutes for one.
+func newHTTPServer(addr string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       60 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    64 << 10,
+	}
 }
 
 func migrationsDir() string {
@@ -231,6 +255,9 @@ func ensureAdmin(database *sqlx.DB) error {
 			return fmt.Errorf("WG_ADMIN_PASS must be set before bootstrapping the first admin user")
 		}
 		password = "changeme"
+	}
+	if config.IsPlaceholderSecret(password) && os.Getenv("PROIDENTITY_ALLOW_INSECURE_DEFAULTS") != "1" {
+		return fmt.Errorf("WG_ADMIN_PASS still has the placeholder from .env.example")
 	}
 	if email == "" {
 		email = "admin@localhost"

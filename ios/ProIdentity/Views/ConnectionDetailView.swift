@@ -67,6 +67,10 @@ struct ConnectionDetailView: View {
                 if let server, !server.location.isEmpty {
                     InfoRow(label: "Location", value: server.location)
                 }
+                if c.isLocal && !c.isActive {
+                    Label("On local network", systemImage: "building.2")
+                        .foregroundStyle(.secondary)
+                }
                 if let config {
                     if !config.iface.addresses.isEmpty {
                         InfoRow(label: "Address", value: config.iface.addresses.joined(separator: "\n"), mono: true)
@@ -139,8 +143,15 @@ struct ConnectionDetailView: View {
                 .buttonStyle(FilledButtonStyle(color: Brand.muted))
         default:
             let title: LocalizedStringKey = c.status == .error ? "Try again" : "Connect"
-            Button(title) { Task { await model.connect(c) } }
-                .buttonStyle(FilledButtonStyle())
+            Button { Task { await model.requestConnect(c) } } label: {
+                if c.isChecking {
+                    ProgressView().tint(.white)
+                } else {
+                    Text(title)
+                }
+            }
+            .buttonStyle(FilledButtonStyle())
+            .disabled(c.isChecking)
         }
     }
 }

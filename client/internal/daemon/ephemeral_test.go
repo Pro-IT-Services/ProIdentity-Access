@@ -35,3 +35,57 @@ func TestEphemeralExpired(t *testing.T) {
 		}
 	}
 }
+
+// While the owner's app runs, only the app decides: to the service a server
+// outage looks like the end of the session.
+func TestReapLeavesTunnelsOfARunningApp(t *testing.T) {
+	f := installFakeSystem(t)
+	m, err := NewTunnelManager(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	running := map[string]bool{"u1": true}
+	SetOwnerConnected(func(ownerID string) bool { return running[ownerID] })
+	t.Cleanup(func() { ownerConnected.Store(nil) })
+
+	dead := func(user string) string { // connected, never a handshake
+		p := ipc.Principal{Platform: "test", UserID: user, Username: user}
+		n := user[1:]
+		info, err := m.ImportEphemeralTunnel(p, "Office "+user, wgConfigText(t, wgKey(t), "10.99."+n+".2/32", "10.99."+n+".0/24"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := m.ConnectTunnel(p, info.ID); err != nil {
+			t.Fatal(err)
+		}
+		m.mu.RLock()
+		tn := m.tunnels[info.ID]
+		m.mu.RUnlock()
+		waitFor(t, "the tunnel to come up", func() bool { return tn.Status() == ipc.StatusConnected })
+		return info.ID
+	}
+	exists := func(id string) bool {
+		m.mu.RLock()
+		defer m.mu.RUnlock()
+		return m.tunnels[id] != nil
+	}
+	mine, other := dead("u1"), dead("u2")
+	later := time.Now().Add(time.Hour)
+
+	m.reapEphemeral(later)
+	if !exists(mine) {
+		t.Fatal("the service took down a tunnel while its owner's app was running")
+	}
+	if exists(other) {
+		t.Fatal("a dead tunnel stayed although its owner's app isn't running")
+	}
+
+	// The app was killed or the user signed out of the computer: the tunnel and
+	// its keys must not stay behind.
+	running["u1"] = false
+	m.reapEphemeral(later)
+	if exists(mine) {
+		t.Fatal("a dead tunnel stayed after its owner's app was gone")
+	}
+	f.assertClean(t)
+}

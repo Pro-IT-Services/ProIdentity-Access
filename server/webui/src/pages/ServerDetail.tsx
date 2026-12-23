@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { useParams, useNavigate } from 'react-router-dom'
-import { api, type WGServer, type AdminSession, type ResourceGroup, type User, type Installation, type WGServerEndpointInput } from '../api/client'
+import { api, type LocalNetworkConfig, type WGServer, type AdminSession, type ResourceGroup, type ServerUser, type User, type Installation, type WGServerEndpointInput } from '../api/client'
 import {
   ArrowLeft, Globe, Activity, KeyRound, Settings as SettingsIcon, Trash2, Monitor, Save,
 } from 'lucide-react'
@@ -162,7 +162,8 @@ function LiveTab({ serverId }: { serverId: string }) {
 
 function AccessTab({ serverId }: { serverId: string }) {
   const [bundles, setBundles] = useState<ResourceGroup[]>([])
-  const [users, setUsers] = useState<User[]>([])
+  const [users, setUsers] = useState<ServerUser[]>([])
+  const [error, setError] = useState('')
   const [allBundles, setAllBundles] = useState<ResourceGroup[]>([])
   const [allUsers, setAllUsers] = useState<User[]>([])
 
@@ -174,13 +175,18 @@ function AccessTab({ serverId }: { serverId: string }) {
   }
   useEffect(() => { load() }, [serverId])
 
-  const addBundle = async (bid: string) => { await api.adminAddServerBundle(serverId, bid); load() }
-  const removeBundle = async (bid: string) => { await api.adminRemoveServerBundle(serverId, bid); load() }
-  const addUser = async (uid: string) => { await api.adminAddServerUser(serverId, uid); load() }
-  const removeUser = async (uid: string) => { await api.adminRemoveServerUser(serverId, uid); load() }
+  const change = async (call: Promise<unknown>) => {
+    setError('')
+    try { await call; load() } catch (e: any) { setError(e.message ?? 'Failed') }
+  }
+  const addBundle = (bid: string) => change(api.adminAddServerBundle(serverId, bid))
+  const removeBundle = (bid: string) => change(api.adminRemoveServerBundle(serverId, bid))
+  const addUser = (uid: string) => change(api.adminAddServerUser(serverId, uid))
+  const removeUser = (uid: string) => change(api.adminRemoveServerUser(serverId, uid))
 
   return (
     <div className="space-y-6">
+      {error && <p className="text-sm text-destructive">{error}</p>}
       <Section title="People with access" hint={`${users.length} ${users.length === 1 ? 'user' : 'users'}`}
         description="These users can connect to this server. Assign bundles per user in their profile to control what they can reach.">
         <div className="flex flex-wrap items-center gap-1.5">
@@ -282,6 +288,8 @@ function ConfigTab({ server, onSaved, onDeleted }: { server: WGServer; onSaved: 
         <Button onClick={save} disabled={!dirty || busy}><Save className="w-4 h-4" /> {busy ? 'Saving…' : 'Save changes'}</Button>
       </div>
 
+      <LocalNetworkSection serverId={server.id} serverName={server.name} />
+
       <DangerZone>
         <DangerAction
           title="Delete this server"
@@ -309,6 +317,80 @@ function ConfigTab({ server, onSaved, onDeleted }: { server: WGServer; onSaved: 
         onConfirm={async () => { await api.adminDeleteServer(server.id); onDeleted() }}
       />
     </div>
+  )
+}
+
+/** "Disable VPN on local network": how the apps tell that someone is already
+ *  on this server's own network, where they warn before connecting and open
+ *  tiles that need this server directly. */
+function LocalNetworkSection({ serverId, serverName }: { serverId: string; serverName: string }) {
+  const [saved, setSaved] = useState<LocalNetworkConfig | null>(null)
+  const [enabled, setEnabled] = useState(false)
+  const [publicIPs, setPublicIPs] = useState('')
+  const [subnets, setSubnets] = useState('')
+  const [probe, setProbe] = useState('')
+  const [yourIP, setYourIP] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const [done, setDone] = useState(false)
+
+  const apply = (c: LocalNetworkConfig) => {
+    setSaved(c); setEnabled(c.enabled); setPublicIPs(c.public_ips.join('\n')); setSubnets(c.subnets.join('\n')); setProbe(c.probe)
+  }
+  useEffect(() => {
+    api.adminServerLocalNetwork(serverId).then(r => { apply(r.config); setYourIP(r.your_ip) }).catch(e => setError(e.message))
+  }, [serverId])
+
+  const lines = (s: string) => s.split(/[\s,]+/).map(x => x.trim()).filter(Boolean)
+  const current: LocalNetworkConfig = { enabled, public_ips: lines(publicIPs), subnets: lines(subnets), probe: probe.trim() }
+  const dirty = saved !== null && JSON.stringify(current) !== JSON.stringify(saved)
+
+  const save = async () => {
+    setBusy(true); setError(''); setDone(false)
+    try { const r = await api.adminSetServerLocalNetwork(serverId, current); apply(r.config); setDone(true) }
+    catch (e: any) { setError(e.message) }
+    finally { setBusy(false) }
+  }
+  const addYourIP = () => {
+    if (yourIP && !lines(publicIPs).includes(yourIP)) setPublicIPs(p => (p.trim() ? p.trim() + '\n' : '') + yourIP)
+  }
+
+  return (
+    <Section title="Local network"
+      description={`When someone is already on ${serverName}'s own network (the office), the apps warn before connecting (with "Connect anyway") and open dashboard tiles that need this server directly. Every check you fill in must pass; leave a check empty to skip it. The apps don't check while a VPN connection is up.`}>
+      <div className="rounded-xl border border-border bg-card p-4 space-y-4">
+        <label className="flex items-center gap-2 text-sm cursor-pointer">
+          <input type="checkbox" checked={enabled} onChange={e => setEnabled(e.target.checked)} />
+          Disable VPN on local network
+        </label>
+        <div className={cn('grid gap-4 sm:grid-cols-2', !enabled && 'opacity-60')}>
+          <div className="space-y-1.5">
+            <label htmlFor="ln-public" className="text-xs font-medium">Office public addresses</label>
+            <textarea id="ln-public" rows={3} value={publicIPs} onChange={e => setPublicIPs(e.target.value)} placeholder={'203.0.113.10\n198.51.100.0/28'}
+              className="w-full rounded-md border border-input bg-background px-3 py-2 text-sm font-mono" />
+            <p className="text-[11px] text-muted-foreground">
+              As this server sees them, one per line. {yourIP && <>Yours right now: <span className="font-mono">{yourIP}</span> <button type="button" onClick={addYourIP} className="text-primary hover:underline cursor-pointer">add</button></>}
+            </p>
+          </div>
+          <div className="space-y-1.5">
+            <label htmlFor="ln-subnets" className="text-xs font-medium">Office subnets</label>
+            <textarea id="ln-subnets" rows={3} value={subnets} onChange={e => setSubnets(e.target.value)} placeholder="192.168.100.0/24"
+              className="w-full rounded-md border border-input bg-background px-3 py-2 text-sm font-mono" />
+            <p className="text-[11px] text-muted-foreground">The device has an address in one of these. Home networks often use 192.168.0.x or 192.168.1.x, so pair a common range with another check.</p>
+          </div>
+          <div className="space-y-1.5 sm:col-span-2">
+            <label htmlFor="ln-probe" className="text-xs font-medium">Address to reach</label>
+            <Input id="ln-probe" value={probe} onChange={e => setProbe(e.target.value)} placeholder="192.168.100.1:443" className="max-w-xs font-mono" />
+            <p className="text-[11px] text-muted-foreground">Something only reachable at the office. With a port (192.168.100.1:443) the apps open a TCP connection; without one they ping it, which iPhones can't do, so add a port if people use iPhones.</p>
+          </div>
+        </div>
+        {error && <p className="text-sm text-destructive">{error}</p>}
+        <div className="flex items-center justify-end gap-3">
+          {done && !dirty && <span className="text-xs text-muted-foreground">Saved</span>}
+          <Button size="sm" onClick={save} disabled={!dirty || busy}><Save className="w-4 h-4" /> {busy ? 'Saving…' : 'Save local network'}</Button>
+        </div>
+      </div>
+    </Section>
   )
 }
 

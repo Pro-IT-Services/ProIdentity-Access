@@ -194,11 +194,7 @@ func (t *Tunnel) Start() error {
 		return true
 	}
 
-	tunName := sanitizeName(t.Config.Name)
-	// macOS requires utun[0-9]+ interface names; pick the next free one.
-	if runtime.GOOS == "darwin" {
-		tunName = nextUtunName()
-	}
+	tunName := tunDeviceName(runtime.GOOS, t.Config.Name)
 	mtu := t.Config.Interface.MTU
 	if mtu <= 0 {
 		mtu = 1420
@@ -521,20 +517,14 @@ func sanitizeName(name string) string {
 	return name
 }
 
-// nextUtunName returns the lowest utunN name not already in use on macOS.
-func nextUtunName() string {
-	ifaces, _ := net.Interfaces()
-	used := make(map[string]bool, len(ifaces))
-	for _, iface := range ifaces {
-		used[iface.Name] = true
+// tunDeviceName is the name to ask for when creating the device. macOS only has
+// utun0, utun1 and so on. Asked for "utun" it takes a free one itself; one picked
+// here could be taken by another VPN before the device is created.
+func tunDeviceName(goos, name string) string {
+	if goos == "darwin" {
+		return "utun"
 	}
-	for i := 0; i < 256; i++ {
-		name := fmt.Sprintf("utun%d", i)
-		if !used[name] {
-			return name
-		}
-	}
-	return "utun0"
+	return sanitizeName(name)
 }
 
 // parseUAPIStats extracts rx_bytes, tx_bytes, last_handshake_time_sec from UAPI get response.

@@ -10,6 +10,7 @@ import { PageHeader } from '@/components/PageHeader'
 import { StatusPill } from '@/components/StatusPill'
 import { MonoChip } from '@/components/MonoChip'
 import { Empty } from '@/components/Empty'
+import { useAuthStore } from '@/stores/useAuthStore'
 
 type Form = {
   name: string; endpoint: string; port: string; interface_name: string; subnet: string; dns: string
@@ -118,6 +119,7 @@ function Row({ label, children }: { label: string; children: React.ReactNode }) 
 
 function CreateServerSheet({ open, onClose, onSaved }: { open: boolean; onClose: () => void; onSaved: () => void }) {
   const [form, setForm] = useState<Form>(empty())
+  const fullAdmin = useAuthStore(s => !!s.user?.is_admin)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
 
@@ -184,12 +186,12 @@ function CreateServerSheet({ open, onClose, onSaved }: { open: boolean; onClose:
                 </Field>
               </div>
 
-              <div className="rounded-md border border-border bg-card/40 p-3">
+              {fullAdmin && <div className="rounded-md border border-border bg-card/40 p-3">
                 <label className="flex items-start gap-2 cursor-pointer">
                   <input type="checkbox" className="mt-1" checked={form.external} onChange={e => setForm(p => ({ ...p, external: e.target.checked }))} />
                   <div>
                     <p className="text-sm">Externally-managed interface</p>
-                    <p className="text-xs text-muted-foreground">Pre-existing WireGuard interface (e.g. set up by hand or by another tool). You'll provide the public key manually.</p>
+                    <p className="text-xs text-muted-foreground">Pre-existing WireGuard interface (e.g. set up by hand or by another tool). It must have no peers yet. You'll provide the public key manually.</p>
                   </div>
                 </label>
                 {form.external && (
@@ -199,7 +201,7 @@ function CreateServerSheet({ open, onClose, onSaved }: { open: boolean; onClose:
                     </Field>
                   </div>
                 )}
-              </div>
+              </div>}
             </div>
           </SheetBody>
           <SheetFooter>

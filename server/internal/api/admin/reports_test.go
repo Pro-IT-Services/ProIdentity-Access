@@ -86,3 +86,35 @@ func TestReportsRender(t *testing.T) {
 		_ = os.WriteFile(filepath.Join(dir, "history.csv"), []byte(hcsv), 0o644)
 	}
 }
+
+// C15: names in reports come from users; a spreadsheet must not run them as formulas.
+func TestCSVCellsCantRunAsFormulas(t *testing.T) {
+	for in, want := range map[string]string{
+		"=HYPERLINK(\"http://x\")": "'=HYPERLINK(\"http://x\")",
+		"@SUM(1)":                 "'@SUM(1)",
+		"+1+1":                    "'+1+1",
+		"-1+1":                    "'-1+1",
+		"	=1":                    "'	'=1",
+		"=1":                    "''=1",
+		"-":                       "-", // the reports' empty placeholder
+		"":                        "",
+		"alice":                   "alice",
+		"a=b":                     "a=b",
+		"10.0.0.1":                "10.0.0.1",
+		// Excel with commas between fields splits the cell there.
+		"x,=1+1,":         "x,'=1+1,",
+		"x, =1+1":         "x, '=1+1",
+		"x,\"=1+1\"":      "x,\"'=1+1\"",
+		"x;@SUM(1)":       "x;'@SUM(1)",
+		"x\t+1":           "x\t'+1",
+		"x\n-1":           "x\n'-1",
+		" =1+1":           " '=1+1",
+		"\"=1+1":          "\"'=1+1",
+		"a=1,b-2,c@d":     "a=1,b-2,c@d",
+		"Sales, Büro-Süd": "Sales, Büro-Süd",
+	} {
+		if got := neutralizeCSVCell(in); got != want {
+			t.Errorf("neutralizeCSVCell(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

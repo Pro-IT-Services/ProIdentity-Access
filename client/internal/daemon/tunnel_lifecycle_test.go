@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -309,7 +310,9 @@ func TestDeviceDyingOnItsOwnIsCleanedUp(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.mu.Lock()
-	adapter := f.adapters["Office"]
+	var adapter *fakeTUN // the only one; macOS gives it another name
+	for _, adapter = range f.adapters {
+	}
 	f.mu.Unlock()
 	adapter.die()
 
@@ -458,4 +461,38 @@ func TestSameConnectionNeedsSameOwnerNameAndServerKey(t *testing.T) {
 			t.Errorf("%s treated as the same connection", name)
 		}
 	}
+}
+
+// A device number picked by the service could be taken by another VPN before the
+// device was created, up to 3 seconds later.
+func TestMacOSPicksTheDeviceNumber(t *testing.T) {
+	if got := tunDeviceName("darwin", "Office VPN"); got != "utun" {
+		t.Errorf("macOS is asked for %q", got)
+	}
+	if got := tunDeviceName("windows", "Office VPN"); got != "Office-VPN" {
+		t.Errorf("Windows is asked for %q", got)
+	}
+
+	f := installFakeSystem(t)
+	create := sys.createTUN
+	var asked, dnsOn string
+	sys.createTUN = func(name string, mtu int) (tun.Device, error) {
+		asked = name
+		return create("utun9", mtu)
+	}
+	sys.setDNS = func(iface string, _ []string) error { dnsOn = iface; return nil }
+	tn := newTestTunnel(t)
+	tn.Config.Interface.DNS = []string{"10.99.1.1"}
+	tn.RequestUp()
+	if err := tn.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if want := tunDeviceName(runtime.GOOS, "Office"); asked != want {
+		t.Errorf("asked for %q, want %q", asked, want)
+	}
+	if dnsOn != "utun9" {
+		t.Errorf("DNS was set for %q instead of the device the system made", dnsOn)
+	}
+	_ = tn.Stop()
+	f.assertClean(t)
 }

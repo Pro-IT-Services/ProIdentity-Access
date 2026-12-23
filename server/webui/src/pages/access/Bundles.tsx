@@ -11,6 +11,8 @@ import { Chip } from '@/components/Chip'
 import { Empty } from '@/components/Empty'
 import { ConfirmDelete } from '@/components/ConfirmDelete'
 import { DangerZone, DangerAction } from '@/components/DangerZone'
+import { ItemsEditor } from '@/components/dashboard/ItemsEditor'
+import { useHasPerm } from '../../stores/useAuthStore'
 
 type Mode = { kind: 'closed' } | { kind: 'create' } | { kind: 'edit'; id: string }
 
@@ -194,10 +196,15 @@ function BundleDrawer({
   onDelete: () => void
 }) {
   const [confirm, setConfirm] = useState(false)
+  const canEditTiles = useHasPerm('dashboards.manage')
   const candidates = allResources.filter(r => !members.some(m => m.id === r.id))
   const serverCandidates = allServers.filter(s => !attachedServers.some(a => a.id === s.id))
 
-  const addMember = async (rid: string) => { await api.addResourceGroupMember(bundle.id, rid); onChanged() }
+  const [error, setError] = useState('')
+  const addMember = async (rid: string) => {
+    setError('')
+    try { await api.addResourceGroupMember(bundle.id, rid); onChanged() } catch (e: any) { setError(e.message ?? 'Failed') }
+  }
   const removeMember = async (rid: string) => { await api.removeResourceGroupMember(bundle.id, rid); onChanged() }
   const attachServer = async (sid: string) => { await api.adminAttachBundleServer(bundle.id, sid); onChanged() }
   const detachServer = async (sid: string) => { await api.adminDetachBundleServer(bundle.id, sid); onChanged() }
@@ -254,6 +261,7 @@ function BundleDrawer({
                     onSelect={addMember}
                     emptyText="No more resources to add"
                   />
+                  {error && <p className="text-sm text-destructive mt-2">{error}</p>}
                 </div>
               </div>
             </Section>
@@ -272,6 +280,12 @@ function BundleDrawer({
                 When attached to a server, this bundle's resources become reachable to anyone who can connect to that server.
               </p>
             </Section>
+
+            {canEditTiles && (
+              <Section title="Dashboard tiles" hint="Shown on the dashboards of everyone who reaches it">
+                <ItemsEditor ownerType="bundle" ownerId={bundle.id} />
+              </Section>
+            )}
 
             <Section title="Edit">
               <Button variant="ghost" onClick={onEdit}><Pencil className="w-4 h-4" /> Edit name/description</Button>

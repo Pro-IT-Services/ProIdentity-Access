@@ -7,6 +7,7 @@ Usage: update-release.sh [OWNER/REPO]
 
 Checks the installed ProIdentity Access server version against the latest
 GitHub release and installs the server package when a newer version exists.
+Reports success only after the new server answers.
 
 Environment:
   PROIDENTITY_REPO          default: Pro-IT-Services/ProIdentity-Access
@@ -56,6 +57,51 @@ version_gt() {
 release_json_value() {
   key="$1"
   sed -n "s/.*\"$key\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" | head -n 1
+}
+
+# A setting of the server's environment, from the same places systemd takes it.
+env_value() {
+  value="$(sed -n "s/^[[:space:]]*$1=//p" "$config_dir/proidentity.env" 2>/dev/null | tail -n 1 | tr -d "\"' \t\r")"
+  if [ -z "$value" ]; then
+    value="$(systemctl show "$service_name.service" -p Environment --value 2>/dev/null |
+      tr ' ' '\n' | sed -n "s/^\"\{0,1\}$1=//p" | tail -n 1 | tr -d "\"'")"
+  fi
+  printf '%s' "$value"
+}
+
+# host or port from the server section of config.yaml.
+config_value() {
+  awk -v key="$1:" '
+    /^[^ \t#]/ { in_server = ($1 == "server:") }
+    in_server && $1 == key { print $2; exit }
+  ' "$config_dir/config.yaml" 2>/dev/null | tr -d "\"'\r"
+}
+
+# Where the server answers without a sign-in, as seen from this machine.
+info_url() {
+  host="$(env_value PROIDENTITY_SERVER_HOST)"
+  [ -n "$host" ] || host="$(config_value host)"
+  port="$(env_value PROIDENTITY_SERVER_PORT)"
+  [ -n "$port" ] || port="$(config_value port)"
+  case "$host" in
+    ""|0.0.0.0|::|"[::]") host="127.0.0.1" ;;
+    "["*) ;;
+    *:*) host="[$host]" ;;
+  esac
+  printf 'http://%s:%s/api/v1/info' "$host" "${port:-8080}"
+}
+
+# Waits up to two minutes: the server applies database changes first.
+wait_for_server() {
+  tries=0
+  while [ "$tries" -lt 60 ]; do
+    if curl -fsS --noproxy '*' --max-time 5 -o /dev/null "$1" 2>/dev/null; then
+      return 0
+    fi
+    tries=$((tries + 1))
+    sleep 2
+  done
+  return 1
 }
 
 require_cmd curl
@@ -131,11 +177,15 @@ if [ -f "$version_file" ]; then
   cp "$version_file" "$backup_dir/VERSION"
 fi
 
+# "activating" and "failed" are a server that should run and can't, for example
+# after an update that failed: only one that was stopped on purpose stays off.
 was_active="0"
-if systemctl is-active --quiet "$service_name.service"; then
-  was_active="1"
-  systemctl stop "$service_name.service"
-fi
+case "$(systemctl is-active "$service_name.service" 2>/dev/null || true)" in
+  active|activating|reloading|failed)
+    was_active="1"
+    systemctl stop "$service_name.service"
+    ;;
+esac
 
 install -d -m 0755 "$install_dir/bin" "$install_dir/migrations" "$config_dir"
 install -m 0755 "$tmp/package/bin/proidentity" "$install_dir/bin/proidentity"
@@ -154,14 +204,31 @@ if [ -f "$tmp/package/update-release.sh" ]; then
   install -m 0755 "$tmp/package/update-release.sh" "$install_dir/update-release.sh"
 fi
 
-printf "%s\n" "$latest_version" > "$version_file"
 systemctl daemon-reload
 systemctl enable "$service_name.service" >/dev/null
 
 if [ "$was_active" = "1" ]; then
-  systemctl start "$service_name.service"
-  systemctl is-active --quiet "$service_name.service"
+  url="$(info_url)"
+  echo "Starting version $latest_version and waiting until it answers"
+  if ! systemctl start "$service_name.service" || ! wait_for_server "$url"; then
+    echo "ERROR: version $latest_version is installed, but the server doesn't answer at $url." >&2
+    echo "Last log lines:" >&2
+    journalctl -u "$service_name.service" -n 30 --no-pager >&2 || true
+    echo "" >&2
+    echo "Large databases can take longer: check with  systemctl status $service_name" >&2
+    echo "When the cause is fixed, run this script again to finish the update." >&2
+    echo "The previous program and migrations are in $backup_dir. To go back to them," >&2
+    echo "also restore the database backup you made before the update." >&2
+    exit 1
+  fi
 fi
 
+# Only now: with the version written earlier, the next run would call a server
+# that doesn't start up to date.
+printf "%s\n" "$latest_version" > "$version_file"
+
 echo "Updated ProIdentity Access server to $latest_version."
+if [ "$was_active" != "1" ]; then
+  echo "The service was not running and was not started: systemctl start $service_name"
+fi
 echo "Backup: $backup_dir"

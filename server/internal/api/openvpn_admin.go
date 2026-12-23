@@ -117,6 +117,10 @@ func (s *Server) handleAdminCreateOpenVPNProfile(w http.ResponseWriter, r *http.
 		jsonError(w, http.StatusBadRequest, "config must be base64 of a .ovpn file (max 512 KiB)")
 		return
 	}
+	if err := ovpn.Check(raw); err != nil {
+		jsonError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 
 	meta := ovpn.Parse(raw)
 	devType := meta.DevType
@@ -180,6 +184,10 @@ func (s *Server) handleAdminUpdateOpenVPNProfile(w http.ResponseWriter, r *http.
 		raw, ok := decodeOVPNConfig(req.Config)
 		if !ok {
 			jsonError(w, http.StatusBadRequest, "config must be base64 of a .ovpn file (max 512 KiB)")
+			return
+		}
+		if err := ovpn.Check(raw); err != nil {
+			jsonError(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		meta := ovpn.Parse(raw)

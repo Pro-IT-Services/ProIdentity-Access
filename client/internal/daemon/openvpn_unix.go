@@ -7,6 +7,12 @@ import (
 	"runtime"
 )
 
+// macOS leaves the DNS servers of a connection to this service.
+var (
+	openvpnSetDNS   = setServiceDNS
+	openvpnClearDNS = clearInterface
+)
+
 // prepareOpenVPNAdapter: macOS and Linux create tun devices on demand; macOS
 // has no TAP support at all.
 func prepareOpenVPNAdapter(_, devType string, _ int) ([]string, error) {

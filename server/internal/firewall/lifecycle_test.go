@@ -66,9 +66,12 @@ func (f *fakeIPT) List(table, c string) ([]string, error) {
 	return append([]string{"-N " + c}, f.rules...), nil
 }
 
-func (f *fakeIPT) ChainExists(table, c string) (bool, error) { return true, nil }
-func (f *fakeIPT) NewChain(table, c string) error            { return nil }
-func (f *fakeIPT) ClearChain(table, c string) error          { f.rules = nil; return nil }
+func (f *fakeIPT) Append(string, string, ...string) error         { return nil }
+func (f *fakeIPT) Insert(string, string, int, ...string) error    { return nil }
+func (f *fakeIPT) Exists(string, string, ...string) (bool, error) { return false, nil }
+func (f *fakeIPT) ChainExists(table, c string) (bool, error)      { return true, nil }
+func (f *fakeIPT) NewChain(table, c string) error                 { return nil }
+func (f *fakeIPT) ClearChain(table, c string) error               { f.rules = nil; return nil }
 
 func rulesFor(f *fakeIPT, ip string) []string {
 	var out []string

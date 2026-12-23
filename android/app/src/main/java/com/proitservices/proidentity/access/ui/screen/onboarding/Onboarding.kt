@@ -146,7 +146,7 @@ private fun stepLabel(step: SetupStep) = when (step) {
  * thumb zone and lifted above the keyboard.
  */
 @Composable
-private fun StepLayout(
+internal fun StepLayout(
     title: String,
     body: String,
     primaryLabel: String?,
@@ -197,7 +197,7 @@ private fun StepLayout(
 }
 
 @Composable
-private fun ErrorText(error: String?) {
+internal fun ErrorText(error: String?) {
     if (error.isNullOrBlank()) return
     Text(
         error,

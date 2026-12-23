@@ -5,7 +5,6 @@ import SwiftUI
 struct HomeView: View {
     @Environment(AppModel.self) private var app
     @Environment(\.horizontalSizeClass) private var sizeClass
-    @Environment(\.scenePhase) private var scenePhase
 
     @State private var path: [String] = []
     @State private var selection: String?
@@ -45,9 +44,8 @@ struct HomeView: View {
             }
         }
         .tint(Brand.primary)
-        .sheet(item: authPromptBinding) { _ in
-            AuthPromptSheet(model: model)
-        }
+        // The tab bar only appears when there is a dashboard next to this.
+        .toolbar(app.dashboards.isEmpty ? .hidden : .visible, for: .tabBar)
         .sheet(isPresented: $showImport) {
             ImportSheet(model: model)
         }
@@ -55,21 +53,8 @@ struct HomeView: View {
         .sheet(isPresented: $showSettings) {
             SettingsView()
         }
-        .task { await model.start() }
-        .onChange(of: scenePhase) { _, phase in
-            switch phase {
-            case .active:     Task { await model.start() }
-            case .background: model.pause()
-            default:          break
-            }
-        }
-    }
-
-    private var authPromptBinding: Binding<AuthPrompt?> {
-        Binding(
-            get: { model.authPrompt },
-            set: { if $0 == nil { model.dismissAuth() } }
-        )
+        // Loading, the scene lifecycle and the two-factor prompt live in
+        // MainView, so they also work while the dashboard tab is showing.
     }
 
     private func content(selected: String?, onOpen: @escaping (Connection) -> Void) -> some View {
@@ -97,6 +82,39 @@ struct HomeView: View {
             }
         }
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar(app.dashboards.isEmpty ? .hidden : .visible, for: .tabBar)
+    }
+}
+
+/// Says so when the management server can't be reached, so an outage doesn't
+/// look like a frozen app or a list that lost its connections.
+private struct ServerOutageNotice: View {
+    let outage: ServerOutage
+    let onRetry: () -> Void
+
+    private var title: String {
+        outage.httpStatus == 0
+            ? String(localized: "Can't reach \(outage.host)")
+            : String(localized: "\(outage.host) has a problem (HTTP \(outage.httpStatus))")
+    }
+
+    private var details: String {
+        let since = outage.since.formatted(date: .omitted, time: .shortened)
+        var parts: [String] = []
+        if outage.httpStatus == 0 { parts.append(String(localized: "Check your internet connection; the server may also be down.")) }
+        parts.append(String(localized: "Connections that are already up stay up. New connections from this server can't start until it's back."))
+        parts.append(String(localized: "Since \(since). Retrying automatically."))
+        return parts.joined(separator: " ")
+    }
+
+    var body: some View {
+        NoticeCard(
+            tone: .warning,
+            title: title,
+            message: details,
+            actionTitle: String(localized: "Retry now"),
+            action: onRetry
+        )
     }
 }
 
@@ -125,6 +143,14 @@ private struct HomeContent: View {
                         action: onSignIn
                     )
                 }
+                if let outage = model.serverOutage {
+                    ServerOutageNotice(outage: outage) { model.checkServerNow() }
+                        .transition(.opacity)
+                }
+                if let notice = model.notice {
+                    NoticeCard(tone: .info, title: notice, onDismiss: { model.notice = nil })
+                        .transition(.opacity)
+                }
                 if let message = model.message {
                     NoticeCard(tone: .error, title: message, onDismiss: { model.message = nil })
                         .transition(.opacity)
@@ -133,7 +159,9 @@ private struct HomeContent: View {
                 ConnectionHero(model: model, active: active, primary: primary)
 
                 if connections.isEmpty {
-                    emptyState.padding(.top, 8)
+                    // During an outage the list is empty because the server can't
+                    // be asked, not because nothing was assigned.
+                    if model.serverOutage == nil { emptyState.padding(.top, 8) }
                 } else {
                     // Assigned by the organization, then the user's own.
                     let access = connections.filter { $0.kind == .managed }
@@ -159,7 +187,7 @@ private struct HomeContent: View {
         .safeAreaInset(edge: .bottom) {
             PrimaryActionBar(
                 primary: primary,
-                onConnect: { c in Task { await model.connect(c) } },
+                onConnect: { c in Task { await model.requestConnect(c) } },
                 onDisconnect: { c in Task { await model.disconnect(c) } }
             )
         }
@@ -191,7 +219,7 @@ private struct HomeContent: View {
                 onOpen: { onOpen(c) },
                 onToggle: {
                     Task {
-                        if c.isActive { await model.disconnect(c) } else { await model.connect(c) }
+                        if c.isActive { await model.disconnect(c) } else { await model.requestConnect(c) }
                     }
                 }
             )
@@ -249,6 +277,8 @@ struct ConnectionHero: View {
     private var subtitle: String {
         if let active { return active.name }
         if let primary { return String(localized: "Ready to connect to \(primary.name)") }
+        // The list is empty because the server can't be asked, not because there's nothing to add.
+        if model.serverOutage != nil { return String(localized: "Waiting for the server…") }
         return String(localized: "Add a connection to get started")
     }
 

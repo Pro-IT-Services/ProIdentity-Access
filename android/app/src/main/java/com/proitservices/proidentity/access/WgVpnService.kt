@@ -167,6 +167,9 @@ class WgVpnService : VpnService() {
 
     fun isTunnelUp(id: String): Boolean = activeTunnels.containsKey(id)
 
+    /** Whether any tunnel of this app is up. */
+    fun hasActiveTunnels(): Boolean = activeTunnels.isNotEmpty()
+
     /** When the tunnel came up, for a screen opened after it did. */
     fun connectedSince(id: String): Long? = connectedAt[id]
 

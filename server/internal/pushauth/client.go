@@ -1,15 +1,26 @@
+// Package pushauth talks to ProIdentity Cloud: sign-in approvals
+// (/api/v1/sp/auth-requests) and company notifications
+// (/api/v1/sp/notifications), both with the organisation's API key.
 package pushauth
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
 	"time"
 )
 
 const baseURL = "https://verify.proidentity.cloud"
+
+// maxResponseBytes bounds what a reply may make this server hold.
+const maxResponseBytes = 1 << 20
 
 type Client struct {
 	apiKey     string
@@ -23,7 +34,11 @@ func NewClient(apiKey string) *Client {
 
 func NewClientWithBaseURL(apiKey, url string, httpClient *http.Client) *Client {
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 10 * time.Second}
+		httpClient = &http.Client{
+			Timeout: 10 * time.Second,
+			// The API doesn't redirect, and the key must not follow one elsewhere.
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		}
 	}
 	if url == "" {
 		url = baseURL
@@ -42,21 +57,23 @@ type AuthRequest struct {
 }
 
 type AuthStatus struct {
-	Status     string `json:"status"`
-	ApprovedAt *int64 `json:"approved_at,omitempty"`
-	TOTPCode   string `json:"totp_code,omitempty"`
+	// Status is pending, approved, denied or expired.
+	Status      string `json:"status"`
+	RespondedAt *int64 `json:"responded_at,omitempty"`
+	// TOTPVerified: the approval carried a code from the authenticator linked to
+	// this provider.
+	TOTPVerified bool `json:"totp_verified"`
 }
 
-type VerifyResult struct {
-	Valid  bool `json:"valid"`
-	Window int  `json:"window"`
-}
-
+// APIError is a refusal from ProIdentity Cloud.
 type APIError struct {
-	Code      string `json:"code"`
-	Message   string `json:"message"`
-	UserEmail string `json:"user_email,omitempty"`
-	Status    int    `json:"-"`
+	Code    string            `json:"code"`
+	Message string            `json:"message"`
+	Fields  map[string]string `json:"fields,omitempty"`
+	Unknown []string          `json:"unknown,omitempty"`
+	Status  int               `json:"-"`
+	// RetryAfter is how long to wait, when the service said so.
+	RetryAfter time.Duration `json:"-"`
 }
 
 func (e *APIError) Error() string {
@@ -72,109 +89,228 @@ func (e *APIError) Error() string {
 	if e.Code != "" {
 		return e.Code
 	}
-	return fmt.Sprintf("push auth api error: status %d", e.Status)
+	return fmt.Sprintf("ProIdentity API error: status %d", e.Status)
+}
+
+// AsAPIError returns the refusal behind err, if it is one.
+func AsAPIError(err error) (*APIError, bool) {
+	var apiErr *APIError
+	ok := errors.As(err, &apiErr)
+	return apiErr, ok
+}
+
+// do sends one call. Any 2xx is success and decodes into out; anything else is
+// an *APIError.
+func (c *Client) do(ctx context.Context, method, path string, payload, out any) (int, []byte, error) {
+	var body io.Reader
+	if payload != nil {
+		b, err := json.Marshal(payload)
+		if err != nil {
+			return 0, nil, err
+		}
+		body = bytes.NewReader(b)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, body)
+	if err != nil {
+		return 0, nil, err
+	}
+	req.Header.Set("X-API-Key", c.apiKey)
+	if payload != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
+	if err != nil {
+		return resp.StatusCode, nil, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		apiErr := &APIError{}
+		_ = json.Unmarshal(data, apiErr)
+		apiErr.Status = resp.StatusCode
+		if secs, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil && secs > 0 {
+			apiErr.RetryAfter = time.Duration(secs) * time.Second
+		}
+		return resp.StatusCode, data, apiErr
+	}
+	if out != nil {
+		if err := json.Unmarshal(data, out); err != nil {
+			return resp.StatusCode, data, fmt.Errorf("unreadable reply: %w", err)
+		}
+	}
+	return resp.StatusCode, data, nil
 }
 
 // CreateAuthRequest sends an approval request to the person's phone. It is
-// only ever called for that person's own sign-in or connection.
+// only ever called for that person's own sign-in or connection. A request
+// expires two minutes after it is made.
 //
 // There is deliberately no "provision user" call: the API can only create an
 // account by creating an approval request, which pushes to everyone already
 // enrolled. Instead displayName lets ProIdentity Cloud create the account on
-// the person's first real request (answered with ErrNeedsSetup).
-func (c *Client) CreateAuthRequest(email, displayName, title, detail, clientIP string, expirySec int) (*AuthRequest, error) {
-	return c.createAuthRequest(email, displayName, title, detail, clientIP, expirySec)
-}
-
-// NeedsSetup reports the answer for a person whose account was just created
-// (or who hasn't set up the app yet): no push could be sent.
-func NeedsSetup(err error) bool {
-	apiErr, ok := err.(*APIError)
-	return ok && apiErr.Code == "user_created_needs_setup"
-}
-
-func (c *Client) createAuthRequest(email, displayName, title, detail, clientIP string, expirySec int) (*AuthRequest, error) {
-	if expirySec <= 0 {
-		expirySec = 120
-	}
+// the person's first real request (see NeedsSetup).
+func (c *Client) CreateAuthRequest(email, displayName, title, detail, clientIP string) (*AuthRequest, error) {
 	payload := map[string]any{
 		"user_email":     email,
 		"context_title":  title,
 		"context_detail": detail,
 		"client_ip":      clientIP,
-		"expiry_seconds": expirySec,
 	}
 	if displayName != "" {
 		payload["display_name"] = displayName
 	}
-	body, _ := json.Marshal(payload)
-	req, _ := http.NewRequest("POST", c.baseURL+"/api/v1/sp/auth-requests", bytes.NewReader(body))
-	req.Header.Set("X-API-Key", c.apiKey)
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := c.httpClient.Do(req)
+	var out AuthRequest
+	status, data, err := c.do(context.Background(), http.MethodPost, "/api/v1/sp/auth-requests", payload, &out)
 	if err != nil {
 		return nil, fmt.Errorf("push auth request: %w", err)
 	}
-	defer resp.Body.Close()
-	data, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != 200 && resp.StatusCode != 201 && resp.StatusCode != 202 {
-		apiErr := &APIError{Status: resp.StatusCode}
-		if err := json.Unmarshal(data, apiErr); err == nil && (apiErr.Code != "" || apiErr.Message != "") {
-			return nil, apiErr
-		}
-		return nil, fmt.Errorf("push auth request: %s (%s)", resp.Status, string(data))
-	}
-	var out AuthRequest
-	if err := json.Unmarshal(data, &out); err != nil {
-		return nil, fmt.Errorf("push auth parse: %w", err)
-	}
 	if out.RequestID == "" {
-		apiErr := &APIError{Status: resp.StatusCode}
-		if err := json.Unmarshal(data, apiErr); err == nil && (apiErr.Code != "" || apiErr.Message != "") {
+		// 202 with a code instead of a request: the account was just created.
+		apiErr := &APIError{}
+		_ = json.Unmarshal(data, apiErr)
+		apiErr.Status = status
+		if apiErr.Code != "" || apiErr.Message != "" {
 			return nil, apiErr
 		}
-		return nil, fmt.Errorf("push auth response missing request_id")
+		return nil, errors.New("push auth response missing request_id")
 	}
 	return &out, nil
+}
+
+// NeedsSetup reports the answer for a person whose account was just created:
+// no request was made and nothing reached a phone.
+func NeedsSetup(err error) bool {
+	apiErr, ok := AsAPIError(err)
+	return ok && apiErr.Code == "user_created_needs_setup"
 }
 
 func (c *Client) PollStatus(requestID string) (*AuthStatus, error) {
-	req, _ := http.NewRequest("GET", c.baseURL+"/api/v1/sp/auth-requests/"+requestID, nil)
-	req.Header.Set("X-API-Key", c.apiKey)
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("poll push auth: %w", err)
-	}
-	defer resp.Body.Close()
-	data, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != 200 {
-		return nil, fmt.Errorf("poll push auth: %s (%s)", resp.Status, string(data))
-	}
 	var out AuthStatus
-	if err := json.Unmarshal(data, &out); err != nil {
-		return nil, fmt.Errorf("poll parse: %w", err)
+	if _, _, err := c.do(context.Background(), http.MethodGet, "/api/v1/sp/auth-requests/"+url.PathEscape(requestID), nil, &out); err != nil {
+		return nil, fmt.Errorf("poll push auth: %w", err)
 	}
 	return &out, nil
 }
 
-func (c *Client) VerifyTOTP(email, code string) (bool, error) {
-	body, _ := json.Marshal(map[string]string{
-		"user_email": email,
-		"code":       code,
-	})
-	req, _ := http.NewRequest("POST", c.baseURL+"/api/v1/sp/verify-totp", bytes.NewReader(body))
-	req.Header.Set("X-API-Key", c.apiKey)
-	req.Header.Set("Content-Type", "application/json")
+// Capability is what a key check found for one part of the API.
+type Capability struct {
+	OK      bool   `json:"ok"`
+	Message string `json:"message"`
+}
 
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return false, fmt.Errorf("verify totp: %w", err)
+// CheckKey reports whether the key works for approvals or notifications. The
+// API has no call for that, so it reads an ID that doesn't exist: "not found"
+// means the key was accepted for that route.
+func (c *Client) CheckKey(ctx context.Context, notifications bool) Capability {
+	path := "/api/v1/sp/auth-requests/00000000-0000-0000-0000-000000000000"
+	if notifications {
+		path = "/api/v1/sp/notifications/00000000-0000-0000-0000-000000000000"
 	}
-	defer resp.Body.Close()
-	data, _ := io.ReadAll(resp.Body)
-	var out VerifyResult
-	json.Unmarshal(data, &out)
-	return out.Valid, nil
+	status, _, err := c.do(ctx, http.MethodGet, path, nil, nil)
+	if apiErr, ok := AsAPIError(err); ok {
+		switch {
+		case apiErr.Status == http.StatusNotFound && (apiErr.Code == "not_found" || apiErr.Code == ""):
+			return Capability{OK: true, Message: "The key is accepted."}
+		case apiErr.Status == http.StatusUnauthorized:
+			return Capability{Message: "ProIdentity doesn't accept this API key."}
+		case apiErr.Code == "capability_missing":
+			return Capability{Message: "The key doesn't have this capability. Turn it on for the key in the ProIdentity panel."}
+		case apiErr.Code == "plan_feature_missing":
+			return Capability{Message: "The ProIdentity plan doesn't include this."}
+		}
+		return Capability{Message: fmt.Sprintf("ProIdentity answered %d: %s", apiErr.Status, apiErr.Error())}
+	}
+	if err != nil {
+		return Capability{Message: "ProIdentity can't be reached from this server."}
+	}
+	return Capability{OK: true, Message: fmt.Sprintf("The key is accepted (HTTP %d).", status)}
+}
+
+// IsMember reports whether email belongs to a member of the key's organisation.
+// It asks for an authenticator enrolment, which ProIdentity answers without
+// storing anything or contacting the person, and which refuses non-members.
+func (c *Client) IsMember(ctx context.Context, email string) (bool, error) {
+	_, _, err := c.do(ctx, http.MethodPost, "/api/v1/sp/totp/enrollments", map[string]string{"user_email": email}, nil)
+	if err == nil {
+		return true, nil
+	}
+	// Only the API's own "no such person" counts. Anything else, such as a
+	// missing route, is an error: treating it as "not a member" would send the
+	// account-creating request to someone who may already have the app.
+	if apiErr, ok := AsAPIError(err); ok && apiErr.Status == http.StatusNotFound && apiErr.Code == "not_found" {
+		return false, nil
+	}
+	return false, err
+}
+
+// Enrollment is what the ProIdentity app scans to link its authenticator to
+// this server. ProIdentity keeps nothing until the phone has scanned it.
+type Enrollment struct {
+	OTPAuthURL string `json:"otpauth_url"`
+	QRDataURL  string `json:"qr_data_url"`
+}
+
+// Enroll asks for an authenticator enrolment for a member of the organisation.
+func (c *Client) Enroll(ctx context.Context, email, issuer, accountName string) (*Enrollment, error) {
+	var out Enrollment
+	_, _, err := c.do(ctx, http.MethodPost, "/api/v1/sp/totp/enrollments",
+		map[string]string{"user_email": email, "issuer": issuer, "account_name": accountName}, &out)
+	if err != nil {
+		return nil, err
+	}
+	if !strings.HasPrefix(out.OTPAuthURL, "otpauth://") || !strings.HasPrefix(out.QRDataURL, "data:image/png;base64,") {
+		return nil, fmt.Errorf("unexpected enrolment from ProIdentity")
+	}
+	return &out, nil
+}
+
+// VerifyTOTP checks a code from the authenticator linked in the ProIdentity
+// app. ProIdentity refuses a code used before within its window.
+func (c *Client) VerifyTOTP(ctx context.Context, email, code string) (bool, error) {
+	var out struct {
+		Verified bool `json:"verified"`
+	}
+	if _, _, err := c.do(ctx, http.MethodPost, "/api/v1/sp/verify-totp",
+		map[string]string{"user_email": email, "code": code}, &out); err != nil {
+		return false, err
+	}
+	return out.Verified, nil
+}
+
+// Notification is a message to the ProIdentity app inbox of its recipients.
+type Notification struct {
+	Title          string                 `json:"title"`
+	Body           string                 `json:"body,omitempty"`
+	Priority       string                 `json:"priority,omitempty"`
+	Category       string                 `json:"category,omitempty"`
+	Sender         string                 `json:"sender,omitempty"`
+	Links          []NotificationLink     `json:"links,omitempty"`
+	Recipients     NotificationRecipients `json:"recipients"`
+	IdempotencyKey string                 `json:"idempotency_key,omitempty"`
+}
+
+type NotificationLink struct {
+	Label string `json:"label,omitempty"`
+	URL   string `json:"url"`
+}
+
+type NotificationRecipients struct {
+	Users []string `json:"users"`
+}
+
+type NotificationResult struct {
+	ID         string   `json:"id"`
+	Recipients int      `json:"recipients"`
+	Unknown    []string `json:"unknown"`
+}
+
+func (c *Client) SendNotification(ctx context.Context, n Notification) (*NotificationResult, error) {
+	var out NotificationResult
+	if _, _, err := c.do(ctx, http.MethodPost, "/api/v1/sp/notifications", n, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
 }

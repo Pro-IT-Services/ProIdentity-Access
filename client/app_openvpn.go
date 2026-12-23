@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -189,7 +190,11 @@ func (a *App) ManagedConnectOpenVPN(id, source, username, password, totp, custom
 		if mc == nil {
 			return nil, fmt.Errorf("not logged in")
 		}
-		pc, err := mc.GetOpenVPNConfig(id)
+		var pc *managed.OpenVPNProfileConfig
+		err := a.reachServer(mc, func() (err error) {
+			pc, err = mc.GetOpenVPNConfig(id)
+			return err
+		})
 		if err != nil {
 			if handled := a.handleManagedAuthError(err); handled != nil {
 				return nil, handled
@@ -199,6 +204,12 @@ func (a *App) ManagedConnectOpenVPN(id, source, username, password, totp, custom
 		cfg, name, devType, requiresTOTP = pc.Config, pc.Name, pc.DevType, pc.RequiresTOTP
 		if customIP == "" {
 			customIP = pc.CustomIP
+		}
+	}
+
+	if customIP = strings.TrimSpace(customIP); customIP != "" {
+		if ip := net.ParseIP(customIP); ip == nil || ip.To4() == nil {
+			return nil, fmt.Errorf("the custom address must be an IPv4 address")
 		}
 	}
 

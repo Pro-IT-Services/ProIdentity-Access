@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
-import { api, type Diagnostic, type AuditRow, type DenialRow, type Group, type User, type PermDef, type WGServer, type ReportFormat } from '../api/client'
-import { Save, Settings as SettingsIcon, AlertTriangle, ScrollText, Search, ChevronLeft, ChevronRight, ShieldAlert, KeyRound, Plus, Trash2, FileDown, Users as UsersIcon, History, Loader2 } from 'lucide-react'
+import { api, type Diagnostic, type AuditRow, type DenialRow, type Group, type User, type PermDef, type WGServer, type ReportFormat, type PushSyncStatus } from '../api/client'
+import { Save, Settings as SettingsIcon, AlertTriangle, ScrollText, Search, ChevronLeft, ChevronRight, ShieldAlert, KeyRound, Plus, Trash2, FileDown, Users as UsersIcon, History, Loader2, Bell } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -14,13 +14,16 @@ import { Combobox } from '@/components/ui/combobox'
 import { Chip } from '@/components/Chip'
 import { ConfirmDelete } from '@/components/ConfirmDelete'
 import { DangerZone, DangerAction } from '@/components/DangerZone'
-import { useHasPerm } from '@/stores/useAuthStore'
+import { useHasPerm, useAuthStore } from '@/stores/useAuthStore'
+import { NotificationsTab } from '@/components/NotificationsTab'
+import { useAdminConfirm } from '@/components/AdminConfirm'
 import { cn } from '@/lib/utils'
 
-type Tab = 'settings' | 'roles' | 'health' | 'audit' | 'denials' | 'reports'
+type Tab = 'settings' | 'notifications' | 'roles' | 'health' | 'audit' | 'denials' | 'reports'
 
 const TAB_DEFS: { id: Tab; label: string; icon: React.ElementType; perm: string }[] = [
   { id: 'settings', label: 'Settings',  icon: SettingsIcon,    perm: 'system.settings'  },
+  { id: 'notifications', label: 'Notifications', icon: Bell,   perm: 'full admin'       },
   { id: 'roles',    label: 'Roles',     icon: KeyRound,        perm: 'roles.manage'     },
   { id: 'health',   label: 'Health',    icon: AlertTriangle,   perm: 'diagnostics.read' },
   { id: 'denials',  label: 'Denials',   icon: ShieldAlert,     perm: 'denials.read'     },
@@ -35,8 +38,15 @@ const SETTING_DEFS: { key: string; label: string; description: string; type?: st
   { key: 'webauthn_rp_id',     label: 'WebAuthn RP ID',    description: 'Relying-party domain (e.g. vpn.example.com). Required for passkeys.' },
   { key: 'webauthn_rp_name',   label: 'WebAuthn RP name',  description: 'Display name shown during passkey registration.' },
   { key: 'webauthn_origin',    label: 'WebAuthn origin',   description: 'Full origin URL (e.g. https://vpn.example.com).' },
+  { key: 'device_binding',     label: 'Device binding',    description: 'on: a sign-in token from the app only works from the device it was issued to, and stops when that device is revoked. Set to off only if a client has trouble with it.' },
+  { key: 'retention_traffic_days', label: 'Keep traffic data (days)', description: 'Default: forever. Leave empty or 0 to keep it. At least 7.' },
+  { key: 'retention_denials_days', label: 'Keep blocked attempts (days)', description: 'Default: forever. Leave empty or 0 to keep them. At least 7.' },
+  { key: 'retention_unclaimed_device_days', label: 'Keep devices never signed in (days)', description: 'Default 30. 0 keeps them forever. At least 7.' },
+  { key: 'retention_audit_days', label: 'Keep audit log (days)', description: 'Default: forever. Leave empty or 0 unless your policy sets a limit. At least 30.' },
+  { key: 'retention_connection_events_days', label: 'Keep connection history (days)', description: 'Default: forever. Leave empty or 0 unless your policy sets a limit. At least 30.' },
   { key: 'push_auth_enabled',  label: 'Push Auth',         description: 'Enable ProIdentity Cloud push authentication. Replaces classic TOTP when enabled. Turning it on sends nothing to anyone: each person gets an approval request only when they sign in or connect, and their ProIdentity account is created on that first request.', type: 'text' },
-  { key: 'push_auth_api_key',  label: 'Push Auth API key', description: 'Your ProIdentity Cloud Service Provider API key (pi_live_xxx). Leave empty to keep the current key.', secret: true },
+  { key: 'push_auth_api_key',  label: 'ProIdentity API key', description: 'One key (pi_live_xxx) for push approval and alerts. It needs both capabilities in the ProIdentity panel. Leave empty to keep the current key.', secret: true },
+  { key: 'require_2fa', label: 'Require 2FA', description: 'New accounts must choose their own password and set up 2FA at their first sign-in, before they can do anything else; so must anyone whose password or 2FA an admin resets. With ProIdentity push on, 2FA is set up in the ProIdentity app. Accounts that existed before this setting came in are not asked. Set up 2FA for your own account first. Turning this on signs out everyone who still has to set up 2FA and disconnects their VPN; they set it up at their next sign-in.', type: 'bool' },
   { key: 'allow_personal_import', label: 'Personal imports', description: 'Let users import their own WireGuard/OpenVPN profiles in the apps. When blocked, only connections you assign are available.', type: 'bool' },
 ]
 
@@ -83,6 +93,7 @@ export default function System() {
       </div>
 
       {tab === 'settings' && <SettingsTab />}
+      {tab === 'notifications' && <NotificationsTab />}
       {tab === 'roles'    && <RolesTab />}
       {tab === 'health'   && <HealthTab />}
       {tab === 'denials'  && <DenialsTab />}
@@ -101,10 +112,12 @@ function useTabsForUser() {
   const audit    = useHasPerm('audit.read')
   const users    = useHasPerm('users.manage')
   const sessions = useHasPerm('sessions.manage')
+  // Alert settings are for full admins only: no permission grants them.
+  const fullAdmin = useAuthStore(s => !!s.user?.is_admin)
   return useMemo(() => {
-    const allow: Record<Tab, boolean> = { settings, roles, health, denials, audit, reports: users || sessions }
+    const allow: Record<Tab, boolean> = { settings, notifications: fullAdmin, roles, health, denials, audit, reports: users || sessions }
     return TAB_DEFS.filter(t => allow[t.id])
-  }, [settings, roles, health, denials, audit, users, sessions])
+  }, [settings, fullAdmin, roles, health, denials, audit, users, sessions])
 }
 
 const browserTZ = () => Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
@@ -727,7 +740,7 @@ function AuditTab() {
                     {r.user_agent && <KV label="user-agent" value={r.user_agent} truncate />}
                     {r.target_type && <KV label="target type" value={r.target_type} />}
                     {r.target_id && <KV label="target id" value={r.target_id} />}
-                    {r.detail && <KV label="detail" value={r.detail} />}
+                    {r.detail && <KV label="detail" value={r.detail} className="break-all" />}
                     <KV label="entry id" value={r.id} />
                   </div>
                 )}
@@ -765,12 +778,18 @@ function KV({ label, value, truncate, className }: { label: string; value: strin
 }
 
 // Changing these needs a full admin and their password (server-enforced).
-const GUARDED_SETTINGS = ['push_auth_enabled', 'push_auth_api_key', 'webauthn_rp_id', 'webauthn_origin']
+const GUARDED_SETTINGS = [
+  'require_2fa', 'push_auth_enabled', 'push_auth_api_key', 'webauthn_rp_id', 'webauthn_origin', 'device_binding',
+  'session_timeout',
+  'retention_traffic_days', 'retention_denials_days', 'retention_unclaimed_device_days',
+  'retention_audit_days', 'retention_connection_events_days',
+]
 
 function SettingsTab() {
   const [settings, setSettings] = useState<Record<string, string>>({})
   const [original, setOriginal] = useState<Record<string, string>>({})
-  const [adminPassword, setAdminPassword] = useState('')
+  const { confirm, confirmDialog } = useAdminConfirm()
+  const fullAdmin = useAuthStore(s => !!s.user?.is_admin)
   const [saved, setSaved] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -789,12 +808,17 @@ function SettingsTab() {
     try {
       const payload = Object.fromEntries(Object.entries(settings).filter(([key, value]) => {
         const def = SETTING_DEFS.find(d => d.key === key)
-        return !def?.secret || (value !== '' && value !== '__configured__')
+        // Only this tab's own settings: others are changed on their own tabs.
+        if (!def) return false
+        return !def.secret || (value !== '' && value !== '__configured__')
       }))
-      if (guardedChanged) payload.admin_password = adminPassword
+      if (guardedChanged) {
+        const proof = await confirm('security_settings', 'Save these security settings.')
+        if (!proof) return
+        Object.assign(payload, proof)
+      }
       await api.updateSettings(payload)
       setOriginal(settings)
-      setAdminPassword('')
       setSaved(true)
       setTimeout(() => setSaved(false), 2000)
     } catch (e: any) { setError(e.message ?? 'Failed') }
@@ -837,27 +861,54 @@ function SettingsTab() {
         ))}
       </div>
 
-      {guardedChanged && (
-        <div className="rounded-xl border border-border bg-card grid grid-cols-1 sm:grid-cols-[200px_1fr] gap-3 px-4 py-3.5">
-          <div>
-            <Label htmlFor="settings-admin-password" className="text-sm">Your password</Label>
-            <p className="text-[11px] text-muted-foreground mt-0.5">Required to change push authentication or passkey settings.</p>
-          </div>
-          <Input
-            id="settings-admin-password"
-            type="password"
-            autoComplete="current-password"
-            value={adminPassword}
-            onChange={e => setAdminPassword(e.target.value)}
-            required
-          />
-        </div>
-      )}
-
       <div className="flex justify-end">
         <Button type="submit" disabled={busy}><Save className="w-4 h-4" /> {busy ? 'Saving…' : 'Save settings'}</Button>
       </div>
+      {confirmDialog}
+      {settings.push_auth_enabled === 'true' && fullAdmin && <PushAccounts />}
     </form>
+  )
+}
+
+// ProIdentity accounts of the users. Each is handled once: members are only
+// looked up, missing accounts are created, and the result is kept.
+function PushAccounts() {
+  const [status, setStatus] = useState<PushSyncStatus | null>(null)
+  const [error, setError] = useState('')
+  const load = () => api.pushSyncStatus().then(setStatus).catch(e => setError(e.message))
+  useEffect(() => { load() }, [])
+  useEffect(() => {
+    if (!status?.running) return
+    const t = setTimeout(load, 3000)
+    return () => clearTimeout(t)
+  }, [status])
+  const c = status?.counts ?? {}
+  const label: Record<string, string> = {
+    member: 'already in ProIdentity', created: 'created', pending: 'not checked yet',
+    not_member: 'not created', not_allowed: 'not allowed by the key', no_email: 'no email', error: 'failed',
+  }
+  return (
+    <div className="rounded-xl border border-border bg-card p-4 space-y-2">
+      <div className="flex items-center justify-between gap-3">
+        <div>
+          <p className="text-sm font-medium">ProIdentity accounts</p>
+          <p className="text-[11px] text-muted-foreground">Missing accounts are created once, without a push to anyone; existing ones are only looked up. New users get theirs when they are added.</p>
+        </div>
+        <Button type="button" variant="ghost" size="sm" disabled={status?.running}
+          onClick={() => api.pushSyncNow().then(setStatus).catch(e => setError(e.message))}>
+          {status?.running ? `Working… (${status.queued} left)` : 'Create missing accounts'}
+        </Button>
+      </div>
+      {error && <p className="text-xs text-destructive">{error}</p>}
+      <p className="text-xs text-muted-foreground">
+        {Object.entries(c).map(([k, n]) => `${n} ${label[k] ?? k}`).join(' · ') || 'No users yet.'}
+      </p>
+      {status && status.problems.length > 0 && (
+        <ul className="text-xs space-y-0.5">
+          {status.problems.map(p => <li key={p.username}><span className="font-medium">{p.username}</span> <span className="text-muted-foreground">{p.email} · {p.detail ?? label[p.status] ?? p.status}</span></li>)}
+        </ul>
+      )}
+    </div>
   )
 }
 

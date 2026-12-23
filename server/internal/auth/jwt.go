@@ -1,6 +1,8 @@
 package auth
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"time"
 
@@ -21,24 +23,54 @@ type Claims struct {
 	// carried forward unchanged across token refreshes so the total session age
 	// can be capped independently of each token's expiry.
 	AuthAt int64 `json:"auth_at,omitempty"`
+	// TokenVersion must match the user's token_version: bumping that ends every
+	// token issued before (password or 2FA changed, "sign out everywhere").
+	TokenVersion int `json:"tv,omitempty"`
+	// DeviceID is the registered device this token was issued to, when the
+	// sign-in proved it holds that device's key. Such a token only works from
+	// that device, and stops working when the device is revoked.
+	DeviceID string `json:"did,omitempty"`
+	// SessionID stays the same across refreshes, so signing out can end every
+	// token of this sign-in, not only the latest one.
+	SessionID string `json:"sid,omitempty"`
 	jwt.RegisteredClaims
 }
 
+// TokenBinding is what ties a token to the account's current state and a device.
+type TokenBinding struct {
+	Version  int
+	DeviceID string
+	// SessionID continues an existing sign-in; empty starts a new one.
+	SessionID string
+}
+
 // IssueToken creates a signed JWT for a fresh authentication (auth time = now).
-func IssueToken(userID, username string, isAdmin bool, secret string, ttl time.Duration) (string, error) {
-	return IssueTokenAt(userID, username, isAdmin, secret, ttl, time.Now())
+func IssueToken(userID, username string, isAdmin bool, binding TokenBinding, secret string, ttl time.Duration) (string, error) {
+	return IssueTokenAt(userID, username, isAdmin, binding, secret, ttl, time.Now())
 }
 
 // IssueTokenAt creates a signed JWT while preserving an explicit original
 // authentication time. Used by RefreshIfNeeded to renew a token without
 // resetting the session-age anchor.
-func IssueTokenAt(userID, username string, isAdmin bool, secret string, ttl time.Duration, authAt time.Time) (string, error) {
+func IssueTokenAt(userID, username string, isAdmin bool, binding TokenBinding, secret string, ttl time.Duration, authAt time.Time) (string, error) {
 	now := time.Now()
+	sessionID := binding.SessionID
+	if sessionID == "" {
+		buf := make([]byte, 16)
+		if _, err := rand.Read(buf); err != nil {
+			return "", err
+		}
+		sessionID = hex.EncodeToString(buf)
+	}
 	claims := Claims{
 		UserID:   userID,
 		Username: username,
 		IsAdmin:  isAdmin,
 		AuthAt:   authAt.Unix(),
+
+		TokenVersion: binding.Version,
+		DeviceID:     binding.DeviceID,
+		SessionID:    sessionID,
 		RegisteredClaims: jwt.RegisteredClaims{
 			ExpiresAt: jwt.NewNumericDate(now.Add(ttl)),
 			IssuedAt:  jwt.NewNumericDate(now),
@@ -76,7 +108,7 @@ func RefreshIfNeeded(claims *Claims, secret string, ttl, maxAge time.Duration) (
 		return "", false, nil
 	}
 
-	tok, err := IssueTokenAt(claims.UserID, claims.Username, claims.IsAdmin, secret, ttl, authAt)
+	tok, err := IssueTokenAt(claims.UserID, claims.Username, claims.IsAdmin, TokenBinding{Version: claims.TokenVersion, DeviceID: claims.DeviceID, SessionID: claims.SessionID}, secret, ttl, authAt)
 	if err != nil {
 		return "", false, err
 	}
@@ -96,6 +128,9 @@ func ParseToken(tokenStr, secret string) (*Claims, error) {
 		},
 		jwt.WithIssuer("proidentity"),
 		jwt.WithExpirationRequired(),
+		// Otherwise several spellings of one signature verify, and a revoked
+		// token would work again under another spelling.
+		jwt.WithStrictDecoding(),
 	)
 	if err != nil {
 		return nil, err

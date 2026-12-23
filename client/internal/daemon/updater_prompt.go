@@ -1,17 +1,21 @@
 package daemon
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"log"
 	"os"
 	"path/filepath"
+	"sort"
 	"time"
 
 	"wg-client/internal/ipc"
+	"wg-client/internal/update"
 )
 
-// The service checks for updates on its own every CheckInterval, using the
-// management server the app last used, and makes sure every signed-in user
+// The service checks for updates on its own every CheckInterval, asking the
+// management servers the users' apps use, and makes sure every signed-in user
 // sees the prompt: running apps get the update.state event and bring their
 // window forward; for users without the app open, the service starts it in
 // their session (once per version per boot). "Later" is remembered per user.
@@ -19,9 +23,26 @@ import (
 const prefsFile = "update-prefs.json"
 
 type updatePrefs struct {
-	Source  string            `json:"source"`
-	Snoozes map[string]snooze `json:"snoozes"`
+	// Source is the single one for everyone that versions up to 0.7.36 kept.
+	Source  string                  `json:"source,omitempty"`
+	Sources map[string]updateSource `json:"sources,omitempty"`
+	Snoozes map[string]snooze       `json:"snoozes"`
 }
+
+// updateSource is a management server that has served a signed update. There's
+// one per user: anyone can copy the current signed manifest to a server of their
+// own, and with a single one for all that would stop this computer finding
+// updates.
+type updateSource struct {
+	URL  string    `json:"url"`
+	Used time.Time `json:"used"`
+}
+
+const (
+	sharedSource  = "" // whose Source is, after an upgrade
+	maxSources    = 64 // users remembered
+	maxAskSources = 8  // servers asked in one check
+)
 
 // Run checks for updates periodically until stop is closed.
 func (u *Updater) Run(stop <-chan struct{}) {
@@ -42,20 +63,82 @@ func (u *Updater) Run(stop <-chan struct{}) {
 }
 
 func (u *Updater) periodicCheck() {
+	if u.installing() {
+		return
+	}
+	// The newest update any of the servers has. One that doesn't answer, or
+	// answers with something old, doesn't hide what the others have.
+	var newest *update.Manifest
+	var from, latest string
+	answered := false
+	silent := map[string]bool{}
+	for _, source := range u.sourcesToAsk() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		m, err := u.fetchManifest(ctx, source)
+		cancel()
+		switch {
+		case err == nil:
+			if newest == nil || update.Newer(m.Version, newest.Version) {
+				newest, from = m, source
+			}
+		case errors.Is(err, errNoUpdatePublished):
+			answered = true
+		case errors.Is(err, errNotNewer):
+			answered = true
+			if update.Newer(m.Version, latest) {
+				latest = m.Version
+			}
+		default:
+			silent[source] = true
+			log.Printf("update: periodic check: %v", err)
+		}
+	}
+	st := ipc.UpdateState{State: "up_to_date", LatestVersion: latest}
+	if newest != nil {
+		st = u.available(newest)
+	} else if !answered {
+		return
+	}
+
 	u.mu.Lock()
-	source, busy := u.source, u.busy
+	// Leave an install's progress alone, and also an update whose own server didn't
+	// answer this time, unless there's a newer one.
+	if u.busy || (u.offered != nil && silent[u.offered.url] && u.keepOffer(st, from)) {
+		u.mu.Unlock()
+		return
+	}
+	st = u.found(st, from)
 	u.mu.Unlock()
-	if source == "" || busy {
-		return
-	}
-	st, err := u.CheckUpdate(ipc.Principal{}, source)
-	if err != nil {
-		log.Printf("update: periodic check: %v", err)
-		return
-	}
+	u.send(st, "")
 	if st.State == "available" {
-		u.promptUsers(st)
+		u.promptUsers(&st)
 	}
+}
+
+func (u *Updater) installing() bool {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.busy
+}
+
+// sourcesToAsk lists the users' servers, each once, the last used first.
+func (u *Updater) sourcesToAsk() []string {
+	u.mu.Lock()
+	all := make([]updateSource, 0, len(u.sources))
+	for _, s := range u.sources {
+		all = append(all, s)
+	}
+	u.mu.Unlock()
+	sort.Slice(all, func(i, j int) bool { return all[i].Used.After(all[j].Used) })
+	var urls []string
+	seen := map[string]bool{}
+	for _, s := range all {
+		if !seen[s.URL] && len(urls) < maxAskSources {
+			seen[s.URL] = true
+			urls = append(urls, s.URL)
+		}
+	}
+	return urls
 }
 
 // promptUsers opens the app for signed-in users who don't have it running and
@@ -118,15 +201,31 @@ func (u *Updater) appUsers(requester ipc.Principal) []ipc.Principal {
 	return out
 }
 
-func (u *Updater) rememberSource(serverURL string) {
+func (u *Updater) rememberSource(p ipc.Principal, serverURL string) {
 	parsed, err := parseServerURL(serverURL)
-	if err != nil {
+	if err != nil || !p.Valid() {
 		return
 	}
-	src := parsed.String()
+	src, now := parsed.String(), time.Now()
 	u.mu.Lock()
-	changed := u.source != src
-	u.source = src
+	old := u.sources[p.UserID]
+	changed := old.URL != src || now.Sub(old.Used) > 24*time.Hour
+	if changed {
+		u.sources[p.UserID] = updateSource{URL: src, Used: now}
+	}
+	if s, ok := u.sources[sharedSource]; ok && s.URL == src {
+		delete(u.sources, sharedSource) // now somebody's own
+		changed = true
+	}
+	for len(u.sources) > maxSources {
+		oldest := p.UserID
+		for user, s := range u.sources {
+			if s.Used.Before(u.sources[oldest].Used) {
+				oldest = user
+			}
+		}
+		delete(u.sources, oldest)
+	}
 	u.mu.Unlock()
 	if changed {
 		u.savePrefs()
@@ -142,8 +241,13 @@ func (u *Updater) loadPrefs() {
 	if json.Unmarshal(data, &p) != nil {
 		return
 	}
-	if _, err := parseServerURL(p.Source); err == nil {
-		u.source = p.Source
+	for user, s := range p.Sources {
+		if _, err := parseServerURL(s.URL); err == nil {
+			u.sources[user] = s
+		}
+	}
+	if _, err := parseServerURL(p.Source); err == nil && len(p.Sources) == 0 {
+		u.sources[sharedSource] = updateSource{URL: p.Source}
 	}
 	for user, s := range p.Snoozes {
 		if time.Now().Before(s.Until) {
@@ -154,7 +258,10 @@ func (u *Updater) loadPrefs() {
 
 func (u *Updater) savePrefs() {
 	u.mu.Lock()
-	p := updatePrefs{Source: u.source, Snoozes: map[string]snooze{}}
+	p := updatePrefs{Sources: map[string]updateSource{}, Snoozes: map[string]snooze{}}
+	for k, v := range u.sources {
+		p.Sources[k] = v
+	}
 	for k, v := range u.snoozes {
 		if time.Now().Before(v.Until) {
 			p.Snoozes[k] = v

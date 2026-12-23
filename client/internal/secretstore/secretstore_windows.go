@@ -12,7 +12,7 @@ import (
 const cryptProtectUIForbidden = 0x1
 
 // Put stores value encrypted with the current Windows user profile via DPAPI.
-func Put(name string, value []byte) error {
+func put(name string, value []byte) error {
 	protected, err := protect(name, value)
 	if err != nil {
 		return err
@@ -20,7 +20,7 @@ func Put(name string, value []byte) error {
 	return writeSecretFile(name, protected)
 }
 
-func Get(name string) ([]byte, error) {
+func get(name string) ([]byte, error) {
 	protected, err := readSecretFile(name)
 	if err != nil {
 		return nil, err
@@ -28,7 +28,7 @@ func Get(name string) ([]byte, error) {
 	return unprotect(name, protected)
 }
 
-func Delete(name string) error {
+func remove(name string) error {
 	return deleteSecretFile(name)
 }
 

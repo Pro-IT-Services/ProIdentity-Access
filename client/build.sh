@@ -58,8 +58,8 @@ $MISSING && exit 1
 if $SKIP_UI; then
     echo "[1/4] Frontend — skipped (--skip-ui)"
 else
-    echo "[1/4] Frontend — npm install"
-    (cd "$REPO_ROOT/frontend" && npm install --prefer-offline --no-audit --no-fund)
+    echo "[1/4] Frontend — npm ci"
+    (cd "$REPO_ROOT/frontend" && npm ci --prefer-offline --no-audit --no-fund)
 
     echo "[1/4] Frontend — npm run build"
     (cd "$REPO_ROOT/frontend" && npm run build)
@@ -70,23 +70,34 @@ fi
 mkdir -p "$REPO_ROOT/build"
 cp "$REPO_ROOT/assets/trayicon.png" "$REPO_ROOT/build/appicon.png"
 
+mkdir -p "$REPO_ROOT/build/darwin"
+cp "$REPO_ROOT/installer/darwin/Info.plist" "$REPO_ROOT/build/darwin/Info.plist"
+
 echo "[2/4] App — wails build (darwin/$(uname -m))"
 cd "$REPO_ROOT"
 # -s skips the frontend build inside wails; step 1 already handled it
 rm -rf "$BIN_DIR/ProIdentity.app" "$BIN_DIR/ProIdentity Access.app"
-wails build -s -ldflags "-X wg-client/internal/update.Version=$VERSION"
+# -trimpath keeps this computer's folder names out of the binaries.
+wails build -s -trimpath -ldflags "-X wg-client/internal/update.Version=$VERSION"
 [ -d "$BIN_DIR/ProIdentity Access.app" ] || { echo "ERROR: ProIdentity Access.app not found" >&2; exit 1; }
+APP_ID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$BIN_DIR/ProIdentity Access.app/Contents/Info.plist")
+[ "$APP_ID" = "com.wails.ProIdentity Access" ] || { echo "ERROR: the app's identifier is now '$APP_ID', see installer/darwin/Info.plist" >&2; exit 1; }
+# The texts macOS shows, in the user's language. Wails has signed the app without them.
+cp -R "$REPO_ROOT/installer/darwin/localized/"*.lproj "$BIN_DIR/ProIdentity Access.app/Contents/Resources/"
+codesign --force --deep --sign - "$BIN_DIR/ProIdentity Access.app"
 
 # ── Step 3 — Daemon ───────────────────────────────────────────────────────────
 echo "[3/4] Daemon — go build"
 cd "$REPO_ROOT"
-go build -ldflags="-s -w -X wg-client/internal/update.Version=$VERSION" -o "$BIN_DIR/proidentity-daemon" ./cmd/daemon/
+go build -trimpath -ldflags="-s -w -X wg-client/internal/update.Version=$VERSION" -o "$BIN_DIR/proidentity-daemon" ./cmd/daemon/
 [ -f "$BIN_DIR/proidentity-daemon" ] || { echo "ERROR: proidentity-daemon not found" >&2; exit 1; }
 
 # ── Step 4 — .pkg installer ───────────────────────────────────────────────────
 echo "[4/4] Installer — pkgbuild"
 SCRIPTS_DIR="$REPO_ROOT/installer/darwin/scripts"
 PKG_ROOT="$(mktemp -d)"
+# It stands for "/" in the package, and mktemp makes it private.
+chmod 755 "$PKG_ROOT"
 trap 'rm -rf "$PKG_ROOT"' EXIT
 OUTPUT_PKG="$REPO_ROOT/build/darwin/ProIdentity-Access-$VERSION.pkg"
 mkdir -p "$PKG_ROOT/Applications"
@@ -109,12 +120,15 @@ cp    "$REPO_ROOT/installer/darwin/launch_agent/com.proitservices.proidentity.ac
       "$PKG_ROOT/Library/LaunchAgents/com.proitservices.proidentity.access-ui.plist"
 
 # Bundle the uninstaller app
-cp -R "$REPO_ROOT/installer/darwin/uninstaller_app" \
-      "$PKG_ROOT/Applications/ProIdentity Access Uninstaller.app"
-chmod +x "$PKG_ROOT/Applications/ProIdentity Access Uninstaller.app/Contents/MacOS/ProIdentity Uninstaller"
+UNINSTALLER="$PKG_ROOT/Applications/ProIdentity Access Uninstaller.app"
+cp -R "$REPO_ROOT/installer/darwin/uninstaller_app" "$UNINSTALLER"
+mkdir -p "$UNINSTALLER/Contents/MacOS"
+clang -O2 -Wall -mmacosx-version-min=12.0 -o "$UNINSTALLER/Contents/MacOS/ProIdentity Uninstaller" "$REPO_ROOT/installer/darwin/uninstaller.c"
+codesign --force --sign - "$UNINSTALLER"
 
 pkgbuild \
     --root             "$PKG_ROOT" \
+    --component-plist  "$REPO_ROOT/installer/darwin/components.plist" \
     --scripts          "$SCRIPTS_DIR" \
     --identifier       "com.proitservices.proidentity.access.installer" \
     --version          "$VERSION" \

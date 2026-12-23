@@ -4,8 +4,11 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+
+	"wg-client/internal/secretstore"
 )
 
 func useTempSettingsHome(t *testing.T) string {
@@ -14,6 +17,9 @@ func useTempSettingsHome(t *testing.T) string {
 	t.Setenv("APPDATA", dir)
 	t.Setenv("HOME", dir)
 	t.Setenv("XDG_CONFIG_HOME", dir)
+	if runtime.GOOS != "windows" {
+		secretstore.UseMemory() // empty again
+	}
 	return dir
 }
 

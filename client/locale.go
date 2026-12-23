@@ -281,6 +281,36 @@ var goStrings = map[string]map[string]string{ // key → {lang → text}
 		langHU: "a szervezete által kiosztott profilok nem törölhetők", langDE: "von Ihrer Organisation zugewiesene Profile können nicht gelöscht werden",
 		langIT: "i profili assegnati dalla sua organizzazione non si possono eliminare", langES: "los perfiles asignados por su organización no se pueden eliminar",
 	},
+	"err.uninstallCancelled": {
+		langEN: "The uninstall was cancelled. Nothing was removed.",
+		langSK: "Odinštalovanie bolo zrušené. Nič sa neodstránilo.",
+		langCS: "Odinstalace byla zrušena. Nic se neodstranilo.",
+		langPL: "Odinstalowanie zostało anulowane. Niczego nie usunięto.",
+		langHU: "Az eltávolítás megszakadt. Semmi sem törlődött.",
+		langDE: "Die Deinstallation wurde abgebrochen. Es wurde nichts entfernt.",
+		langIT: "La disinstallazione è stata annullata. Non è stato rimosso nulla.",
+		langES: "La desinstalación se ha cancelado. No se ha eliminado nada.",
+	},
+	"err.uninstallFailed": {
+		langEN: "ProIdentity Access could not be uninstalled completely.",
+		langSK: "ProIdentity Access sa nepodarilo úplne odinštalovať.",
+		langCS: "ProIdentity Access se nepodařilo úplně odinstalovat.",
+		langPL: "Nie udało się całkowicie odinstalować ProIdentity Access.",
+		langHU: "A ProIdentity Access teljes eltávolítása nem sikerült.",
+		langDE: "ProIdentity Access konnte nicht vollständig deinstalliert werden.",
+		langIT: "Non è stato possibile disinstallare completamente ProIdentity Access.",
+		langES: "No se ha podido desinstalar por completo ProIdentity Access.",
+	},
+	"err.uninstallInWindows": {
+		langEN: "To uninstall ProIdentity Access, open Windows Settings and choose Apps.",
+		langSK: "Ak chcete odinštalovať ProIdentity Access, otvorte Nastavenia systému Windows a vyberte Aplikácie.",
+		langCS: "Chcete-li odinstalovat ProIdentity Access, otevřete Nastavení systému Windows a vyberte Aplikace.",
+		langPL: "Aby odinstalować ProIdentity Access, należy otworzyć Ustawienia systemu Windows i wybrać Aplikacje.",
+		langHU: "A ProIdentity Access eltávolításához nyissa meg a Windows Gépházat, és válassza az Alkalmazások lehetőséget.",
+		langDE: "Um ProIdentity Access zu deinstallieren, öffnen Sie die Windows-Einstellungen und wählen Sie „Apps“.",
+		langIT: "Per disinstallare ProIdentity Access, apra le Impostazioni di Windows e scelga App.",
+		langES: "Para desinstalar ProIdentity Access, abra Configuración de Windows y elija Aplicaciones.",
+	},
 }
 
 // tr returns the GUI string for key in the user's language (the key itself

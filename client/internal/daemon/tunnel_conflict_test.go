@@ -13,7 +13,7 @@ func managerWithLiveSession(owner string) *OpenVPNManager {
 	m := NewOpenVPNManager(nil)
 	var live netSet
 	live.addCIDR("172.16.0.0/24")
-	m.sessions["assigned:office-a"] = &ovpnSession{
+	m.sessions[ovpnKey{owner, "assigned:office-a"}] = &ovpnSession{
 		id: "assigned:office-a", ownerID: owner, name: "Office A",
 		status: ipc.StatusConnected, networks: live,
 	}
@@ -25,7 +25,7 @@ func managerWithLiveSession(owner string) *OpenVPNManager {
 func TestPushedNetworksOverlappingLiveVPNStopTheNewOne(t *testing.T) {
 	m := managerWithLiveSession("S-1-5-21-me")
 	sess := &ovpnSession{id: "assigned:office-b", ownerID: "S-1-5-21-me", name: "Office B", status: ipc.StatusConnecting}
-	m.sessions[sess.id] = sess
+	m.sessions[ovpnKey{sess.ownerID, sess.id}] = sess
 
 	pushed, _ := parsePushReply("PUSH_REPLY,ifconfig 172.16.0.11 255.255.255.0")
 	m.onPushedNetworks(sess, pushed)
@@ -41,7 +41,7 @@ func TestPushedNetworksOverlappingLiveVPNStopTheNewOne(t *testing.T) {
 	}
 	// Remembered: the next attempt is refused before openvpn starts.
 	m.mu.Lock()
-	known := m.known["assigned:office-b"]
+	known := m.known[ovpnKey{"S-1-5-21-me", "assigned:office-b"}]
 	m.mu.Unlock()
 	if msg, bad := m.checkConflict("assigned:office-b", "S-1-5-21-me", known); !bad || !strings.Contains(msg, "Disconnect it first") {
 		t.Fatalf("pre-check didn't refuse: %q", msg)

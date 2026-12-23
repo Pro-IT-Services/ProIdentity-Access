@@ -30,6 +30,8 @@ func (e *RPCError) Error() string { return e.Message }
 type Event struct {
 	Type    string          `json:"type"`
 	Payload json.RawMessage `json:"payload"`
+	// Only is the one user (ID) this is for, if not everyone it concerns.
+	Only string `json:"-"`
 }
 
 // --- Domain types shared between daemon and GUI ---

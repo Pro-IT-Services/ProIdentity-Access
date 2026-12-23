@@ -25,10 +25,10 @@ if [[ "${1:-}" != "--skip-build" ]]; then
     echo "==> Building ProIdentity Access.app â€¦"
     cd "$REPO_ROOT"
     export PATH="$PATH:$(go env GOPATH)/bin"
-    wails build
+    wails build -trimpath
 
     echo "==> Building daemon â€¦"
-    go build -o "$DAEMON_SRC" ./cmd/daemon/
+    go build -trimpath -o "$DAEMON_SRC" ./cmd/daemon/
 fi
 
 # â”€â”€ 2. Verify outputs â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€

@@ -1,7 +1,10 @@
 package admin
 
 import (
+	"database/sql"
+	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"net/netip"
 	"strings"
@@ -65,6 +68,11 @@ func (h *ServerHandler) Create(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, 400, "invalid request")
 		return
 	}
+	// It takes over an interface this server didn't make, and its peers.
+	if req.External && !isFullAdmin(r) {
+		jsonError(w, http.StatusForbidden, "only a full admin can add an existing WireGuard interface")
+		return
+	}
 	if req.Name == "" || req.Endpoint == "" || req.Iface == "" || req.Subnet == "" {
 		jsonError(w, 400, "name, endpoint, interface_name, and subnet are required")
 		return
@@ -116,6 +124,10 @@ func (h *ServerHandler) Create(w http.ResponseWriter, r *http.Request) {
 		publicKey, err := validateWireGuardPublicKey(req.PublicKey)
 		if err != nil {
 			jsonError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if err := wireguard.CheckUnusedInterface(iface); err != nil {
+			jsonError(w, http.StatusConflict, err.Error())
 			return
 		}
 		srv, err := h.Registry.CreateExternal(name, endpoint, port, iface, publicKey, subnet, dns)
@@ -359,6 +371,14 @@ func validatedEndpoints(input []endpointRequest, primaryHost string, primaryPort
 // Delete DELETE /admin/servers/{id}
 func (h *ServerHandler) Delete(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
+	// An external interface stays after its server is deleted. Its peers are the
+	// live sessions; left there, they would keep their tunnels, and the interface
+	// couldn't be added again.
+	if inst, err := h.Registry.Get(id); err == nil && inst.Server.External {
+		if err := inst.Manager.SyncAllPeers(nil); err != nil {
+			log.Printf("warn: clear peers on %s: %v", inst.Server.InterfaceName, err)
+		}
+	}
 	if err := h.Registry.Delete(id); err != nil {
 		jsonError(w, 500, err.Error())
 		return
@@ -371,7 +391,7 @@ func (h *ServerHandler) ListGroups(w http.ResponseWriter, r *http.Request) {
 	serverID := chi.URLParam(r, "id")
 	var groups []model.Group
 	err := h.DB.Select(&groups,
-		`SELECT g.* FROM `+"`groups`"+` g
+		`SELECT `+model.GroupColumnsG+` FROM `+"`groups`"+` g
 		 JOIN group_server_access gsa ON gsa.group_id = g.id
 		 WHERE gsa.server_id = ? ORDER BY g.name`, serverID)
 	if err != nil {
@@ -412,9 +432,16 @@ func (h *ServerHandler) RemoveGroup(w http.ResponseWriter, r *http.Request) {
 // ListUsers GET /admin/servers/{id}/users — users directly assigned to this server
 func (h *ServerHandler) ListUsers(w http.ResponseWriter, r *http.Request) {
 	serverID := chi.URLParam(r, "id")
-	var users []model.User
+	// Who they are, not their admin, 2FA or account state: that needs users.manage.
+	users := []struct {
+		ID        string `db:"id"         json:"id"`
+		Username  string `db:"username"   json:"username"`
+		Email     string `db:"email"      json:"email"`
+		FirstName string `db:"first_name" json:"first_name"`
+		LastName  string `db:"last_name"  json:"last_name"`
+	}{}
 	err := h.DB.Select(&users,
-		`SELECT u.* FROM users u
+		`SELECT u.id, u.username, u.email, u.first_name, u.last_name FROM users u
 		 JOIN user_server_access usa ON usa.user_id = u.id
 		 WHERE usa.server_id = ? ORDER BY u.username`, serverID)
 	if err != nil {
@@ -434,7 +461,23 @@ func (h *ServerHandler) AddUser(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, 400, "user_id required")
 		return
 	}
-	if err := h.Registry.AddUserServer(req.UserID, serverID); err != nil {
+	// The database ignores case and trailing spaces in an ID, a comparison here
+	// doesn't: use the ID as it is stored.
+	var userID string
+	err := h.DB.Get(&userID, "SELECT id FROM users WHERE id=?", req.UserID)
+	if errors.Is(err, sql.ErrNoRows) {
+		jsonError(w, http.StatusNotFound, "user not found")
+		return
+	}
+	if err != nil {
+		jsonError(w, 500, err.Error())
+		return
+	}
+	if claims := claimsFrom(r); claims == nil || (!claims.IsAdmin && claims.UserID == userID) {
+		jsonError(w, http.StatusForbidden, "you can't give yourself access to a server; ask a full admin")
+		return
+	}
+	if err := h.Registry.AddUserServer(userID, serverID); err != nil {
 		jsonError(w, 500, err.Error())
 		return
 	}
@@ -445,6 +488,17 @@ func (h *ServerHandler) AddUser(w http.ResponseWriter, r *http.Request) {
 func (h *ServerHandler) RemoveUser(w http.ResponseWriter, r *http.Request) {
 	serverID := chi.URLParam(r, "id")
 	userID := chi.URLParam(r, "uid")
+	if !isFullAdmin(r) {
+		var admins int
+		if err := h.DB.Get(&admins, "SELECT COUNT(*) FROM users WHERE id=? AND is_admin=1", userID); err != nil {
+			jsonError(w, 500, err.Error())
+			return
+		}
+		if admins > 0 {
+			jsonError(w, http.StatusForbidden, "only a full admin can take away a full admin's access")
+			return
+		}
+	}
 	if err := h.Registry.RemoveUserServer(userID, serverID); err != nil {
 		jsonError(w, 500, err.Error())
 		return

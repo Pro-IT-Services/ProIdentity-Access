@@ -229,7 +229,7 @@ func signalTrayRefresh() {
 func onTrayReady() {
 	setConnectionIcon("disconnected")
 	systray.SetTooltip("ProIdentity VPN")
-	systray.SetOnTapped(showTrayPopover)
+	systray.SetOnTapped(showFromTray)
 	buildTrayMenu()
 	trayLoopOnce.Do(func() {
 		go func() {
@@ -377,7 +377,7 @@ func addBottomItems(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case <-mShow.ClickedCh:
-				showTrayPopover()
+				showFromTray()
 			}
 		}
 	}()
@@ -396,38 +396,26 @@ func addBottomItems(ctx context.Context) {
 	}()
 }
 
-func showTrayPopover() {
+// showFromTray opens the full app window from the tray icon or its Show
+// item. It keeps the size and position the user left the window at.
+func showFromTray() {
 	if trayCtx == nil {
 		return
 	}
 	go func() {
 		defer func() {
 			if r := recover(); r != nil {
-				log.Printf("tray popover dispatch failed: %v", r)
+				log.Printf("tray show dispatch failed: %v", r)
 			}
 		}()
 		time.Sleep(25 * time.Millisecond)
 		runtime.WindowShow(trayCtx)
 		runtime.WindowUnminimise(trayCtx)
 		runtime.Show(trayCtx)
-		runtime.EventsEmit(trayCtx, "tray:popover")
+		// Briefly on top gets the window past the OS focus-steal guard.
+		runtime.WindowSetAlwaysOnTop(trayCtx, true)
+		runtime.WindowSetAlwaysOnTop(trayCtx, false)
 	}()
-}
-
-func showMainWindow() {
-	if trayCtx == nil {
-		return
-	}
-	runtime.WindowSetMaxSize(trayCtx, 0, 0)
-	runtime.WindowSetMinSize(trayCtx, 800, 580)
-	runtime.WindowSetSize(trayCtx, 960, 660)
-	runtime.WindowCenter(trayCtx)
-	runtime.WindowShow(trayCtx)
-	runtime.WindowUnminimise(trayCtx)
-	runtime.Show(trayCtx)
-	runtime.WindowSetAlwaysOnTop(trayCtx, true)
-	runtime.WindowSetAlwaysOnTop(trayCtx, false)
-	runtime.EventsEmit(trayCtx, "tray:show-main")
 }
 
 func tunnelLabel(t ipc.TunnelInfo) string {

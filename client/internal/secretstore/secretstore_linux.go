@@ -10,7 +10,7 @@ import (
 	"strings"
 )
 
-func Put(name string, value []byte) error {
+func put(name string, value []byte) error {
 	encoded := base64.StdEncoding.EncodeToString(value)
 	cmd := exec.Command("secret-tool", "store", "--label=ProIdentity Access", "application", "ProIdentity", "name", safeName(name))
 	cmd.Stdin = strings.NewReader(encoded)
@@ -23,7 +23,7 @@ func Put(name string, value []byte) error {
 	return nil
 }
 
-func Get(name string) ([]byte, error) {
+func get(name string) ([]byte, error) {
 	cmd := exec.Command("secret-tool", "lookup", "application", "ProIdentity", "name", safeName(name))
 	out, err := cmd.Output()
 	if err != nil {
@@ -39,7 +39,7 @@ func Get(name string) ([]byte, error) {
 	return value, nil
 }
 
-func Delete(name string) error {
+func remove(name string) error {
 	cmd := exec.Command("secret-tool", "clear", "application", "ProIdentity", "name", safeName(name))
 	_ = cmd.Run()
 	return nil

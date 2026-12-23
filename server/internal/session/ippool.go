@@ -24,6 +24,6 @@ func AllocateIP(db *sqlx.DB, serverID, sessionID string) (string, error) {
 }
 
 // ReleaseIP is kept for internal session manager use.
-func ReleaseIP(db *sqlx.DB, serverID, ip string) error {
-	return ippool.Release(db, serverID, ip)
+func ReleaseIP(db *sqlx.DB, serverID, ip, sessionID string) error {
+	return ippool.Release(db, serverID, ip, sessionID)
 }

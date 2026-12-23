@@ -3,6 +3,7 @@ import { Building2, FileKey, LogIn, Plus, Search, Users } from 'lucide-react'
 import { useTunnelStore } from '../stores/useTunnelStore'
 import { useManagedStore } from '../stores/useManagedStore'
 import { useServerStatusStore } from '../stores/useServerStatusStore'
+import { useLocalNetworkStore, isLocalServer } from '../stores/useLocalNetworkStore'
 import { ServerStatusBanner } from './ServerStatusBanner'
 import type { TunnelInfo, ServerStatus, ServerInfo } from '../types'
 import { Button } from './ui/Button'
@@ -11,6 +12,7 @@ import { managedDisconnectByTunnelID, managedListWireGuardProfiles, type WGProfi
 import { ConnRow, ConnGroupCard, ProtocolHeader, RowTag } from './ConnRow'
 import { toast } from './ui/Toast'
 import { useOpenVPN, OpenVPNRow, OpenVPNImport, ovpnSessionId } from './OpenVPNPanel'
+import { errorText } from '../lib/errorText'
 import { t, tNode } from '../i18n'
 
 type WgRow =
@@ -42,6 +44,7 @@ export function ConnectionsList({ onConnected, onConnectIntent, onConnectManaged
   const { tunnels, selectedId, setSelected, connect, disconnect } = useTunnelStore()
   const { servers, settings, connectServer, loadServers } = useManagedStore()
   const serverDown = useServerStatusStore(s => !s.status.reachable)
+  const localServers = useLocalNetworkStore(s => s.servers)
   const canImport = settings.allow_personal_import !== false
   const ovpn = useOpenVPN()
   const wgp = useWGProfiles(settings.logged_in)
@@ -104,6 +107,9 @@ export function ConnectionsList({ onConnected, onConnectIntent, onConnectManaged
         icon={row.kind === 'imported' ? FileKey : Building2}
         status={busy && !live ? 'connecting' : status}
         sub={rowSub(row)}
+        tags={row.kind === 'managed-available' && isLocalServer(localServers, row.server.server.id) ? (
+          <span className="shrink-0" title={t('localnet.onLocalHint')}><RowTag tone="primary">{t('localnet.onLocal')}</RowTag></span>
+        ) : undefined}
         busy={busy}
         live={live}
         selected={!!tunnelId && tunnelId === selectedId}
@@ -142,13 +148,13 @@ export function ConnectionsList({ onConnected, onConnectIntent, onConnectManaged
       }))
       onConnected?.()
       connect(p.id)
-        .catch((e: any) => toast(`${p.name}: ${String(e?.message ?? e)}`, 'warning', 6000))
+        .catch((e: any) => toast(`${p.name}: ${errorText(e)}`, 'warning', 6000))
         .finally(() => wgp.reload())
     }
     const stop = async () => {
       setBusyKey(p.id)
       try { await disconnect(p.id) }
-      catch (e: any) { toast(`${p.name}: ${String(e?.message ?? e)}`, 'warning', 6000) }
+      catch (e: any) { toast(`${p.name}: ${errorText(e)}`, 'warning', 6000) }
       finally { setBusyKey(null); wgp.reload() }
     }
     return (

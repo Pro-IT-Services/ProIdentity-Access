@@ -1,9 +1,11 @@
 import { Outlet, NavLink, useNavigate, useLocation, Link } from 'react-router-dom'
 import { useAuthStore } from '../stores/useAuthStore'
+import { api } from '../api/client'
 import {
   LayoutDashboard, Globe, Settings, LogOut,
-  Activity, User, Users, Network, History, FileKey, FileLock2, Boxes, Server, KeyRound,
+  Activity, User, Users, Network, History, FileKey, FileLock2, Boxes, Server, KeyRound, LayoutGrid, LayoutTemplate,
 } from 'lucide-react'
+import { useEffect, useState } from 'react'
 import { cn } from '@/lib/utils'
 import { ThemeToggle } from './ThemeToggle'
 
@@ -18,6 +20,8 @@ interface NavItemDef {
   exact?: boolean
   /** Show if the user holds ANY of these permissions (or is_admin). */
   anyPerm?: string[]
+  /** Show only to people with a dashboard assigned. */
+  needsDashboard?: boolean
   /** Sub-items shown indented under this one (e.g. the Access tabs). */
   children?: { to: string; label: string; icon: React.ElementType }[]
 }
@@ -26,6 +30,7 @@ const NAV: NavGroup[] = [
   {
     items: [
       { to: '/', label: 'Overview', icon: LayoutDashboard, exact: true },
+      { to: '/dashboard', label: 'Dashboard', icon: LayoutGrid, needsDashboard: true },
       { to: '/sessions', label: 'My Sessions', icon: Activity },
     ],
   },
@@ -41,6 +46,7 @@ const NAV: NavGroup[] = [
         ],
       },
       { to: '/servers', label: 'VPN Servers', icon: Globe, anyPerm: ['servers.manage'] },
+      { to: '/dashboards', label: 'Dashboards', icon: LayoutTemplate, anyPerm: ['dashboards.manage'] },
       { to: '/openvpn', label: 'Shared OpenVPN profiles', icon: FileKey, anyPerm: ['openvpn.manage'] },
       { to: '/wireguard-profiles', label: 'Assigned WireGuard profiles', icon: KeyRound, anyPerm: ['wgprofiles.manage'] },
       { to: '/stored-profiles', label: 'Stored WireGuard Profiles', icon: FileLock2, anyPerm: ['users.manage', 'servers.manage'] },
@@ -106,7 +112,16 @@ function SubNavItem({ to, label, icon: Icon }: { to: string; label: string; icon
 export default function Layout() {
   const { user, logout } = useAuthStore()
   const navigate = useNavigate()
-  const handleLogout = () => { logout(); navigate('/login') }
+  const [hasDashboard, setHasDashboard] = useState(false)
+  useEffect(() => {
+    if (!user) return
+    api.myDashboards().then(p => setHasDashboard(p.dashboards.length > 0)).catch(() => setHasDashboard(false))
+  }, [user?.id])
+  const handleLogout = () => {
+    // End the token on the server too; signing out here must not wait for it.
+    api.logout().catch(() => {}).finally(logout)
+    navigate('/login')
+  }
 
   return (
     <div className="flex h-screen overflow-hidden bg-background text-foreground">
@@ -131,7 +146,7 @@ export default function Layout() {
 
         <nav className="flex-1 overflow-y-auto px-3 py-3 scrollbar-thin">
           {NAV.map((group, gi) => {
-            const items = group.items.filter(it => visible(user, it))
+            const items = group.items.filter(it => visible(user, it) && (!it.needsDashboard || hasDashboard))
             if (items.length === 0) return null
             return (
               <div key={gi} className={gi > 0 ? 'mt-4' : ''}>

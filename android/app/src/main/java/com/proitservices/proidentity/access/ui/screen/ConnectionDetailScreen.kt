@@ -152,6 +152,13 @@ private fun StatusHeader(connection: Connection, live: Live) {
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            if (connection.onLocalNetwork && !connection.isActive) {
+                Text(
+                    stringResource(R.string.local_network_note),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
         }
     }
 }

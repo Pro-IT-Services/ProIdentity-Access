@@ -8,6 +8,7 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Alert, AlertDescription } from '@/components/ui/alert'
+import { handOverSignInPassword } from '../lib/setupHandoff'
 
 export default function Login() {
   const [username, setUsername] = useState('')
@@ -34,11 +35,12 @@ export default function Login() {
   }
   useEffect(() => () => stopPolling(), [])
 
-  const completeLogin = async (token: string) => {
+  const completeLogin = async (token: string, setupRequired?: boolean, typedPassword = true) => {
     sessionStorage.setItem('wg_token', token)
     const user = await api.me()
+    if (setupRequired && typedPassword) handOverSignInPassword(passwordRef.current)
     setAuth(token, user)
-    navigate('/')
+    navigate(setupRequired ? '/setup' : '/')
   }
 
   const startPolling = (reqId: string) => {
@@ -63,7 +65,7 @@ export default function Login() {
     api.login(usernameRef.current, passwordRef.current, undefined, pushRequestId)
       .then(res => {
         if (cancelled) return
-        if (res.token) completeLogin(res.token)
+        if (res.token) completeLogin(res.token, res.setup_required)
         else setError('Login failed after push approval')
       })
       .catch(e => { if (!cancelled) setError(e.message) })
@@ -84,11 +86,15 @@ export default function Login() {
           setPushRequestId(res.push_request_id)
           setMode('push')
           startPolling(res.push_request_id)
+        } else if (res.push_setup_message) {
+          // No push was sent: say why, and ask for a code instead.
+          setMode('totp')
+          setError(res.push_setup_message)
         }
         setLoading(false)
         return
       }
-      await completeLogin(res.token)
+      await completeLogin(res.token, res.setup_required)
     } catch (e: any) {
       setError(e.message)
     } finally {
@@ -102,7 +108,7 @@ export default function Login() {
     setError(''); setLoading(true)
     try {
       const res = await api.login(username, password, totpCode)
-      if (res.token) await completeLogin(res.token)
+      if (res.token) await completeLogin(res.token, res.setup_required)
       else setError('Verification failed')
     } catch (e: any) {
       setError(e.message)
@@ -119,6 +125,9 @@ export default function Login() {
       if (res.push_request_id) {
         setPushRequestId(res.push_request_id)
         startPolling(res.push_request_id)
+      } else if (res.push_setup_message) {
+        setMode('totp')
+        setError(res.push_setup_message)
       }
     } catch (e: any) { setError(e.message) }
     finally { setLoading(false) }
@@ -129,9 +138,10 @@ export default function Login() {
     setError(''); setLoading(true)
     try {
       const options = await api.passkeyLoginBegin(username)
-      const assertion = await startAuthentication(options as any)
-      const res = await api.passkeyLoginFinish(username, assertion)
-      await completeLogin(res.token)
+      const assertion = await startAuthentication(options.publicKey)
+      const res = await api.passkeyLoginFinish(options.login_id, assertion)
+      // No password was typed: the setup page asks for it if it needs it.
+      await completeLogin(res.token, res.setup_required, false)
     } catch (e: any) {
       setError(e.message)
     } finally {

@@ -1,6 +1,17 @@
 import { create } from 'zustand'
 import type { ManagedSettings, ServerInfo, ServerStatus } from '../types'
 import * as api from '../wailsbridge'
+import { errorText } from '../lib/errorText'
+import { useAccountSetupStore } from './useAccountSetupStore'
+
+/** Sign-in worked but the account must be set up first: show the setup wizard. */
+function enterAccountSetup(username: string) {
+  useManagedStore.setState(s => ({
+    loading: false,
+    settings: { ...s.settings, username, logged_in: false, setup_required: true },
+  }))
+  useAccountSetupStore.getState().openWizard()
+}
 
 interface ManagedStore {
   settings: ManagedSettings
@@ -12,7 +23,7 @@ interface ManagedStore {
   loadSettings: () => Promise<void>
   loadServers: () => Promise<void>
   saveServerURL: (url: string) => Promise<void>
-  login: (username: string, password: string, totpCode: string) => Promise<{ requireTOTP: boolean; pushAuthEnabled: boolean; pushRequestId: string }>
+  login: (username: string, password: string, totpCode: string) => Promise<{ requireTOTP: boolean; pushAuthEnabled: boolean; pushRequestId: string; pushMessage: string }>
   loginWithPush: (username: string, password: string, pushRequestId: string) => Promise<void>
   logout: () => Promise<void>
   connectServer: (server: ServerInfo, totpCode?: string) => Promise<void>
@@ -27,11 +38,18 @@ export const useManagedStore = create<ManagedStore>((set, get) => ({
   error: null,
 
   loadSettings: async () => {
-    try {
-      const settings = await api.managedGetSettings()
-      set({ settings })
-    } catch {
-      // not critical
+    // Read from the app's saved settings, which a sign-in also fills in (server
+    // address, VPN name). A failure right at start is retried: otherwise the
+    // window shows empty settings until it is restarted.
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const settings = await api.managedGetSettings()
+        set({ settings })
+        if (settings.setup_required) useAccountSetupStore.getState().openWizard()
+        return
+      } catch {
+        await new Promise(r => setTimeout(r, 1000 * (attempt + 1)))
+      }
     }
   },
 
@@ -51,7 +69,8 @@ export const useManagedStore = create<ManagedStore>((set, get) => ({
         error: null,
       }))
       set({ servers })
-    } catch {
+    } catch (e) {
+      if (api.isSetupRequiredError(e)) useAccountSetupStore.getState().openWizard()
       // Keep the list: a failed refresh doesn't mean the servers are gone, and
       // the status banner explains why it isn't updating. What's connected on
       // this device doesn't depend on the server.
@@ -70,7 +89,7 @@ export const useManagedStore = create<ManagedStore>((set, get) => ({
       // The service stores it normalized ("vpn.example.com" → "https://vpn.example.com").
       await get().loadSettings()
     } catch (e) {
-      set({ error: String(e) })
+      set({ error: errorText(e) })
       throw e
     }
   },
@@ -79,12 +98,17 @@ export const useManagedStore = create<ManagedStore>((set, get) => ({
     set({ loading: true, error: null })
     try {
       const result = await api.managedLogin(username, password, totpCode)
+      if (result.setup_required) {
+        enterAccountSetup(result.username)
+        return { requireTOTP: false, pushAuthEnabled: false, pushRequestId: '', pushMessage: '' }
+      }
       if (result.require_totp) {
         set({ loading: false })
         return {
           requireTOTP: true,
           pushAuthEnabled: result.push_auth_enabled ?? false,
           pushRequestId: result.push_request_id ?? '',
+          pushMessage: result.push_message ?? '',
         }
       }
       set(s => ({
@@ -97,9 +121,10 @@ export const useManagedStore = create<ManagedStore>((set, get) => ({
           totp_enabled: result.totp_enabled,
         },
       }))
-      return { requireTOTP: false, pushAuthEnabled: false, pushRequestId: '' }
+      await get().loadSettings()
+      return { requireTOTP: false, pushAuthEnabled: false, pushRequestId: '', pushMessage: '' }
     } catch (e) {
-      set({ loading: false, error: String(e) })
+      set({ loading: false, error: errorText(e) })
       throw e
     }
   },
@@ -108,6 +133,10 @@ export const useManagedStore = create<ManagedStore>((set, get) => ({
     set({ loading: true, error: null })
     try {
       const result = await api.managedLoginWithPush(username, password, pushRequestId)
+      if (result.setup_required) {
+        enterAccountSetup(result.username)
+        return
+      }
       set(s => ({
         loading: false,
         settings: {
@@ -118,8 +147,9 @@ export const useManagedStore = create<ManagedStore>((set, get) => ({
           totp_enabled: result.totp_enabled,
         },
       }))
+      await get().loadSettings()
     } catch (e) {
-      set({ loading: false, error: String(e) })
+      set({ loading: false, error: errorText(e) })
       throw e
     }
   },
@@ -131,10 +161,11 @@ export const useManagedStore = create<ManagedStore>((set, get) => ({
       set(s => ({
         loading: false,
         servers: [],
-        settings: { ...s.settings, username: '', is_admin: false, logged_in: false },
+        settings: { ...s.settings, username: '', is_admin: false, logged_in: false, setup_required: false },
       }))
+      useAccountSetupStore.getState().close()
     } catch (e) {
-      set({ loading: false, error: String(e) })
+      set({ loading: false, error: errorText(e) })
     }
   },
 
@@ -155,10 +186,11 @@ export const useManagedStore = create<ManagedStore>((set, get) => ({
         ),
       }))
     } catch (e) {
+      if (api.isSetupRequiredError(e)) useAccountSetupStore.getState().openWizard()
       set(s => ({
         servers: s.servers.map(ss =>
           ss.server.id === server.id
-            ? { ...ss, connecting: false, error: String(e) }
+            ? { ...ss, connecting: false, error: errorText(e) }
             : ss
         ),
       }))
@@ -185,7 +217,7 @@ export const useManagedStore = create<ManagedStore>((set, get) => ({
       set(s => ({
         servers: s.servers.map(ss =>
           ss.server.id === serverID
-            ? { ...ss, connecting: false, error: String(e) }
+            ? { ...ss, connecting: false, error: errorText(e) }
             : ss
         ),
       }))

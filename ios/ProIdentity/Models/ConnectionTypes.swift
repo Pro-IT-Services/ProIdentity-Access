@@ -92,6 +92,10 @@ struct Connection: Identifiable, Hashable {
     let detail: String
     let tunnelID: String?
     var status: ConnStatus
+    /// The device is on this server's own network: the VPN isn't needed.
+    var isLocal = false
+    /// Connect was pressed and the local network is being checked first.
+    var isChecking = false
 
     var isActive: Bool { status.isActive }
     var badge: String { kind == .managed ? String(localized: "Managed") : String(localized: "Imported") }
@@ -131,6 +135,14 @@ struct AuthPrompt: Identifiable {
 }
 
 // MARK: - Human-readable errors
+
+/// The management server can't be reached. `httpStatus` is what answered
+/// instead, 0 = nothing.
+struct ServerOutage: Equatable {
+    let host: String
+    let since: Date
+    var httpStatus: Int
+}
 
 enum UserMessage {
     static func from(_ error: Error) -> String {

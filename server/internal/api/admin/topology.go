@@ -41,19 +41,21 @@ type edge struct {
 // Person->Server and Server->Bundle are DERIVED from the underlying group/role
 // tables so the UI doesn't have to expose roles. Specifically:
 //
-//   Person -> Server : user has direct access (user_server_access) OR is in a
-//                      group that's attached to the server (user_groups +
-//                      group_server_access).
-//   Server -> Bundle : a bundle is granted by any group that's attached to that
-//                      server (group_server_access JOIN group_access).
-//   Bundle -> Resource: resource_group_members (unchanged).
+//	Person -> Server : user has direct access (user_server_access) OR is in a
+//	                   group that's attached to the server (user_groups +
+//	                   group_server_access).
+//	Server -> Bundle : a bundle is granted by any group that's attached to that
+//	                   server (group_server_access JOIN group_access).
+//	Bundle -> Resource: resource_group_members (unchanged).
 //
 // All edge slices are guaranteed non-nil (empty arrays serialize to []).
 func (h *TopologyHandler) Get(w http.ResponseWriter, r *http.Request) {
-	var people []topPerson
-	var bundles []topBundle
-	var resources []topResource
-	var servers []topServer
+	// Empty, not nil: the page reads these as lists, and a new install has no
+	// servers or resources yet.
+	people := []topPerson{}
+	bundles := []topBundle{}
+	resources := []topResource{}
+	servers := []topServer{}
 
 	if err := h.DB.Select(&people, `SELECT id, username, is_admin FROM users WHERE is_active=1 ORDER BY username`); err != nil {
 		jsonError(w, 500, err.Error())

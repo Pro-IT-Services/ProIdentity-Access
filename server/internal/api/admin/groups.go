@@ -78,14 +78,14 @@ func (h *GroupHandler) Create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var g model.Group
-	h.DB.Get(&g, "SELECT * FROM `groups` WHERE id=?", id)
+	h.DB.Get(&g, "SELECT "+model.GroupColumns+" FROM `groups` WHERE id=?", id)
 	jsonOK(w, g)
 }
 
 func (h *GroupHandler) Get(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	var g model.Group
-	if err := h.DB.Get(&g, "SELECT * FROM `groups` WHERE id=?", id); err != nil {
+	if err := h.DB.Get(&g, "SELECT "+model.GroupColumns+" FROM `groups` WHERE id=?", id); err != nil {
 		jsonError(w, 404, "not found")
 		return
 	}
@@ -99,6 +99,11 @@ func (h *GroupHandler) Update(w http.ResponseWriter, r *http.Request) {
 		Description *string `json:"description"`
 	}
 	decode(r, &req)
+	// A stronger role under a weaker one's name would be handed out by mistake.
+	if !h.canChangeRole(r, id) {
+		jsonError(w, http.StatusForbidden, "not allowed to change this role")
+		return
+	}
 	if req.Name != nil {
 		h.DB.Exec("UPDATE `groups` SET name=? WHERE id=?", *req.Name, id)
 	}
@@ -106,7 +111,7 @@ func (h *GroupHandler) Update(w http.ResponseWriter, r *http.Request) {
 		h.DB.Exec("UPDATE `groups` SET description=? WHERE id=?", *req.Description, id)
 	}
 	var g model.Group
-	h.DB.Get(&g, "SELECT * FROM `groups` WHERE id=?", id)
+	h.DB.Get(&g, "SELECT "+model.GroupColumns+" FROM `groups` WHERE id=?", id)
 	jsonOK(w, g)
 }
 

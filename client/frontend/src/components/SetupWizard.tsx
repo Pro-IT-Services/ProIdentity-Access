@@ -4,7 +4,9 @@ import { useSetupStore } from '../stores/useSetupStore'
 import { useManagedStore } from '../stores/useManagedStore'
 import { managedPollPushAuth } from '../wailsbridge'
 import { UninstallApp } from '../../wailsjs/go/main/App'
+import { errorText } from '../lib/errorText'
 import { t } from '../i18n'
+import { WindowDragStrip } from './ui/WindowDragStrip'
 
 export default function SetupWizard({ onClose }: { onClose?: () => void }) {
   const {
@@ -20,7 +22,8 @@ export default function SetupWizard({ onClose }: { onClose?: () => void }) {
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-bg-base">
-      <div className="w-full max-w-md mx-4">
+      <WindowDragStrip />
+      <div className="relative w-full max-w-md mx-4">
         {/* Header */}
         <div className="text-center mb-8 relative">
           {onClose && (
@@ -282,7 +285,7 @@ function StepRegister({ deviceName, onNameChange, onLoadDefaultName, onRegister,
 }
 
 function StepLogin({ login, loginWithPush, onComplete, loading, error, onClearError }: {
-  login: (username: string, password: string, totpCode: string) => Promise<{ requireTOTP: boolean; pushAuthEnabled: boolean; pushRequestId: string }>
+  login: (username: string, password: string, totpCode: string) => Promise<{ requireTOTP: boolean; pushAuthEnabled: boolean; pushRequestId: string; pushMessage: string }>
   loginWithPush: (username: string, password: string, pushRequestId: string) => Promise<void>
   onComplete: () => Promise<void>
   loading: boolean
@@ -338,7 +341,7 @@ function StepLogin({ login, loginWithPush, onComplete, loading, error, onClearEr
       .then(onComplete)
       .catch(e => {
         completingPushRef.current = false
-        setPushError(String(e?.message ?? e))
+        setPushError(errorText(e))
       })
   }, [pushStatus, pushRequestId, loginWithPush, username, password, onComplete])
 
@@ -366,6 +369,7 @@ function StepLogin({ login, loginWithPush, onComplete, loading, error, onClearEr
           return
         }
         setMode('totp')
+        if (result.pushMessage) setPushError(result.pushMessage)
         return
       }
       await onComplete()
@@ -386,6 +390,7 @@ function StepLogin({ login, loginWithPush, onComplete, loading, error, onClearEr
         startPolling(result.pushRequestId)
       } else if (result.requireTOTP) {
         setMode('totp')
+        if (result.pushMessage) setPushError(result.pushMessage)
       } else {
         await onComplete()
       }
@@ -535,14 +540,15 @@ function UninstallConfirm({ onCancel }: { onCancel: () => void }) {
       await UninstallApp(keepData)
       // App will be gone — nothing to do
     } catch (e: any) {
-      setError(e?.toString() ?? t('wizard.uninstallFailed'))
+      setError(errorText(e, t('wizard.uninstallFailed')))
       setState('error')
     }
   }
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-bg-base">
-      <div className="w-full max-w-md mx-4">
+      <WindowDragStrip />
+      <div className="relative w-full max-w-md mx-4">
         <div className="bg-bg-surface border border-bg-border rounded-2xl shadow-xl overflow-hidden p-6">
           <div className="flex items-center gap-2.5 mb-4">
             <Trash2 className="w-5 h-5 text-danger" />

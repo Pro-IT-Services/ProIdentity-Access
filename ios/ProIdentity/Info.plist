@@ -31,6 +31,8 @@
 	<string>$(MARKETING_VERSION)</string>
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>ProIdentity Access checks whether an address on your organization's network answers, to tell you when you're already there and don't need the VPN.</string>
 	<key>NSSupportsLiveActivities</key>
 	<true/>
 	<key>LSApplicationCategoryType</key>

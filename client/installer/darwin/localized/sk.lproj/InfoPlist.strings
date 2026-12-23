@@ -1,0 +1,1 @@
+NSLocalNetworkUsageDescription = "ProIdentity Access tak rozpozná sieť vašej organizácie, v ktorej VPN netreba, a spojí sa so servermi v nej.";

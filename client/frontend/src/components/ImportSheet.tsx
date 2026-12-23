@@ -4,6 +4,7 @@ import { useTunnelStore } from '../stores/useTunnelStore'
 import { Sheet } from './ui/Sheet'
 import { Button } from './ui/Button'
 import { Input } from './ui/Input'
+import { errorText } from '../lib/errorText'
 import { t, tNode } from '../i18n'
 
 export function ImportSheet({ open, onClose }: { open: boolean; onClose: () => void }) {
@@ -31,7 +32,7 @@ export function ImportSheet({ open, onClose }: { open: boolean; onClose: () => v
       reset()
       onClose()
     } catch (e: any) {
-      setError(e?.message ?? String(e))
+      setError(errorText(e))
     } finally { setLoading(false) }
   }
 

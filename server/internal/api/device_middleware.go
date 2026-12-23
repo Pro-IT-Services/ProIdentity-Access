@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -16,6 +17,15 @@ import (
 // encryptedEnvelope is the wire format for encrypted request/response bodies.
 type encryptedEnvelope struct {
 	CT string `json:"ct"` // base64(nonce||ciphertext)
+}
+
+type deviceVerifiedKey struct{}
+
+// verifiedDeviceID returns the device whose key encrypted this request's body,
+// or "" if none did. A bare X-Device-ID header proves nothing.
+func verifiedDeviceID(r *http.Request) string {
+	id, _ := r.Context().Value(deviceVerifiedKey{}).(string)
+	return id
 }
 
 // deviceMiddleware decrypts incoming request bodies and encrypts outgoing responses
@@ -42,6 +52,9 @@ func (s *Server) deviceMiddleware(next http.Handler) http.Handler {
 		}
 
 		if !inst.IsActive {
+			if inst.UserID != nil {
+				s.revokedDeviceSeen(r, *inst.UserID, inst.DeviceName)
+			}
 			jsonError(w, 401, "device revoked")
 			return
 		}
@@ -77,11 +90,13 @@ func (s *Server) deviceMiddleware(next http.Handler) http.Handler {
 				}
 				r.Body = io.NopCloser(bytes.NewReader(plain))
 				r.ContentLength = int64(len(plain))
+				r = r.WithContext(context.WithValue(r.Context(), deviceVerifiedKey{}, deviceID))
 			}
 		}
 
-		// Update last_seen in background
-		go s.db.Exec("UPDATE installations SET last_seen=? WHERE id=?", time.Now(), deviceID)
+		// Update last_seen in background. Not for a device nobody has signed in
+		// on: anyone can send its ID, and it is deleted when it isn't used.
+		go s.db.Exec("UPDATE installations SET last_seen=? WHERE id=? AND user_id IS NOT NULL", time.Now(), deviceID)
 
 		// Wrap the ResponseWriter to capture and encrypt the response
 		crw := &capturingResponseWriter{ResponseWriter: w, status: 200}

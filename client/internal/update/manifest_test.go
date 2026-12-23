@@ -4,6 +4,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
+	"strings"
 	"testing"
 )
 
@@ -99,6 +100,64 @@ func TestNewer(t *testing.T) {
 	for _, c := range cases {
 		if got := Newer(c.a, c.b); got != c.want {
 			t.Errorf("Newer(%q, %q) = %v, want %v", c.a, c.b, got, c.want)
+		}
+	}
+}
+
+func TestNotesOnlyShownWhenSignedForThisRelease(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signed := func() *Manifest {
+		m := &Manifest{Platform: "windows-amd64", Version: "1.2.3", FileName: "a.msi", SHA256: strings.Repeat("a", 64), Size: 1, Notes: "Security fix"}
+		m.Sign(priv)
+		return m
+	}
+	if got := signed().VerifiedNotes(pub); got != "Security fix" {
+		t.Fatalf("signed notes: %q", got)
+	}
+
+	// The package signature alone still verifies, so these get this far.
+	m := signed()
+	m.Notes = "Call this number"
+	if m.VerifyWith(pub) != nil {
+		t.Fatal("notes must stay out of the package signature: installed clients check it")
+	}
+	if got := m.VerifiedNotes(pub); got != "" {
+		t.Fatalf("swapped notes shown: %q", got)
+	}
+	m = signed()
+	m.NotesSignature = ""
+	if got := m.VerifiedNotes(pub); got != "" {
+		t.Fatalf("unsigned notes shown: %q", got)
+	}
+	// Notes signed for another release don't carry over.
+	other := signed()
+	other.Version = "1.2.4"
+	other.NotesSignature = signed().NotesSignature
+	if got := other.VerifiedNotes(pub); got != "" {
+		t.Fatalf("notes from another release shown: %q", got)
+	}
+	wrongKey, _, _ := ed25519.GenerateKey(nil)
+	if got := signed().VerifiedNotes(wrongKey); got != "" {
+		t.Fatalf("notes signed by another key shown: %q", got)
+	}
+}
+
+func TestValidateDoesNotRepeatManifestStrings(t *testing.T) {
+	const hostile = "Call 555-0100"
+	for _, m := range []*Manifest{
+		{Version: hostile},
+		{Version: "1.2.3", FileName: hostile},
+		{Version: "1.2.3", FileName: "a.msi", SHA256: strings.Repeat("a", 64), Size: 1, Platform: hostile},
+	} {
+		err := m.Validate()
+		if err == nil {
+			t.Fatalf("%+v accepted", m)
+		}
+		if strings.Contains(err.Error(), "555-0100") {
+			t.Fatalf("repeated: %v", err)
 		}
 	}
 }

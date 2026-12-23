@@ -157,8 +157,145 @@ export namespace ipc {
 
 }
 
+export namespace localnet {
+	
+	export class ServerResult {
+	    local: boolean;
+	    confirmed: boolean;
+	    checked_at: number;
+	
+	    static createFrom(source: any = {}) {
+	        return new ServerResult(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.local = source["local"];
+	        this.confirmed = source["confirmed"];
+	        this.checked_at = source["checked_at"];
+	    }
+	}
+	export class Result {
+	    servers: Record<string, ServerResult>;
+	    checked_at: number;
+	    paused: boolean;
+	
+	    static createFrom(source: any = {}) {
+	        return new Result(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.servers = this.convertValues(source["servers"], ServerResult, true);
+	        this.checked_at = source["checked_at"];
+	        this.paused = source["paused"];
+	    }
+	
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
+	}
+
+}
+
 export namespace main {
 	
+	export class AccountSetupState {
+	    required: boolean;
+	    password: boolean;
+	    two_factor: boolean;
+	    method: string;
+	    email: string;
+	    have_sign_in_password: boolean;
+	
+	    static createFrom(source: any = {}) {
+	        return new AccountSetupState(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.required = source["required"];
+	        this.password = source["password"];
+	        this.two_factor = source["two_factor"];
+	        this.method = source["method"];
+	        this.email = source["email"];
+	        this.have_sign_in_password = source["have_sign_in_password"];
+	    }
+	}
+	export class DashboardOpenResult {
+	    opened: boolean;
+	    needs_confirm: boolean;
+	    target?: string;
+	    host?: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new DashboardOpenResult(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.opened = source["opened"];
+	        this.needs_confirm = source["needs_confirm"];
+	        this.target = source["target"];
+	        this.host = source["host"];
+	    }
+	}
+	export class DashboardsResult {
+	    dashboards: managed.Dashboard[];
+	    images: Record<string, string>;
+	    servers: Record<string, string>;
+	    version: string;
+	    unchanged: boolean;
+	    stale: boolean;
+	    fetched_at: number;
+	
+	    static createFrom(source: any = {}) {
+	        return new DashboardsResult(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.dashboards = this.convertValues(source["dashboards"], managed.Dashboard);
+	        this.images = source["images"];
+	        this.servers = source["servers"];
+	        this.version = source["version"];
+	        this.unchanged = source["unchanged"];
+	        this.stale = source["stale"];
+	        this.fetched_at = source["fetched_at"];
+	    }
+	
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
+	}
 	export class ManagedLoginResult {
 	    username: string;
 	    is_admin: boolean;
@@ -166,6 +303,9 @@ export namespace main {
 	    totp_enabled: boolean;
 	    push_auth_enabled: boolean;
 	    push_request_id?: string;
+	    push_message?: string;
+	    setup_required?: boolean;
+	    setup?: managed.SetupNeeds;
 	
 	    static createFrom(source: any = {}) {
 	        return new ManagedLoginResult(source);
@@ -179,7 +319,28 @@ export namespace main {
 	        this.totp_enabled = source["totp_enabled"];
 	        this.push_auth_enabled = source["push_auth_enabled"];
 	        this.push_request_id = source["push_request_id"];
+	        this.push_message = source["push_message"];
+	        this.setup_required = source["setup_required"];
+	        this.setup = this.convertValues(source["setup"], managed.SetupNeeds);
 	    }
+	
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
 	}
 	export class ManagedSettings {
 	    server_url: string;
@@ -189,6 +350,7 @@ export namespace main {
 	    vpn_name: string;
 	    totp_enabled: boolean;
 	    allow_personal_import: boolean;
+	    setup_required: boolean;
 	
 	    static createFrom(source: any = {}) {
 	        return new ManagedSettings(source);
@@ -203,6 +365,7 @@ export namespace main {
 	        this.vpn_name = source["vpn_name"];
 	        this.totp_enabled = source["totp_enabled"];
 	        this.allow_personal_import = source["allow_personal_import"];
+	        this.setup_required = source["setup_required"];
 	    }
 	}
 	export class OpenVPNProfileView {
@@ -259,6 +422,22 @@ export namespace main {
 	        this.http_status = source["http_status"];
 	    }
 	}
+	export class TOTPSetupInfo {
+	    secret: string;
+	    uri: string;
+	    qr_data_url: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new TOTPSetupInfo(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.secret = source["secret"];
+	        this.uri = source["uri"];
+	        this.qr_data_url = source["qr_data_url"];
+	    }
+	}
 	export class WGProfileView {
 	    id: string;
 	    name: string;
@@ -306,6 +485,130 @@ export namespace main {
 
 export namespace managed {
 	
+	export class DashboardSection {
+	    type: string;
+	    id: string;
+	    name: string;
+	    items: DashboardItem[];
+	
+	    static createFrom(source: any = {}) {
+	        return new DashboardSection(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.type = source["type"];
+	        this.id = source["id"];
+	        this.name = source["name"];
+	        this.items = this.convertValues(source["items"], DashboardItem);
+	    }
+	
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
+	}
+	export class DashboardItem {
+	    id: string;
+	    kind: string;
+	    title: string;
+	    description?: string;
+	    url?: string;
+	    icon?: string;
+	    image_id?: string;
+	    color?: string;
+	    needs_vpn: boolean;
+	    server_ids?: string[];
+	
+	    static createFrom(source: any = {}) {
+	        return new DashboardItem(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.id = source["id"];
+	        this.kind = source["kind"];
+	        this.title = source["title"];
+	        this.description = source["description"];
+	        this.url = source["url"];
+	        this.icon = source["icon"];
+	        this.image_id = source["image_id"];
+	        this.color = source["color"];
+	        this.needs_vpn = source["needs_vpn"];
+	        this.server_ids = source["server_ids"];
+	    }
+	}
+	export class Dashboard {
+	    id: string;
+	    name: string;
+	    description?: string;
+	    items: DashboardItem[];
+	    sections: DashboardSection[];
+	
+	    static createFrom(source: any = {}) {
+	        return new Dashboard(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.id = source["id"];
+	        this.name = source["name"];
+	        this.description = source["description"];
+	        this.items = this.convertValues(source["items"], DashboardItem);
+	        this.sections = this.convertValues(source["sections"], DashboardSection);
+	    }
+	
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
+	}
+	
+	
+	export class ProIdentityEnrollment {
+	    email: string;
+	    account_created: boolean;
+	    otpauth_url: string;
+	    qr_data_url: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new ProIdentityEnrollment(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.email = source["email"];
+	        this.account_created = source["account_created"];
+	        this.otpauth_url = source["otpauth_url"];
+	        this.qr_data_url = source["qr_data_url"];
+	    }
+	}
 	export class ServerInfo {
 	    id: string;
 	    name: string;
@@ -328,6 +631,22 @@ export namespace managed {
 	        this.public_key = source["public_key"];
 	        this.subnet = source["subnet"];
 	        this.dns = source["dns"];
+	    }
+	}
+	export class SetupNeeds {
+	    password: boolean;
+	    two_factor: boolean;
+	    method: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new SetupNeeds(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.password = source["password"];
+	        this.two_factor = source["two_factor"];
+	        this.method = source["method"];
 	    }
 	}
 	export class WGProfileHolder {

@@ -21,14 +21,14 @@ https://github.com/Pro-IT-Services/ProIdentity-Access/releases
 Current release asset names:
 
 ```text
-ProIdentity-Access-0.6.1.msi
-ProIdentity-Access-0.6.1.pkg
-ProIdentity-Access-0.6.1-SHA256SUMS.txt
+ProIdentity-Access-<version>.msi
+ProIdentity-Access-<version>.pkg
+ProIdentity-Access-<version>-SHA256SUMS.txt
 ```
 
 ### Windows MSI
 
-Run `ProIdentity-Access-0.6.1.msi`.
+Run `ProIdentity-Access-<version>.msi`.
 
 The installer:
 
@@ -41,17 +41,31 @@ The installer:
 Users do not need to run the desktop app as administrator. The daemon performs
 privileged tunnel operations.
 
+To update, run the new MSI over the installed version. Uninstalling keeps
+`C:\ProgramData\ProIdentity`, where the daemon saves imported tunnels, and
+installing again uses it. If the daemon finds a folder there that it can't tell is
+its own, it moves it to `ProIdentity.untrusted-<number>` next to it and copies the
+saved tunnels to a new one. The Windows event log (Application, source
+`ProIdentity`) then says where the old folder is and how many tunnels were copied.
+
 ### macOS PKG
 
-Run `ProIdentity-Access-0.6.1.pkg`.
+Run `ProIdentity-Access-<version>.pkg` (Apple silicon). It isn't signed by Apple yet,
+so allow it under System Settings, Privacy & Security the first time.
 
 The package installs:
 
 - `ProIdentity Access.app`
 - A root LaunchDaemon for privileged tunnel operations
-- Supporting uninstall scripts
+- `ProIdentity Access Uninstaller.app`
 
 After installation, launch ProIdentity Access and follow the setup wizard.
+
+To update, run the new package over the installed version. It closes the running app
+and replaces it; saved tunnels stay.
+
+To uninstall, open the uninstaller app or use Settings in the app. Both also remove
+the saved sign-in and passwords, and ask whether to keep the saved tunnels.
 
 ## Managed Mode Setup
 
@@ -97,13 +111,13 @@ dotnet tool install --global wix --version "4.*"
 wix extension add WixToolset.UI.wixext/4.0.6 --global
 wix extension add WixToolset.Util.wixext/4.0.6 --global
 cd client
-powershell -ExecutionPolicy Bypass -File .\build.ps1 -Version 0.6.1
+powershell -ExecutionPolicy Bypass -File .\build.ps1
 ```
 
 Output:
 
 ```text
-client/build/ProIdentity-Access-0.6.1.msi
+client/build/ProIdentity-Access-<version>.msi
 ```
 
 ### macOS PKG Build
@@ -116,19 +130,19 @@ Additional requirements:
 
 ```sh
 cd client
-./build.sh --version 0.6.1
+./build.sh
 ```
 
 Output:
 
 ```text
-client/build/darwin/ProIdentity-Access-0.6.1.pkg
+client/build/darwin/ProIdentity-Access-<version>.pkg
 ```
 
 Install locally:
 
 ```sh
-sudo installer -pkg client/build/darwin/ProIdentity-Access-0.6.1.pkg -target /
+sudo installer -pkg "client/build/darwin/ProIdentity-Access-<version>.pkg" -target /
 ```
 
 ## Architecture

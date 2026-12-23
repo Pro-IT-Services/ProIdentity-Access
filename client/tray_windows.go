@@ -81,7 +81,7 @@ func signalTrayRefresh() {
 func onTrayReady() {
 	systray.SetIcon(trayIconICO)
 	systray.SetTooltip("ProIdentity VPN")
-	systray.SetOnTapped(showTrayPopover)
+	systray.SetOnTapped(showFromTray)
 	buildTrayMenu()
 	trayLoopOnce.Do(func() {
 		go func() {
@@ -226,7 +226,7 @@ func addBottomItems(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case <-mShow.ClickedCh:
-				showTrayPopover()
+				showFromTray()
 			}
 		}
 	}()
@@ -245,54 +245,18 @@ func addBottomItems(ctx context.Context) {
 	}()
 }
 
-func showTrayPopover() {
+// showFromTray opens the full app window from the tray icon or its Show
+// item. It keeps the size and position the user left the window at.
+func showFromTray() {
 	if trayCtx == nil {
 		return
 	}
-	const width = 430
-	const height = 580
-	wailsruntime.WindowSetMinSize(trayCtx, width, height)
-	wailsruntime.WindowSetMaxSize(trayCtx, width, height)
-	wailsruntime.WindowSetSize(trayCtx, width, height)
-	if screens, err := wailsruntime.ScreenGetAll(trayCtx); err == nil && len(screens) > 0 {
-		screen := screens[0]
-		for _, s := range screens {
-			if s.IsCurrent || s.IsPrimary {
-				screen = s
-				break
-			}
-		}
-		x := screen.Size.Width - width - 24
-		y := screen.Size.Height - height - 88
-		if x < 16 {
-			x = 16
-		}
-		if y < 16 {
-			y = 16
-		}
-		wailsruntime.WindowSetPosition(trayCtx, x, y)
-	}
-	wailsruntime.WindowSetAlwaysOnTop(trayCtx, true)
 	wailsruntime.WindowShow(trayCtx)
 	wailsruntime.WindowUnminimise(trayCtx)
 	wailsruntime.Show(trayCtx)
-	wailsruntime.EventsEmit(trayCtx, "tray:popover")
-}
-
-func showMainWindow() {
-	if trayCtx == nil {
-		return
-	}
-	wailsruntime.WindowSetMaxSize(trayCtx, 0, 0)
-	wailsruntime.WindowSetMinSize(trayCtx, 800, 580)
-	wailsruntime.WindowSetSize(trayCtx, 960, 660)
-	wailsruntime.WindowCenter(trayCtx)
-	wailsruntime.WindowShow(trayCtx)
-	wailsruntime.WindowUnminimise(trayCtx)
-	wailsruntime.Show(trayCtx)
+	// Briefly on top gets the window past the OS focus-steal guard.
 	wailsruntime.WindowSetAlwaysOnTop(trayCtx, true)
 	wailsruntime.WindowSetAlwaysOnTop(trayCtx, false)
-	wailsruntime.EventsEmit(trayCtx, "tray:show-main")
 }
 
 func tunnelLabel(t ipc.TunnelInfo) string {

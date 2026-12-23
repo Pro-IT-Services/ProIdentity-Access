@@ -14,6 +14,7 @@ import com.proitservices.proidentity.access.bridge.DeviceRevokedException
 import com.proitservices.proidentity.access.bridge.EndpointCandidate
 import com.proitservices.proidentity.access.bridge.ManagedClient
 import com.proitservices.proidentity.access.bridge.ServerUnavailableException
+import com.proitservices.proidentity.access.bridge.SetupRequiredException
 import com.proitservices.proidentity.access.bridge.keepaliveEndsSession
 import com.proitservices.proidentity.access.bridge.userMessage
 import com.proitservices.proidentity.access.model.ManagedSettings
@@ -130,7 +131,8 @@ class ManagedViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    private fun loadSettings() {
+    /** [poll]: also start loading the server list (not while the account is being set up). */
+    private fun loadSettings(poll: Boolean = true) {
         val s = appSettings
         val settings = ManagedSettings(
             serverUrl = s.serverURL,
@@ -145,15 +147,27 @@ class ManagedViewModel(application: Application) : AndroidViewModel(application)
         _uiState.update { it.copy(settings = settings) }
         if (settings.loggedIn) {
             endingSession = false
-            startServerPolling()
+            if (poll) startServerPolling() else stopServerPolling()
             startKeepaliveMonitor()
         }
+    }
+
+    /**
+     * The account must finish setting up (servers that require 2FA). Its token
+     * reaches only the setup routes, so stop asking for servers until it's done;
+     * the sign-in check keeps running so an ended session still signs out.
+     */
+    fun enterAccountSetup() {
+        loadSettings(poll = false)
     }
 
     fun reloadAfterSetup() {
         loadSettings()
         viewModelScope.launch(Dispatchers.IO) { fetchServers() }
     }
+
+    /** Whether a server connect is under way (from the tap on, before any tunnel exists). */
+    fun isConnecting(): Boolean = connectingServers.isNotEmpty()
 
     fun dismissTotpModal() { _uiState.update { it.copy(showTotpModal = false, totpTargetServerId = null) } }
     fun dismissPushAuth() { _uiState.update { it.copy(showPushAuth = false, pushStatus = "idle", pushError = null, totpTargetServerId = null) } }
@@ -172,6 +186,10 @@ class ManagedViewModel(application: Application) : AndroidViewModel(application)
             stopKeepaliveMonitor()
             for (sid in activeSessions.keys.toList()) {
                 try { disconnectServerInternal(sid) } catch (_: Exception) {}
+            }
+            // Best effort: signing out here doesn't depend on the server being up.
+            if (appSettings.token.isNotEmpty()) {
+                try { buildAuthClient().logout() } catch (_: Exception) {}
             }
             appSettings.clearSession()
             appSettings.username = ""
@@ -303,6 +321,22 @@ class ManagedViewModel(application: Application) : AndroidViewModel(application)
                 endSession(revoked = true)
             } catch (e: AuthInvalidException) {
                 endSession(revoked = false)
+            } catch (e: SetupRequiredException) {
+                // The setup wizard opens (AccountSetupSignal); nothing to report here.
+                setServerStatus(serverId) { it.copy(connecting = false, error = null) }
+                _uiState.update { it.copy(showTotpModal = false, showPushAuth = false, totpTargetServerId = null) }
+            } catch (e: ApiException) {
+                // A code was sent and rejected: let them try again.
+                val wrongCode = e.status == 401 && totpCode.isNotEmpty()
+                val message = if (wrongCode) str(R.string.error_invalid_code) else errorText(e)
+                setServerStatus(serverId) { it.copy(connecting = false, error = message) }
+                _uiState.update {
+                    it.copy(
+                        error = message ?: str(R.string.error_could_not_connect, serverName),
+                        showTotpModal = wrongCode || it.showTotpModal,
+                        totpTargetServerId = if (wrongCode) serverId else it.totpTargetServerId,
+                    )
+                }
             } catch (e: Exception) {
                 val message = errorText(e)
                 setServerStatus(serverId) { it.copy(connecting = false, error = message) }

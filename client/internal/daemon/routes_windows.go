@@ -180,6 +180,9 @@ func splitCIDR(cidr string) (ip, mask string, err error) {
 // clearInterface is a no-op on Windows; netsh handles cleanup when the adapter is removed.
 func clearInterface(iface string) {}
 
+// RemoveStaleDNS has nothing to do on Windows: DNS settings go with the adapter.
+func RemoveStaleDNS() {}
+
 func prefixToMask(bits int) string {
 	if bits < 0 {
 		bits = 0

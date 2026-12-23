@@ -23,15 +23,7 @@ const updatesSupported = true
 // prepareUpdateDir creates dir so that only SYSTEM and Administrators can
 // write to it: a user can't swap the verified package before msiexec runs.
 func prepareUpdateDir(dir string) error {
-	if fi, err := os.Lstat(dir); err == nil && (fi.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 || !fi.IsDir()) {
-		if err := os.RemoveAll(dir); err != nil {
-			return err
-		}
-	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	return applyFileSDDL(dir, "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")
+	return ensurePrivateDir(dir)
 }
 
 const (
@@ -43,8 +35,9 @@ const (
 
 // runInstaller starts a silent per-machine MSI upgrade. msiexec runs detached
 // so it survives the MSI stopping this service; the new service starts at the
-// end of the upgrade and relaunches the app (ResumeAfterUpdate).
-func runInstaller(pkg, version, dir string, principals []ipc.Principal, onFail func(error)) error {
+// end of the upgrade and relaunches the app (ResumeAfterUpdate). It holds pkg until
+// msiexec has ended.
+func runInstaller(pkg *heldPackage, version, dir string, principals []ipc.Principal, onFail func(error)) error {
 	writeRelaunchMarker(dir, version, principals)
 
 	sysRoot := os.Getenv("SystemRoot")
@@ -53,7 +46,7 @@ func runInstaller(pkg, version, dir string, principals []ipc.Principal, onFail f
 	}
 	msiexec := filepath.Join(sysRoot, "System32", "msiexec.exe")
 	logPath := filepath.Join(dir, "install-"+version+".log")
-	args := []string{"/i", pkg, "/qn", "/norestart", "/l*v", logPath}
+	args := []string{"/i", pkg.path, "/qn", "/norestart", "/l*v", logPath}
 
 	start := func(flags uint32) (*exec.Cmd, error) {
 		cmd := exec.Command(msiexec, args...)
@@ -73,6 +66,7 @@ func runInstaller(pkg, version, dir string, principals []ipc.Principal, onFail f
 
 	go func() {
 		err := cmd.Wait()
+		pkg.release()
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) {
 			switch exitErr.ExitCode() {

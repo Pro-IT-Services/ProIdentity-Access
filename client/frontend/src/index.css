@@ -72,11 +72,10 @@
 }
 
 @layer utilities {
-  .drag    { -webkit-app-region: drag; app-region: drag; }
-  .no-drag { -webkit-app-region: no-drag; app-region: no-drag; }
-  .tray-header {
-    padding: calc(var(--tray-safe-top, 0px) + 12px) 16px 12px var(--tray-safe-left, 16px);
-  }
+  /* Wails moves the window by what has --wails-draggable: drag. That's for macOS
+     only (App.tsx sets --window-drag): Windows has its own title bar. */
+  .drag    { -webkit-app-region: drag; app-region: drag; --wails-draggable: var(--window-drag, no-drag); }
+  .no-drag { -webkit-app-region: no-drag; app-region: no-drag; --wails-draggable: no-drag; }
 }
 
 /* Indeterminate sweep along a connection row while it connects. */

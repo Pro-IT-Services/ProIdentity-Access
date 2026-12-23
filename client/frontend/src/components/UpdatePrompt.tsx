@@ -1,5 +1,6 @@
 import { AlertTriangle, Download, Loader2, ShieldCheck } from 'lucide-react'
 import { Button } from './ui/Button'
+import { WindowDragStrip } from './ui/WindowDragStrip'
 import { useUpdateStore } from '../stores/useUpdateStore'
 import { t, tNode } from '../i18n'
 
@@ -21,6 +22,7 @@ export function UpdatePrompt() {
     <div className="fixed inset-0 z-[60] flex items-center justify-center p-6" role="alertdialog" aria-modal="true"
          aria-labelledby="update-title" aria-describedby="update-body">
       <div className="absolute inset-0 bg-black/55 backdrop-blur-sm animate-fade-in" />
+      <WindowDragStrip />
       <div className="relative w-full max-w-sm rounded-xl border border-border bg-card shadow-2xl p-6 no-drag animate-fade-in">
         <div className="flex items-start gap-3">
           <div className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-full ${failed ? 'bg-destructive/15 text-destructive' : 'bg-primary/15 text-primary'}`}>

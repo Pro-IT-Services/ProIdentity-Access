@@ -33,7 +33,9 @@ func DaemonMain(run func() error, stop func()) error {
 	}
 }
 
-// Install writes the LaunchDaemon plist to /Library/LaunchDaemons/.
+// Install writes the LaunchDaemon plist to /Library/LaunchDaemons/. launchd opens
+// the log as root and follows links, so it's next to the program, where only root
+// can write, and not in /Library/Logs.
 func Install(exePath string) error {
 	const plistPath = "/Library/LaunchDaemons/com.proitservices.proidentity.access.daemon.plist"
 	plist := `<?xml version="1.0" encoding="UTF-8"?>
@@ -52,9 +54,9 @@ func Install(exePath string) error {
     <key>KeepAlive</key>
     <true/>
     <key>StandardErrorPath</key>
-    <string>/Library/Logs/ProIdentity/daemon.log</string>
+    <string>/Library/ProIdentity/daemon.log</string>
     <key>StandardOutPath</key>
-    <string>/Library/Logs/ProIdentity/daemon.log</string>
+    <string>/Library/ProIdentity/daemon.log</string>
 </dict>
 </plist>`
 

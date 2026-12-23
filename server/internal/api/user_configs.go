@@ -2,16 +2,24 @@ package api
 
 import (
 	"crypto/rand"
+	"database/sql"
 	"encoding/base64"
+	"errors"
 	"net/http"
 	"strings"
 
 	"github.com/go-chi/chi/v5"
+	"proidentity/internal/api/admin"
 )
 
 const (
 	maxConfigNameBytes   = 128
 	maxStoredConfigBytes = 256 << 10
+
+	// A user's own stored profiles: generous for real use, but the table can't
+	// be filled by one account.
+	maxUserConfigs      = 50
+	maxUserConfigsBytes = 5 << 20
 )
 
 // GET /api/v1/user/config-key
@@ -109,12 +117,40 @@ func (s *Server) handleUploadUserConfig(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	// Checked and written in one transaction, holding the user's row, so parallel
+	// uploads can't each see room for themselves.
+	tx, err := s.db.Beginx()
+	if err != nil {
+		jsonError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	defer tx.Rollback()
+	var locked string
+	if err := tx.Get(&locked, "SELECT id FROM users WHERE id=? FOR UPDATE", claims.UserID); err != nil {
+		jsonError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	var used struct {
+		Count int   `db:"n"`
+		Bytes int64 `db:"bytes"`
+	}
+	if err := tx.Get(&used, "SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(encrypted_content)), 0) AS bytes FROM user_configs WHERE user_id=?", claims.UserID); err != nil {
+		jsonError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if used.Count >= maxUserConfigs || used.Bytes+int64(len(blob)) > maxUserConfigsBytes {
+		jsonError(w, http.StatusConflict, "You have reached the limit for stored profiles. Delete one you no longer need.")
+		return
+	}
 	id := newUUID()
-	_, err = s.db.Exec(
+	if _, err := tx.Exec(
 		"INSERT INTO user_configs (id, user_id, name, encrypted_content) VALUES (?, ?, ?, ?)",
 		id, claims.UserID, req.Name, blob,
-	)
-	if err != nil {
+	); err != nil {
+		jsonError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if err := tx.Commit(); err != nil {
 		jsonError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -163,7 +199,8 @@ func (s *Server) handleAdminListUserConfigs(w http.ResponseWriter, r *http.Reque
 		SELECT uc.id, uc.name, uc.created_at, u.id AS user_id, u.username, u.email
 		FROM user_configs uc
 		JOIN users u ON u.id = uc.user_id
-		ORDER BY u.username, uc.created_at DESC`,
+		ORDER BY u.username, uc.created_at DESC
+		LIMIT 1000`,
 	)
 	if err != nil {
 		jsonError(w, http.StatusInternalServerError, err.Error())
@@ -186,9 +223,22 @@ func (s *Server) handleAdminListUserConfigs(w http.ResponseWriter, r *http.Reque
 }
 
 // DELETE /api/v1/admin/user-configs/{id}
-// Admin can delete any user's stored config.
+// Deletes a stored config, for good, of anyone whose account the admin may change.
 func (s *Server) handleAdminDeleteUserConfig(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
+	var owner string
+	if err := s.db.Get(&owner, "SELECT user_id FROM user_configs WHERE id=?", id); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			jsonError(w, http.StatusNotFound, "config not found")
+			return
+		}
+		jsonError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !admin.CanManageItemsOf(s.db, r, owner) {
+		jsonError(w, http.StatusForbidden, "not allowed to manage this account")
+		return
+	}
 	res, err := s.db.Exec("DELETE FROM user_configs WHERE id=?", id)
 	if err != nil {
 		jsonError(w, http.StatusInternalServerError, err.Error())

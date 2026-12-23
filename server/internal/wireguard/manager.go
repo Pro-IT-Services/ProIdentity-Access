@@ -17,10 +17,17 @@ type PeerEntry struct {
 	PresharedKey string // base64; per session, never stored
 }
 
+// wgClient is the part of wgctrl the manager uses (faked in tests).
+type wgClient interface {
+	Device(name string) (*wgtypes.Device, error)
+	ConfigureDevice(name string, cfg wgtypes.Config) error
+	Close() error
+}
+
 // Manager wraps wgctrl to add/remove peers on the server WireGuard interface.
 type Manager struct {
 	iface  string
-	client *wgctrl.Client
+	client wgClient
 }
 
 func NewManager(iface string) (*Manager, error) {

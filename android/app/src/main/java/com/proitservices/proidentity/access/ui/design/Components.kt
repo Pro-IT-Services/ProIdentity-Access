@@ -146,12 +146,14 @@ fun ConnectionRow(
     val accent = statusColor(status)
     val kindLabel = stringResource(connection.kind.label)
     val stateLabel = statusText(status)
+    val localNote = if (connection.onLocalNetwork && !active) stringResource(R.string.local_network_note) else null
     val toggleDescription = if (active) stringResource(R.string.common_disconnect_named, connection.name)
                             else stringResource(R.string.common_connect_to, connection.name)
     val description = buildString {
         append(connection.name).append(", ").append(kindLabel).append(", ")
         append(stateLabel)
         if (connection.detail.isNotEmpty()) append(", ").append(connection.detail)
+        if (localNote != null) append(", ").append(localNote)
     }
     Surface(
         onClick = onOpen,
@@ -199,6 +201,14 @@ fun ConnectionRow(
                     StatusDot(status)
                     Spacer(Modifier.width(6.dp))
                     Text(stateLabel, style = MaterialTheme.typography.bodySmall, color = accent)
+                    if (localNote != null) {
+                        Text(
+                            "  ·  $localNote",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
                 Text(
                     listOf(kindLabel, connection.detail).filter { it.isNotEmpty() }.joinToString("  ·  "),

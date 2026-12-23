@@ -3,9 +3,12 @@
 package daemon
 
 import (
+	"context"
 	"fmt"
+	"log"
 	"os/exec"
 	"strings"
+	"time"
 )
 
 // assignAddresses assigns IP addresses to the named interface on macOS.
@@ -103,24 +106,26 @@ func defaultGatewayDarwin() string {
 	return ""
 }
 
-// setDNS configures DNS on macOS via scutil.
+// setDNS makes macOS use the DNS servers of a WireGuard connection (see dns.go).
 func setDNS(iface string, servers []string) error {
 	if len(servers) == 0 {
 		return nil
 	}
-	dnsArgs := strings.Join(servers, " ")
-	script := fmt.Sprintf(`
-open
-d.init
-d.add ServerAddresses * %s
-set State:/Network/Service/proidentity-%s/DNS
-quit
-`, dnsArgs, iface)
-	cmd := exec.Command("scutil")
-	cmd.Stdin = strings.NewReader(script)
-	out, err := cmd.CombinedOutput()
+	c, ok := wireGuardDNS(servers)
+	if !ok {
+		return fmt.Errorf("no valid DNS server in %q", servers)
+	}
+	return setServiceDNS(iface, nextDNSOrder(), c)
+}
+
+func setServiceDNS(id string, order int, c dnsConfig) error {
+	out, err := runScutil(setDNSScript(id, order, c))
 	if err != nil {
-		return fmt.Errorf("scutil dns: %s", strings.TrimSpace(string(out)))
+		return fmt.Errorf("scutil: %w", err)
+	}
+	// scutil says nothing if it worked, and reports success either way.
+	if out != "" {
+		return fmt.Errorf("scutil: %s", out)
 	}
 	return nil
 }
@@ -129,12 +134,29 @@ quit
 // Routes and the utun device itself are removed automatically by the kernel
 // when the TUN file descriptor is closed.
 func clearInterface(iface string) {
-	script := fmt.Sprintf(`
-open
-remove State:/Network/Service/proidentity-%s/DNS
-quit
-`, iface)
-	cmd := exec.Command("scutil")
+	_, _ = runScutil(removeDNSScript(dnsKey(iface)))
+}
+
+// RemoveStaleDNS removes the DNS servers of connections that ended with an
+// earlier run of this service, for example because it crashed. Nothing would
+// answer at them any more. Call it before any connection.
+func RemoveStaleDNS() {
+	out, err := runScutil(listDNSScript)
+	if err != nil {
+		log.Printf("warn: list DNS settings: scutil: %v", err)
+		return
+	}
+	if keys := ownDNSKeys(out); len(keys) > 0 {
+		log.Printf("Removing DNS settings of an earlier run: %s", strings.Join(keys, ", "))
+		_, _ = runScutil(removeDNSScript(keys...))
+	}
+}
+
+func runScutil(script string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "/usr/sbin/scutil")
 	cmd.Stdin = strings.NewReader(script)
-	cmd.Run()
+	out, err := cmd.CombinedOutput()
+	return strings.TrimSpace(string(out)), err
 }

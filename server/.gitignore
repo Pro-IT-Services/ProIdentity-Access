@@ -3,8 +3,14 @@ webui/node_modules/
 webui/dist/
 internal/api/ui/dist/*
 !internal/api/ui/dist/.gitkeep
-*.sum
-go.sum
 
 internal/api/client_updates/*/*.msi
 internal/api/client_updates/*/*.pkg
+
+# Local settings with secrets; see config.example.yaml
+/config.yaml
+/docker/.env
+/docker/backups/
+*.sql.gz
+*.sql.gz.gpg
+*.tgz

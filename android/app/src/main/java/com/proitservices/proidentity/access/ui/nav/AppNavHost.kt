@@ -1,5 +1,7 @@
 package com.proitservices.proidentity.access.ui.nav
 
+import android.content.ActivityNotFoundException
+import android.content.Intent
 import android.net.Uri
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -52,7 +54,21 @@ import com.proitservices.proidentity.access.ui.sheet.ConnectAuthSheet
 import com.proitservices.proidentity.access.ui.sheet.ImportSheet
 import com.proitservices.proidentity.access.ui.viewmodel.ManagedViewModel
 import com.proitservices.proidentity.access.ui.viewmodel.TunnelViewModel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
+import com.proitservices.proidentity.access.bridge.DashboardItem
+import com.proitservices.proidentity.access.bridge.isOpenableUrl
+import com.proitservices.proidentity.access.ui.screen.DashboardEntry
+import com.proitservices.proidentity.access.ui.screen.DashboardScreen
+import com.proitservices.proidentity.access.ui.sheet.DashboardVpnDialog
+import com.proitservices.proidentity.access.ui.viewmodel.DashboardViewModel
+import com.proitservices.proidentity.access.ui.viewmodel.LocalNetworkViewModel
+import com.proitservices.proidentity.access.ui.sheet.LocalNetworkCheckingDialog
+import com.proitservices.proidentity.access.ui.sheet.LocalNetworkConnectDialog
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 
 /** A configuration picked from a file, waiting to be shown in the import sheet. */
 data class ImportPrefill(val name: String?, val config: String)
@@ -61,11 +77,14 @@ private const val HOME = "home"
 private const val DETAIL = "detail/{key}"
 private const val SETTINGS = "settings"
 private const val LICENSES = "licenses"
+private const val DASHBOARD = "dashboard"
 
 @Composable
 fun AppNavHost(
     tunnelVm: TunnelViewModel,
     managedVm: ManagedViewModel,
+    dashboardVm: DashboardViewModel,
+    localVm: LocalNetworkViewModel,
     pendingImport: ImportPrefill?,
     onImportConsumed: () -> Unit,
     onPickFile: () -> Unit,
@@ -75,7 +94,11 @@ fun AppNavHost(
 ) {
     val tunnelState by tunnelVm.uiState.collectAsStateWithLifecycle()
     val managedState by managedVm.uiState.collectAsStateWithLifecycle()
-    val connections = remember(tunnelState, managedState) { buildConnections(managedState, tunnelState) }
+    val dashboardState by dashboardVm.uiState.collectAsStateWithLifecycle()
+    val localState by localVm.uiState.collectAsStateWithLifecycle()
+    val connections = remember(tunnelState, managedState, localState.localServerIds) {
+        buildConnections(managedState, tunnelState, localState.localServerIds)
+    }
     val active = connections.firstOrNull { it.isActive }
     val primary = primaryConnection(connections, tunnelVm.lastConnectionKey())
 
@@ -91,11 +114,55 @@ fun AppNavHost(
     var importLoading by remember { mutableStateOf(false) }
     var importError by remember { mutableStateOf<String?>(null) }
 
+    // ── Local network (server docs/local-network-api.md) ─────────────────
+    val signedInManaged = managedState.settings.mode == "managed" && managedState.settings.loggedIn
+    val lifecycleOwner = LocalLifecycleOwner.current
+    // Signed in and in the foreground: check now, every 3 minutes and on network changes.
+    LaunchedEffect(signedInManaged, managedState.settings.username, lifecycleOwner) {
+        if (!signedInManaged) {
+            localVm.clear()
+            return@LaunchedEffect
+        }
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) { localVm.runWhileForeground() }
+    }
+    // Never while a tunnel is up or connecting; check again once the last one is down.
+    val anyTunnelActive = connections.any { it.isActive }
+    LaunchedEffect(anyTunnelActive, signedInManaged) {
+        if (signedInManaged) localVm.onTunnelsActive(anyTunnelActive)
+    }
+    /** A short "Checking the network" while a fresh result is worked out. */
+    var checkingNetwork by remember { mutableStateOf(false) }
+    var awaitingLocal by remember { mutableStateOf(false) }
+    /** Connect pressed on a server whose network the device is on. */
+    var localConnectPrompt by remember { mutableStateOf<Connection?>(null) }
+    /** Runs [action] with the local servers, checked again first when the result is old (at most ~3 s). */
+    fun withLocalServers(action: (Set<String>) -> Unit) {
+        if (!signedInManaged) { action(emptySet()); return }
+        if (awaitingLocal) return
+        awaitingLocal = true
+        scope.launch {
+            // Only flash the busy state when the check actually takes a moment.
+            val busy = if (localVm.needsFreshCheck()) launch { delay(250); checkingNetwork = true } else null
+            try {
+                val local = localVm.freshLocalServers()
+                busy?.cancel()
+                checkingNetwork = false
+                action(local)
+            } finally {
+                busy?.cancel()
+                checkingNetwork = false
+                awaitingLocal = false
+            }
+        }
+    }
+
     // ── Actions ──────────────────────────────────────────────────────────
     val connect: (Connection) -> Unit = { c ->
         when {
-            c.kind == ConnectionKind.Managed && c.serverId != null ->
-                withVpnPermission { managedVm.connectServer(c.serverId) }
+            c.kind == ConnectionKind.Managed && c.serverId != null -> withLocalServers { local ->
+                if (c.serverId in local) localConnectPrompt = c
+                else withVpnPermission { managedVm.connectServer(c.serverId) }
+            }
             c.tunnelId != null -> tunnelVm.connectTunnel(c.tunnelId) // asks for VPN permission itself
         }
     }
@@ -105,6 +172,60 @@ fun AppNavHost(
     }
     val delete: (Connection) -> Unit = { c -> c.tunnelId?.let(tunnelVm::startDeleteCountdown) }
     val refresh = { managedVm.refreshServers(); tunnelVm.refresh() }
+    // ── Dashboard ────────────────────────────────────────────────────────
+    // Home shown, signed in (again), or back in front: ask for the dashboards,
+    // so the entry appears only while there is one.
+    LaunchedEffect(signedInManaged, managedState.settings.username) { dashboardVm.refresh() }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { dashboardVm.refresh() }
+
+    val blockedLink = stringResource(R.string.dashboard_link_blocked)
+    val noApp = stringResource(R.string.dashboard_no_app)
+    /** Opens a link tile outside the app: browser, mail or phone app. */
+    fun openLink(item: DashboardItem) {
+        val url = item.url.trim()
+        if (!isOpenableUrl(url)) {
+            scope.launch { snackbar.showSnackbar(blockedLink) }
+            return
+        }
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+        if (url.startsWith("http", ignoreCase = true)) intent.addCategory(Intent.CATEGORY_BROWSABLE)
+        try {
+            context.startActivity(intent)
+        } catch (_: ActivityNotFoundException) {
+            scope.launch { snackbar.showSnackbar(noApp) }
+        } catch (_: SecurityException) {
+            scope.launch { snackbar.showSnackbar(noApp) }
+        }
+    }
+    /** A needs-VPN tile waiting for the person to choose a connection. */
+    var vpnPrompt by remember { mutableStateOf<DashboardItem?>(null) }
+    /** A tile that opens once this server is connected. */
+    var pendingOpen by remember { mutableStateOf<Pair<DashboardItem, String>?>(null) }
+    val openItem: (DashboardItem) -> Unit = { item ->
+        if (item.kind == DashboardItem.KIND_LINK) {
+            val connected = item.serverIds.any { managedState.serverStatuses[it]?.connected == true }
+            if (!item.needsVpn || connected) openLink(item)
+            else withLocalServers { local ->
+                // On the network of one of its servers: reachable directly, no VPN needed.
+                if (item.serverIds.any { it in local }) openLink(item) else vpnPrompt = item
+            }
+        }
+    }
+    pendingOpen?.let { pending ->
+        val (item, serverId) = pending
+        val status = managedState.serverStatuses[serverId]
+        val busy = status?.connecting == true ||
+            ((managedState.showTotpModal || managedState.showPushAuth) && managedState.totpTargetServerId == serverId)
+        LaunchedEffect(pending, status?.connected == true, busy) {
+            when {
+                status?.connected == true -> { pendingOpen = null; openLink(item) }
+                // Not connecting and no 2FA prompt: it failed or was cancelled. Wait a
+                // moment first, since a push approval starts a fresh connect.
+                !busy -> { delay(3_000); pendingOpen = null }
+            }
+        }
+    }
+
     fun tunnelFor(c: Connection): TunnelInfo? = c.tunnelId?.let { id -> tunnelState.tunnels.find { it.id == id } }
 
     // ── Feedback ─────────────────────────────────────────────────────────
@@ -165,6 +286,9 @@ fun AppNavHost(
                             onSignIn = onSignIn, selectedKey = selected?.key, showPrimaryBar = false,
                             modifier = Modifier.weight(0.46f),
                             serverOutage = managedState.serverOutage, onRetryServer = managedVm::checkServerNow,
+                            dashboardEntry = if (dashboardState.available) {
+                                { DashboardEntry(dashboardState.dashboards.map { it.name }, dashboardState.stale, onOpen = { nav.navigate(DASHBOARD) }) }
+                            } else null,
                         )
                         VerticalDivider()
                         Box(Modifier.weight(0.54f).fillMaxHeight()) {
@@ -199,6 +323,9 @@ fun AppNavHost(
                         onImport = { showImport = true }, onSettings = { nav.navigate(SETTINGS) },
                         onSignIn = onSignIn,
                         serverOutage = managedState.serverOutage, onRetryServer = managedVm::checkServerNow,
+                        dashboardEntry = if (dashboardState.available) {
+                            { DashboardEntry(dashboardState.dashboards.map { it.name }, dashboardState.stale, onOpen = { nav.navigate(DASHBOARD) }) }
+                        } else null,
                     )
                 }
             }
@@ -230,6 +357,21 @@ fun AppNavHost(
                 onLicenses = { nav.navigate(LICENSES) },
             )
         }
+        composable(DASHBOARD) { entry ->
+            if (!dashboardState.available) {
+                // Signed out, or nothing assigned any more.
+                LaunchedEffect(Unit) { if (nav.currentBackStackEntry?.id == entry.id) nav.popBackStack() }
+            } else {
+                DashboardScreen(
+                    state = dashboardState,
+                    snackbar = snackbar,
+                    onBack = { nav.popBackStack() },
+                    onRefresh = { dashboardVm.refresh(userInitiated = it) },
+                    onSelect = dashboardVm::select,
+                    onOpenItem = openItem,
+                )
+            }
+        }
         composable(LICENSES) {
             LicensesScreen(onBack = { nav.popBackStack() })
         }
@@ -248,6 +390,34 @@ fun AppNavHost(
             onRetryPush = managedVm::retryPushConnect,
             onUseCode = managedVm::switchConnectToTotp,
             onDismiss = { managedVm.dismissTotpModal(); managedVm.dismissPushAuth() },
+        )
+    }
+    if (checkingNetwork) LocalNetworkCheckingDialog()
+    localConnectPrompt?.let { c ->
+        LocalNetworkConnectDialog(
+            serverName = c.name,
+            onConnectAnyway = {
+                localConnectPrompt = null
+                c.serverId?.let { id -> withVpnPermission { managedVm.connectServer(id) } }
+            },
+            onCancel = { localConnectPrompt = null },
+        )
+    }
+    vpnPrompt?.let { item ->
+        // Only servers the person can connect to from here.
+        val choices = item.serverIds.filter { it in managedState.serverStatuses }.map { id ->
+            id to (dashboardState.reply.servers[id] ?: managedState.serverStatuses[id]?.server?.name ?: id)
+        }
+        DashboardVpnDialog(
+            choices = choices,
+            onConnect = { serverId ->
+                vpnPrompt = null
+                withVpnPermission {
+                    pendingOpen = item to serverId
+                    managedVm.connectServer(serverId)
+                }
+            },
+            onDismiss = { vpnPrompt = null },
         )
     }
     if (showImport && managedState.settings.allowPersonalImport) {

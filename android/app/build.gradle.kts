@@ -14,8 +14,8 @@ android {
         applicationId = "com.proitservices.proidentity.access"
         minSdk = 26
         targetSdk = 36
-        versionCode = 76
-        versionName = "0.7.21"
+        versionCode = 81
+        versionName = "0.7.33"
     }
 
     // Release signing: reads android/keystore.properties (git-ignored) when it exists.
@@ -53,14 +53,16 @@ kotlin {
 
 dependencies {
     testImplementation("junit:junit:4.13.2")
-    testImplementation("org.json:json:20240303") // android.jar's org.json is only a stub in unit tests
+    testImplementation("org.json:json:20260814") // android.jar's org.json is only a stub in unit tests
 
     implementation("com.wireguard.android:tunnel:1.0.20260102")
     // 16 KB page-size aligned native lib (pulled in by Compose; 1.0.x is not).
     implementation("androidx.graphics:graphics-path:1.1.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("androidx.security:security-crypto:1.1.0-alpha06")
-    implementation("org.bouncycastle:bcprov-jdk15on:1.70")
+    implementation("org.bouncycastle:bcprov-jdk18on:1.87")
+    // QR codes for authenticator setup, drawn on the device (encoder only; no network, no other deps).
+    implementation("com.google.zxing:core:3.5.4")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
     implementation("androidx.core:core-ktx:1.17.0")
     implementation("androidx.appcompat:appcompat:1.7.1")

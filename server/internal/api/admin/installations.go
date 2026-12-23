@@ -1,6 +1,8 @@
 package admin
 
 import (
+	"database/sql"
+	"errors"
 	"net/http"
 	"time"
 
@@ -8,7 +10,11 @@ import (
 	"github.com/jmoiron/sqlx"
 )
 
-type InstallationHandler struct{ DB *sqlx.DB }
+type InstallationHandler struct {
+	DB *sqlx.DB
+	// EndDeviceSessions tears down a revoked device's live VPN sessions. Optional.
+	EndDeviceSessions func(deviceID string)
+}
 
 type installationRow struct {
 	ID         string     `db:"id"          json:"id"`
@@ -22,13 +28,15 @@ type installationRow struct {
 
 func (h *InstallationHandler) List(w http.ResponseWriter, r *http.Request) {
 	var insts []installationRow
+	limit, offset := pageParams(r)
 	h.DB.Select(&insts, `
 		SELECT i.id, i.device_name, i.user_id, i.is_active, i.last_seen, i.created_at,
 		       COALESCE(u.username, '') AS username
 		FROM installations i
 		LEFT JOIN users u ON u.id = i.user_id
 		ORDER BY i.created_at DESC
-	`)
+		LIMIT ? OFFSET ?
+	`, limit, offset)
 	if insts == nil {
 		insts = []installationRow{}
 	}
@@ -37,6 +45,28 @@ func (h *InstallationHandler) List(w http.ResponseWriter, r *http.Request) {
 
 func (h *InstallationHandler) Delete(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
-	h.DB.Exec("UPDATE installations SET is_active=0 WHERE id=?", id)
+	// Someone else's device needs the same rights as changing their account. One
+	// that nobody signed in on yet belongs to no one.
+	var owner *string
+	if err := h.DB.Get(&owner, "SELECT user_id FROM installations WHERE id=?", id); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		jsonError(w, 500, err.Error())
+		return
+	}
+	if owner != nil && !CanManageItemsOf(h.DB, r, *owner) {
+		jsonError(w, http.StatusForbidden, "not allowed to manage this account")
+		return
+	}
+	if _, err := h.DB.Exec("UPDATE installations SET is_active=0 WHERE id=?", id); err != nil {
+		jsonError(w, 500, err.Error())
+		return
+	}
+	// A revoked device also loses what it holds right now: its tunnels and any
+	// WireGuard profile it has claimed.
+	if h.EndDeviceSessions != nil {
+		h.EndDeviceSessions(id)
+	}
+	h.DB.Exec(`UPDATE wireguard_profiles
+		SET holder_user_id=NULL, holder_installation_id=NULL, holder_device_name=NULL, held_since=NULL, holder_seen=NULL
+		WHERE holder_installation_id=?`, id)
 	jsonOK(w, map[string]bool{"ok": true})
 }

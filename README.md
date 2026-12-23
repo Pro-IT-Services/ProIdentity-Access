@@ -147,14 +147,16 @@ Download the installer script from the public repository:
 ```sh
 curl -fsSL -o install-release.sh \
   https://raw.githubusercontent.com/Pro-IT-Services/ProIdentity-Access/main/server/install-release.sh
-sudo sh install-release.sh Pro-IT-Services/ProIdentity-Access 0.6.1
+sudo sh install-release.sh Pro-IT-Services/ProIdentity-Access
 ```
+
+This installs the newest release. To install a certain one, add its number at the end.
 
 The installer downloads and verifies these release assets:
 
 ```text
-ProIdentity-Access-Server-0.6.1-linux-amd64.tar.gz
-ProIdentity-Access-0.6.1-SHA256SUMS.txt
+ProIdentity-Access-Server-<version>-linux-amd64.tar.gz
+ProIdentity-Access-<version>-SHA256SUMS.txt
 ```
 
 It installs:
@@ -288,8 +290,9 @@ server {
         proxy_http_version 1.1;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-For $remote_addr;
         proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Forwarded "";
     }
 }
 ```
@@ -304,29 +307,30 @@ sudo certbot --nginx -d vpn.example.com
 ```
 
 To make audit logs, VPN connection history, rate limits, and push-auth context show
-the real client IP instead of the reverse proxy IP, configure trusted proxy
-headers on the server. For a same-host Nginx proxy:
+the real client IP instead of the reverse proxy IP, tell the server which proxy to
+trust. Set it in `/etc/proidentity/proidentity.env`, and change the line that is
+already there. An `Environment=` line in the systemd unit doesn't work for these:
+the file overrides it.
+
+For a same-host Nginx proxy (the installer sets this by default):
+
+```text
+PROIDENTITY_TRUST_LOOPBACK_PROXY=1
+```
+
+For a separate reverse proxy host, use its exact address:
+
+```text
+PROIDENTITY_TRUSTED_PROXIES=192.0.2.10
+```
+
+Don't enter a whole network such as `10.0.0.0/8`: everyone in it could then fake
+their address in the logs and get around the limits per address. The proxy must set
+`X-Forwarded-For` to `$remote_addr`, as above, and not append to what the client sent.
+
+Then restart:
 
 ```sh
-sudo systemctl edit proidentity
-```
-
-```ini
-[Service]
-Environment=PROIDENTITY_TRUST_LOOPBACK_PROXY=1
-```
-
-For a separate reverse proxy host, use its address or subnet:
-
-```ini
-[Service]
-Environment=PROIDENTITY_TRUSTED_PROXIES=10.10.2.69,10.0.0.0/8
-```
-
-Then reload and restart:
-
-```sh
-sudo systemctl daemon-reload
 sudo systemctl restart proidentity
 ```
 
@@ -353,6 +357,11 @@ proxy network.
 
 If your WireGuard servers use different UDP ports, update the firewall and the
 server configuration to match.
+
+The server puts its own rules for VPN traffic first (`iptables`), and puts them back
+if another program moves them. Rules from ufw, Docker's `DOCKER-USER` or your own
+scripts therefore don't limit what VPN users may reach. Use resources in the admin
+panel for that.
 
 ## First Web Setup
 
@@ -421,7 +430,9 @@ sudo sh /tmp/proidentity-update-release.sh
 The updater writes `/opt/proidentity/VERSION`, so future upgrades can use the
 short command above.
 
-Always take a database and `/etc/proidentity` backup before upgrading.
+Always take a database and `/etc/proidentity` backup before upgrading, and read
+"Before you upgrade" in the release notes. People who are connected have to connect
+again after an upgrade.
 
 ## Docker Deployment
 
@@ -478,7 +489,7 @@ Important Docker `.env` fields:
 | `PROIDENTITY_HTTP_PORT` | Yes | Host HTTP port, usually `8080`. |
 | `PROIDENTITY_WG_UDP_PORTS` | Yes | Host UDP range published to the container. |
 | `PROIDENTITY_JWT_SECRET` | Yes | Long random JWT signing secret. |
-| `PROIDENTITY_TRUSTED_PROXIES` | Recommended | Comma-separated reverse proxy IPs/CIDRs allowed to pass client IP headers, for example `127.0.0.1,10.10.2.69,10.0.0.0/8`. |
+| `PROIDENTITY_TRUSTED_PROXIES` | Recommended | Exact addresses of your reverse proxies, separated by commas, for example `127.0.0.1,192.0.2.10`. Don't enter whole networks. |
 | `PROIDENTITY_TRUST_LOOPBACK_PROXY` | Recommended behind local proxy | Set to `1` when Nginx/Caddy/Traefik runs on the same host and forwards from `127.0.0.1` or `::1`. |
 | `PROIDENTITY_DISABLE_X_FORWARDED_FOR` | Optional | Set to `1` to ignore `X-Forwarded-For` and use only `Forwarded`/`X-Real-IP` from trusted proxies. |
 | `WG_ADMIN_USER` | Yes on first boot | Initial admin username. |
@@ -535,9 +546,9 @@ https://github.com/Pro-IT-Services/ProIdentity-Access/releases
 Release assets:
 
 ```text
-ProIdentity-Access-0.6.1.msi
-ProIdentity-Access-0.6.1.pkg
-ProIdentity-Access-0.6.1-SHA256SUMS.txt
+ProIdentity-Access-<version>.msi
+ProIdentity-Access-<version>.pkg
+ProIdentity-Access-<version>-SHA256SUMS.txt
 ```
 
 Windows:
@@ -548,12 +559,18 @@ Windows:
 4. Enter the server URL, for example `https://vpn.example.com`.
 5. Register the device and sign in.
 
-macOS:
+macOS (Apple silicon):
 
-1. Run the PKG.
-2. The package installs the app and privileged LaunchDaemon.
+1. Run the PKG. It isn't signed by Apple yet, so macOS blocks it at first: allow it
+   under System Settings, Privacy & Security, and run it again.
+2. The package installs the app and privileged LaunchDaemon, and replaces an older
+   version.
 3. Launch ProIdentity Access.
 4. Enter the server URL, register the device, and sign in.
+
+Later versions are installed automatically once the server is updated. To update by
+hand, run the new installer over the old version. To uninstall, use Windows
+Settings, or on macOS the uninstaller in Applications or the app's settings.
 
 ## Build From Source
 
@@ -586,7 +603,7 @@ Windows desktop build requirements:
 
 ```powershell
 cd client
-powershell -ExecutionPolicy Bypass -File .\build.ps1 -Version 0.6.1
+powershell -ExecutionPolicy Bypass -File .\build.ps1
 ```
 
 macOS desktop build requirements:
@@ -597,7 +614,7 @@ macOS desktop build requirements:
 
 ```sh
 cd client
-./build.sh --version 0.6.1
+./build.sh
 ```
 
 Android build:

@@ -97,6 +97,12 @@ struct ConnectionRow: View {
                                 .foregroundStyle(connection.status == .disconnected ? Brand.muted : Brand.color(for: connection.status))
                                 .lineLimit(1)
                         }
+                        if connection.isLocal && !connection.isActive {
+                            Label("On local network", systemImage: "building.2")
+                                .font(.caption)
+                                .foregroundStyle(Brand.muted)
+                                .lineLimit(1)
+                        }
                     }
                     Spacer(minLength: 0)
                 }
@@ -104,7 +110,7 @@ struct ConnectionRow: View {
             }
             .buttonStyle(.plain)
             .accessibilityElement(children: .combine)
-            .accessibilityLabel([connection.name, connection.badge, connection.status.label].joined(separator: ", "))
+            .accessibilityLabel(accessibilityText)
             .accessibilityHint("Shows details")
 
             toggle
@@ -113,11 +119,19 @@ struct ConnectionRow: View {
         .card(radius: 16)
     }
 
+    private var accessibilityText: String {
+        var parts = [connection.name, connection.badge, connection.status.label]
+        if connection.isLocal && !connection.isActive {
+            parts.append(String(localized: "On local network"))
+        }
+        return parts.joined(separator: ", ")
+    }
+
     @ViewBuilder
     private var toggle: some View {
         Button(action: onToggle) {
             ZStack {
-                if connection.status == .connecting {
+                if connection.status == .connecting || connection.isChecking {
                     ProgressView().controlSize(.small)
                 } else {
                     Image(systemName: connection.isActive ? "stop.fill" : "play.fill")
@@ -129,6 +143,7 @@ struct ConnectionRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .disabled(connection.isChecking)
         .accessibilityLabel(connection.isActive
                             ? String(localized: "Disconnect \(connection.name)")
                             : String(localized: "Connect \(connection.name)"))
@@ -154,7 +169,11 @@ struct PrimaryActionBar: View {
                     c.isActive ? onDisconnect(c) : onConnect(c)
                 } label: {
                     VStack(spacing: 2) {
-                        Text(title).font(.headline)
+                        if c.isChecking {
+                            ProgressView().tint(.white)
+                        } else {
+                            Text(title).font(.headline)
+                        }
                         if !c.isActive {
                             Text(c.name).font(.caption).opacity(0.85).lineLimit(1)
                         }
@@ -162,6 +181,7 @@ struct PrimaryActionBar: View {
                     .frame(maxWidth: .infinity, minHeight: 50)
                 }
                 .buttonStyle(FilledButtonStyle(color: color))
+                .disabled(c.isChecking)
                 .accessibilityLabel(c.isActive ? "\(title) \(c.name)" : String(localized: "Connect to \(c.name)"))
             }
             .padding(.horizontal, 16)

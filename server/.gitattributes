@@ -1,0 +1,5 @@
+# Files that run on Linux keep Unix line endings in every checkout: the release
+# script packages them as they are on disk, and a shell script with Windows
+# line endings does not run.
+*.sh text eol=lf
+*.service text eol=lf

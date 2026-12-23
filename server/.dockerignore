@@ -3,7 +3,15 @@ bin
 webui/node_modules
 webui/dist
 internal/api/ui/dist
-docker/.env
+# Local settings, secrets and backups must not get into an image or its cache.
+/config.yaml
+**/.env
+docker/backups
+backups
+**/*.sql.gz
+**/*.sql.gz.gpg
+**/*.key
+**/*.pem
 docker/*.tgz
 *.tgz
 source.tgz

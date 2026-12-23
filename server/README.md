@@ -92,14 +92,17 @@ proidentity:change-this-db-password@tcp(127.0.0.1:3306)/proidentity
 ```sh
 curl -fsSL -o install-release.sh \
   https://raw.githubusercontent.com/Pro-IT-Services/ProIdentity-Access/main/server/install-release.sh
-sudo sh install-release.sh Pro-IT-Services/ProIdentity-Access 0.7.0
+sudo sh install-release.sh Pro-IT-Services/ProIdentity-Access
 ```
+
+This installs the newest release. To install a certain version, add it at the
+end of the last line.
 
 Release assets downloaded by the installer:
 
 ```text
-ProIdentity-Access-Server-0.7.0-linux-amd64.tar.gz
-ProIdentity-Access-0.7.0-SHA256SUMS.txt
+ProIdentity-Access-Server-VERSION-linux-amd64.tar.gz
+ProIdentity-Access-VERSION-SHA256SUMS.txt
 ```
 
 When `/etc/proidentity/proidentity.env` does not exist, the installer generates
@@ -216,7 +219,7 @@ server {
         proxy_http_version 1.1;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-For $remote_addr;
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_set_header Forwarded "";
     }
@@ -233,24 +236,31 @@ sudo certbot --nginx -d vpn.example.com
 ```
 
 Configure trusted proxy headers so logs, audit events, push-auth requests, and
-VPN connection history use the real client IP. Same-host reverse proxy:
+VPN connection history use the real client IP. Set them in
+`/etc/proidentity/proidentity.env`, and change the line that is already there.
+An `Environment=` line in the systemd unit doesn't work for these: this file
+overrides it, also where the value in it is empty.
 
-```ini
-[Service]
-Environment=PROIDENTITY_TRUST_LOOPBACK_PROXY=1
+Same-host reverse proxy (`install-release.sh` sets this by default):
+
+```text
+PROIDENTITY_TRUST_LOOPBACK_PROXY=1
 ```
 
-Separate proxy host or network:
+Separate proxy host, with its exact address:
 
-```ini
-[Service]
-Environment=PROIDENTITY_TRUSTED_PROXIES=10.10.2.69,10.0.0.0/8
+```text
+PROIDENTITY_TRUSTED_PROXIES=192.0.2.10
 ```
+
+Don't enter a whole network such as `10.0.0.0/8`: everyone in it could then fake
+their address in the logs and get around the limits per address. The proxy must
+set `X-Forwarded-For` to `$remote_addr`, as above, and not append to what the
+client sent.
 
 Apply with:
 
 ```sh
-sudo systemctl daemon-reload
 sudo systemctl restart proidentity
 ```
 
@@ -288,8 +298,13 @@ MariaDB database proidentity
 Database backup:
 
 ```sh
-sudo mariadb-dump proidentity | gzip > proidentity-$(date +%Y%m%d-%H%M%S).sql.gz
+sudo sh -c 'umask 077; f=/root/proidentity-$(date +%Y%m%d-%H%M%S).sql
+  mariadb-dump proidentity > "$f" && tail -n 1 "$f" | grep "Dump completed" && gzip "$f"'
 ```
+
+It worked when it shows `Dump completed`. The dump is not encrypted and has the
+VPN keys and 2FA secrets of all users: encrypt it before it leaves the server,
+and keep it apart from `/etc/proidentity`.
 
 ## Upgrade
 
@@ -301,7 +316,9 @@ sudo systemctl status proidentity --no-pager
 The updater compares `/opt/proidentity/VERSION` with the latest GitHub release,
 downloads the server package when newer, verifies SHA256 checksums, backs up
 the current binary and migrations under `/opt/proidentity/backups/`, and
-restarts the service if it was running.
+restarts the service if it was running. It then waits until the new version
+answers. If it doesn't, the updater shows the last log lines and ends with an
+error; run it again when the cause is fixed.
 
 If the existing install does not yet have `/opt/proidentity/update-release.sh`,
 download the updater once:
@@ -342,17 +359,13 @@ The wizard collects all required values before creating the VM, including VM
 resources, storage, network, database credentials, JWT secret, admin account,
 release version, and HTTP listen mode.
 
-Use direct mode if you do not want Nginx:
+Choose the web proxy: the server then listens only inside the VM
+(`server.host = 127.0.0.1`), and Nginx in the VM adds HTTPS. Set it up as in
+"Reverse Proxy" above.
 
-```text
-server.host = 0.0.0.0
-```
-
-Use reverse-proxy mode if another system terminates TLS:
-
-```text
-server.host = 127.0.0.1
-```
+The other choice, direct mode (`server.host = 0.0.0.0`), has no encryption:
+anyone on the network can read the admin password, and the desktop and Android
+apps refuse to connect. Use it only for a test.
 
 See `server/proxmox/README.md`.
 
@@ -360,7 +373,7 @@ See `server/proxmox/README.md`.
 
 Requirements:
 
-- Go 1.24 or newer
+- Go, in the version on the `toolchain` line of `go.mod`
 - Node.js 22 or newer
 - MariaDB
 - Linux with WireGuard tools, `iproute2`, firewall tooling, and TUN support

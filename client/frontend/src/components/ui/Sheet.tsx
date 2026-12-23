@@ -2,6 +2,7 @@ import { useEffect } from 'react'
 import { X } from 'lucide-react'
 import { cn } from '../../lib/cn'
 import { t } from '../../i18n'
+import { WindowDragStrip } from './WindowDragStrip'
 
 interface SheetProps {
   open: boolean
@@ -42,6 +43,7 @@ export function Sheet({
         onClick={onClose}
         className="absolute inset-0 z-0 bg-black/55 backdrop-blur-sm cursor-default no-drag animate-fade-in"
       />
+      <WindowDragStrip />
       {/* Panel — absolute pinned to side, higher z so the overlay can't bury it. */}
       <div
         style={{ width: widthPx }}

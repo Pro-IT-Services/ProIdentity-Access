@@ -76,8 +76,19 @@ func Allocate(db *sqlx.DB, serverID, sessionID string) (string, error) {
 	return ip, tx.Commit()
 }
 
-// Release marks the IP as free again for the given server.
-func Release(db *sqlx.DB, serverID, ip string) error {
-	_, err := db.Exec("UPDATE ip_pool SET in_use=0, session_id=NULL WHERE server_id=? AND ip=?", serverID, ip)
+// Release marks the IP as free again, if the session still holds it. By then
+// the address may belong to a newer session, which must keep it.
+func Release(db *sqlx.DB, serverID, ip, sessionID string) error {
+	_, err := db.Exec("UPDATE ip_pool SET in_use=0, session_id=NULL WHERE server_id=? AND ip=? AND session_id=?",
+		serverID, ip, sessionID)
+	return err
+}
+
+// FreeUnheld frees every address no session has. Only for the start, before
+// anyone can connect: an address is taken shortly before its session is stored.
+func FreeUnheld(db *sqlx.DB) error {
+	_, err := db.Exec(`
+		UPDATE ip_pool SET in_use=0, session_id=NULL
+		WHERE in_use=1 AND (session_id IS NULL OR session_id NOT IN (SELECT id FROM sessions))`)
 	return err
 }

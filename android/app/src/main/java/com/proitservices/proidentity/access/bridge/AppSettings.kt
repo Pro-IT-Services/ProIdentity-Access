@@ -90,6 +90,11 @@ class AppSettings(context: Context) {
         get() = prefs.getString("lastConnection", "") ?: ""
         set(v) = prefs.edit().putString("lastConnection", v).apply()
 
+    /** The dashboard the person last chose, when there are several. */
+    var lastDashboardId: String
+        get() = prefs.getString("lastDashboardId", "") ?: ""
+        set(v) = prefs.edit().putString("lastDashboardId", v).apply()
+
     /** Imported (standalone) configs as JSON [{id, name, config}]; encrypted at rest. */
     var importedTunnels: String
         get() = prefs.getString("importedTunnels", "") ?: ""

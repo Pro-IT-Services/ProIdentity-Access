@@ -5,6 +5,7 @@ import { useUpdateStore } from '../stores/useUpdateStore'
 import { Sheet } from './ui/Sheet'
 import { Button } from './ui/Button'
 import { UninstallApp } from '../../wailsjs/go/main/App'
+import { errorText } from '../lib/errorText'
 import { t, LANGS, LANG_NAMES, getLangPreference, setLangPreference, type LangPreference } from '../i18n'
 
 interface Props {
@@ -24,6 +25,7 @@ export function SettingsSheet({ open, onClose, onReRunSetup, onSignIn }: Props) 
   const { settings, logout, loading, error, clearError } = useManagedStore()
   const [confirmUninstall, setConfirmUninstall] = useState(false)
   const [uninstalling, setUninstalling] = useState(false)
+  const [uninstallError, setUninstallError] = useState('')
   const [langPref, setLangPref] = useState<LangPreference>(getLangPreference())
   const {
     status: update, checking: checkingUpdate, installing: installingUpdate,
@@ -33,12 +35,14 @@ export function SettingsSheet({ open, onClose, onReRunSetup, onSignIn }: Props) 
   useEffect(() => {
     if (!open) return
     setConfirmUninstall(false)
+    setUninstallError('')
     clearError()
   }, [open, clearError])
 
   const handleUninstall = async () => {
-    setUninstalling(true)
-    try { await UninstallApp(true) } catch (e) { console.warn('uninstall failed', e); setUninstalling(false) }
+    setUninstalling(true); setUninstallError('')
+    // The app quits when it's done.
+    try { await UninstallApp(true) } catch (e) { setUninstallError(errorText(e, t('wizard.uninstallFailed'))); setUninstalling(false) }
   }
 
   return (
@@ -174,6 +178,7 @@ export function SettingsSheet({ open, onClose, onReRunSetup, onSignIn }: Props) 
               <p className="text-sm text-destructive">
                 {t('settings.uninstallSure')}
               </p>
+              {uninstallError && <p role="alert" className="text-sm break-words">{uninstallError}</p>}
               <div className="flex items-center gap-2">
                 <Button size="sm" variant="ghost" onClick={() => setConfirmUninstall(false)} disabled={uninstalling}>{t('common.cancel')}</Button>
                 <Button size="sm" variant="destructive" onClick={handleUninstall} disabled={uninstalling}>

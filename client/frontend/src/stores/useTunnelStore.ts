@@ -1,6 +1,7 @@
 import { create } from 'zustand'
 import type { TunnelInfo, StatsInfo } from '../types'
 import * as api from '../wailsbridge'
+import { errorText } from '../lib/errorText'
 import { t as tr } from '../i18n'
 
 interface TunnelStore {
@@ -48,7 +49,7 @@ export const useTunnelStore = create<TunnelStore>((set, get) => ({
         set({ selectedId: tunnels[0].id })
       }
     } catch (e) {
-      set({ loading: false, error: String(e) })
+      set({ loading: false, error: errorText(e) })
     }
   },
 
@@ -62,7 +63,7 @@ export const useTunnelStore = create<TunnelStore>((set, get) => ({
         selectedId: t.id,
       }))
     } catch (e: unknown) {
-      const msg = e instanceof Error ? e.message : String(e)
+      const msg = errorText(e)
       set({ error: msg })
       throw new Error(msg)
     }
@@ -80,7 +81,7 @@ export const useTunnelStore = create<TunnelStore>((set, get) => ({
         return { tunnels, selectedId }
       })
     } catch (e) {
-      set({ error: String(e) })
+      set({ error: errorText(e) })
       throw e
     }
   },
@@ -96,9 +97,9 @@ export const useTunnelStore = create<TunnelStore>((set, get) => ({
       await api.connectTunnel(id)
     } catch (e) {
       set(s => ({
-        error: String(e),
+        error: errorText(e),
         tunnels: s.tunnels.map(t =>
-          t.id === id ? { ...t, status: 'error' as const, error: String(e) } : t
+          t.id === id ? { ...t, status: 'error' as const, error: errorText(e) } : t
         ),
       }))
       throw e
@@ -114,7 +115,7 @@ export const useTunnelStore = create<TunnelStore>((set, get) => ({
         ),
       }))
     } catch (e) {
-      set({ error: String(e) })
+      set({ error: errorText(e) })
       throw e
     }
   },

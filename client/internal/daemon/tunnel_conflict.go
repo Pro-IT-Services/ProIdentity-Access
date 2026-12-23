@@ -13,7 +13,7 @@ func (m *TunnelManager) findConflict(except, ownerID string, want netSet) (strin
 	if want.empty() {
 		return "", false
 	}
-	for _, l := range m.liveNetworks(except) {
+	for _, l := range m.liveNetworks(except, ownerID) {
 		what, ok := overlap(want, l.nets)
 		if !ok {
 			continue
@@ -27,8 +27,8 @@ func (m *TunnelManager) findConflict(except, ownerID string, want netSet) (strin
 	return "", false
 }
 
-func (m *TunnelManager) liveNetworks(except string) []liveNet {
-	out := m.openvpn.liveNetworks(except)
+func (m *TunnelManager) liveNetworks(except, exceptOwner string) []liveNet {
+	out := m.openvpn.liveNetworks(except, exceptOwner)
 
 	m.mu.RLock()
 	tunnels := make(map[string]*Tunnel, len(m.tunnels))
@@ -38,10 +38,10 @@ func (m *TunnelManager) liveNetworks(except string) []liveNet {
 	m.mu.RUnlock()
 
 	for id, t := range tunnels {
-		if id == except {
+		info := t.Info()
+		if id == except && info.OwnerID == exceptOwner {
 			continue
 		}
-		info := t.Info()
 		if info.Status != ipc.StatusConnected && info.Status != ipc.StatusConnecting {
 			continue
 		}

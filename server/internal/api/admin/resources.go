@@ -2,15 +2,51 @@ package admin
 
 import (
 	"net/http"
+	"strings"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/jmoiron/sqlx"
+	"proidentity/internal/dashboard"
 	"proidentity/internal/model"
 	"proidentity/internal/ports"
 )
 
 type ResourceHandler struct{ DB *sqlx.DB }
+
+// Networks with a shorter prefix, such as 0.0.0.0/1, open nearly everything the
+// VPN server can route to, the server itself included.
+const minDelegatedPrefix = 8
+
+const wideNetworkDenied = "only a full admin can use networks larger than /8"
+
+func isWideNetwork(kind string, mask *int) bool {
+	return kind == "network" && mask != nil && *mask < minDelegatedPrefix
+}
+
+// ownBundle reports whether the caller has a bundle themselves: the given one,
+// or any that contains the resource. Someone who may manage resources can't
+// widen their own access; that takes a full admin, as for roles.
+func ownBundle(db *sqlx.DB, r *http.Request, bundleID, resourceID string) bool {
+	claims := claimsFrom(r)
+	if claims == nil {
+		return true
+	}
+	if claims.IsAdmin {
+		return false
+	}
+	var n int
+	err := db.Get(&n, `SELECT COUNT(*) FROM user_bundle_access uba
+		WHERE uba.user_id=? AND (uba.bundle_id=? OR uba.bundle_id IN
+			(SELECT rgm.resource_group_id FROM resource_group_members rgm WHERE rgm.resource_id=?))`,
+		claims.UserID, bundleID, resourceID)
+	return err != nil || n > 0
+}
+
+func isFullAdmin(r *http.Request) bool {
+	claims := claimsFrom(r)
+	return claims != nil && claims.IsAdmin
+}
 
 func (h *ResourceHandler) List(w http.ResponseWriter, r *http.Request) {
 	resources := []model.Resource{}
@@ -49,6 +85,10 @@ func (h *ResourceHandler) Create(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if isWideNetwork(req.Type, mask) && !isFullAdmin(r) {
+		jsonError(w, http.StatusForbidden, wideNetworkDenied)
+		return
+	}
 	id := uuid.New().String()
 	h.DB.Exec(
 		"INSERT INTO resources (id, name, ip_address, type, mask, ports, description) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -80,20 +120,22 @@ func (h *ResourceHandler) Update(w http.ResponseWriter, r *http.Request) {
 		Description *string `json:"description"`
 	}
 	decode(r, &req)
+	var current model.Resource
+	if err := h.DB.Get(&current, "SELECT * FROM resources WHERE id=?", id); err != nil {
+		jsonError(w, http.StatusNotFound, "not found")
+		return
+	}
+	// Everything is checked before anything is saved.
+	next := current
 	if req.Name != nil {
 		name, err := cleanText("name", *req.Name, 128)
 		if err != nil {
 			jsonError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		h.DB.Exec("UPDATE resources SET name=? WHERE id=?", name, id)
+		next.Name = name
 	}
 	if req.IPAddress != nil || req.Type != nil || req.Mask != nil {
-		var current model.Resource
-		if err := h.DB.Get(&current, "SELECT * FROM resources WHERE id=?", id); err != nil {
-			jsonError(w, http.StatusNotFound, "not found")
-			return
-		}
 		kind := current.Type
 		ip := current.IPAddress
 		mask := current.Mask
@@ -111,7 +153,7 @@ func (h *ResourceHandler) Update(w http.ResponseWriter, r *http.Request) {
 			jsonError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		h.DB.Exec("UPDATE resources SET ip_address=?, type=?, mask=? WHERE id=?", addr, kind, normalizedMask, id)
+		next.IPAddress, next.Type, next.Mask = addr, kind, normalizedMask
 	}
 	if req.Ports != nil {
 		normalizedPorts, err := normalizeResourcePorts(req.Ports)
@@ -119,14 +161,47 @@ func (h *ResourceHandler) Update(w http.ResponseWriter, r *http.Request) {
 			jsonError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		h.DB.Exec("UPDATE resources SET ports=? WHERE id=?", normalizedPorts, id)
+		next.Ports = normalizedPorts
 	}
 	if req.Description != nil {
-		h.DB.Exec("UPDATE resources SET description=? WHERE id=?", *req.Description, id)
+		next.Description = req.Description
+	}
+	if !sameReach(current, next) && !isFullAdmin(r) {
+		if isWideNetwork(next.Type, next.Mask) {
+			jsonError(w, http.StatusForbidden, wideNetworkDenied)
+			return
+		}
+		if ownBundle(h.DB, r, "", id) {
+			jsonError(w, http.StatusForbidden, "this resource is in a bundle you have yourself, so only a full admin can change its address or ports")
+			return
+		}
+	}
+	if _, err := h.DB.Exec("UPDATE resources SET name=?, ip_address=?, type=?, mask=?, ports=?, description=? WHERE id=?",
+		next.Name, next.IPAddress, next.Type, next.Mask, next.Ports, next.Description, id); err != nil {
+		jsonError(w, http.StatusInternalServerError, err.Error())
+		return
 	}
 	var res model.Resource
 	h.DB.Get(&res, "SELECT * FROM resources WHERE id=?", id)
 	jsonOK(w, res)
+}
+
+// sameReach reports whether two versions of a resource open the same addresses
+// and ports: the forms send all fields, also those that didn't change.
+func sameReach(a, b model.Resource) bool {
+	mask := func(r model.Resource) int {
+		if r.Type != "network" || r.Mask == nil {
+			return 32
+		}
+		return *r.Mask
+	}
+	portList := func(r model.Resource) string {
+		if r.Ports == nil {
+			return ""
+		}
+		return strings.TrimSpace(ports.Normalize(*r.Ports))
+	}
+	return a.IPAddress == b.IPAddress && a.Type == b.Type && mask(a) == mask(b) && portList(a) == portList(b)
 }
 
 func normalizeResourcePorts(raw *string) (*string, error) {
@@ -146,6 +221,7 @@ func normalizeResourcePorts(raw *string) (*string, error) {
 func (h *ResourceHandler) Delete(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	h.DB.Exec("DELETE FROM resources WHERE id=?", id)
+	DeleteDashboardItemsOf(h.DB, dashboard.OwnerResource, id)
 	jsonOK(w, map[string]bool{"ok": true})
 }
 
@@ -212,6 +288,7 @@ func (h *ResourceGroupHandler) Update(w http.ResponseWriter, r *http.Request) {
 func (h *ResourceGroupHandler) Delete(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	h.DB.Exec("DELETE FROM resource_groups WHERE id=?", id)
+	DeleteDashboardItemsOf(h.DB, dashboard.OwnerBundle, id)
 	// These two tables have no foreign key to resource_groups.
 	h.DB.Exec("DELETE FROM user_bundle_access WHERE bundle_id=?", id)
 	h.DB.Exec("DELETE FROM server_bundle_access WHERE bundle_id=?", id)
@@ -224,6 +301,21 @@ func (h *ResourceGroupHandler) AddMember(w http.ResponseWriter, r *http.Request)
 		ResourceID string `json:"resource_id"`
 	}
 	decode(r, &req)
+	if !isFullAdmin(r) {
+		if ownBundle(h.DB, r, rgID, "") {
+			jsonError(w, http.StatusForbidden, "you have this bundle yourself, so only a full admin can add resources to it")
+			return
+		}
+		var res model.Resource
+		if err := h.DB.Get(&res, "SELECT * FROM resources WHERE id=?", req.ResourceID); err != nil {
+			jsonError(w, http.StatusNotFound, "not found")
+			return
+		}
+		if isWideNetwork(res.Type, res.Mask) {
+			jsonError(w, http.StatusForbidden, wideNetworkDenied)
+			return
+		}
+	}
 	h.DB.Exec("INSERT IGNORE INTO resource_group_members (resource_group_id, resource_id) VALUES (?, ?)",
 		rgID, req.ResourceID)
 	jsonOK(w, map[string]bool{"ok": true})

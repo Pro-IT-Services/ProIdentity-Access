@@ -1,5 +1,5 @@
 import { useState, useRef, useEffect } from 'react'
-import { Settings, Plus, MoreHorizontal, LogOut, LogIn, ListTree, Info } from 'lucide-react'
+import { Settings, Plus, MoreHorizontal, LogOut, LogIn, ListTree, Info, LayoutGrid } from 'lucide-react'
 import { LogoMark } from './brand/LogoMark'
 import { useTunnelStore } from '../stores/useTunnelStore'
 import { useManagedStore } from '../stores/useManagedStore'
@@ -18,9 +18,12 @@ interface TopbarProps {
   onOpenConnections: () => void
   onOpenConfig: () => void
   configEnabled: boolean
+  /** Shown only when the person has at least one dashboard. */
+  onToggleDashboard?: () => void
+  dashboardActive?: boolean
 }
 
-export function Topbar({ onImport, canImport = true, onSettings, onSignIn, onSignOut, onOpenConnections, onOpenConfig, configEnabled }: TopbarProps) {
+export function Topbar({ onImport, canImport = true, onSettings, onSignIn, onSignOut, onOpenConnections, onOpenConfig, configEnabled, onToggleDashboard, dashboardActive }: TopbarProps) {
   const { daemonOnline } = useTunnelStore()
   const conns = useActiveConnections()
   const { settings } = useManagedStore()
@@ -43,16 +46,17 @@ export function Topbar({ onImport, canImport = true, onSettings, onSignIn, onSig
 
   return (
     <div className="drag relative z-50 h-12 flex-shrink-0 flex items-center px-4 border-b border-border bg-background/80 backdrop-blur" style={{ paddingLeft: 'var(--titlebar-height)' }}>
-      <div className="flex items-center gap-2 mr-4">
+      <div className="flex items-center gap-2 mr-4 shrink-0">
         <LogoMark size={20} className="text-primary shrink-0" />
-        <p className="text-sm font-semibold tracking-tight">
+        <p className="text-sm font-semibold tracking-tight whitespace-nowrap">
           Pro<span className="text-primary">Identity</span>
-          <span className="ml-1.5 text-[10px] uppercase tracking-[0.18em] text-muted-foreground font-medium">Access</span>
+          <span className="hidden lg:inline ml-1.5 text-[10px] uppercase tracking-[0.18em] text-muted-foreground font-medium">Access</span>
         </p>
       </div>
 
-      {/* Active tunnel summary, center-left */}
-      <div className="flex items-center gap-2 text-xs min-w-0">
+      {/* Active tunnel summary: only on wide windows; the main view and the
+          connections list already show it. */}
+      <div className="hidden xl:flex items-center gap-2 text-xs min-w-0 whitespace-nowrap">
         {active ? (
           <>
             <StatusDot status={active.status} pulse />
@@ -70,17 +74,23 @@ export function Topbar({ onImport, canImport = true, onSettings, onSignIn, onSig
 
       {/* Right side */}
       <div className="ml-auto flex items-center gap-1.5 no-drag">
+        {/* Service state: a dot, with its label on wide windows or when the
+            service is down, which is when it matters. */}
         <div className={cn(
-          'flex items-center gap-1.5 text-[11px] mr-1.5',
+          'flex items-center gap-1.5 text-[11px] mr-1.5 px-1 whitespace-nowrap',
           daemonOnline ? 'text-success' : 'text-destructive',
-        )} title={daemonOnline ? t('topbar.daemonConnected') : t('topbar.daemonOffline')}>
+        )} title={daemonOnline ? t('topbar.daemonConnected') : t('topbar.daemonOffline')}
+          role="status" aria-label={daemonOnline ? t('topbar.daemonConnected') : t('topbar.daemonOffline')}>
           <span className={cn('w-1.5 h-1.5 rounded-full', daemonOnline ? 'bg-success' : 'bg-destructive')} />
-          {t('topbar.daemon')}
+          <span className={daemonOnline ? 'hidden lg:inline' : ''}>{t('topbar.daemon')}</span>
         </div>
 
+        {onToggleDashboard && (
+          <TextButton onClick={onToggleDashboard} icon={LayoutGrid} label={t('dash.title')} active={dashboardActive} />
+        )}
         <TextButton onClick={onOpenConnections} icon={ListTree} label={t('common.connections')} highlight />
-        {canImport && <TextButton onClick={onImport} icon={Plus} label={t('topbar.import')} />}
-        <TextButton onClick={onSettings} icon={Settings} label={t('common.settings')} />
+        {canImport && <TextButton onClick={onImport} icon={Plus} label={t('topbar.import')} compact />}
+        <TextButton onClick={onSettings} icon={Settings} label={t('common.settings')} compact />
 
         <div className="relative" ref={menuRef}>
           <button
@@ -132,21 +142,26 @@ function MenuItem({
 
 /** Labeled topbar action (icon + text) so the controls read clearly for every user. */
 function TextButton({
-  onClick, icon: Icon, label, highlight,
-}: { onClick: () => void; icon: React.ElementType; label: string; highlight?: boolean }) {
+  onClick, icon: Icon, label, highlight, active, compact,
+}: { onClick: () => void; icon: React.ElementType; label: string; highlight?: boolean; active?: boolean; compact?: boolean }) {
   return (
     <button
       onClick={onClick}
       aria-label={label}
+      title={compact ? label : undefined}
+      aria-pressed={active}
       className={cn(
-        'inline-flex items-center gap-1.5 h-8 px-2.5 rounded-md text-[13px] font-medium transition-colors cursor-pointer',
-        highlight
+        'inline-flex items-center gap-1.5 h-8 px-2.5 rounded-md text-[13px] font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer',
+        compact && 'px-2 lg:px-2.5',
+        active
+          ? 'bg-primary/10 text-primary hover:bg-primary/15'
+          : highlight
           ? 'text-primary hover:bg-primary/10'
           : 'text-muted-foreground hover:text-foreground hover:bg-secondary',
       )}
     >
       <Icon className="w-4 h-4 shrink-0" />
-      <span>{label}</span>
+      <span className={compact ? 'hidden lg:inline' : undefined}>{label}</span>
     </button>
   )
 }

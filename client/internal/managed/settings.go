@@ -89,6 +89,9 @@ func settingsPath() string {
 	return filepath.Join(dir, "managed.json")
 }
 
+// DataDir is the folder of the app's per-user (per OS account) files.
+func DataDir() string { return filepath.Dir(settingsPath()) }
+
 func LoadSettings() (*Settings, error) {
 	data, err := os.ReadFile(settingsPath())
 	if err != nil {

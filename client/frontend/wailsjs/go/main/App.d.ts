@@ -3,12 +3,15 @@
 import {ipc} from '../models';
 import {main} from '../models';
 import {managed} from '../models';
+import {localnet} from '../models';
 
 export function AppVersion():Promise<string>;
 
 export function CheckForUpdate():Promise<ipc.UpdateState>;
 
 export function ConnectTunnel(arg1:string):Promise<void>;
+
+export function DashboardOpen(arg1:string,arg2:boolean):Promise<main.DashboardOpenResult>;
 
 export function DeleteLocalOpenVPNProfile(arg1:string):Promise<void>;
 
@@ -54,6 +57,12 @@ export function ManagedDisconnectOpenVPN(arg1:string):Promise<void>;
 
 export function ManagedDisconnectServer(arg1:string):Promise<void>;
 
+export function ManagedFinishAccountSetup():Promise<void>;
+
+export function ManagedGetAccountSetup():Promise<main.AccountSetupState>;
+
+export function ManagedGetDashboards(arg1:string):Promise<main.DashboardsResult>;
+
 export function ManagedGetSettings():Promise<main.ManagedSettings>;
 
 export function ManagedGetSetupStep():Promise<string>;
@@ -65,6 +74,8 @@ export function ManagedListOpenVPNSessions():Promise<Array<ipc.OpenVPNStatus>>;
 export function ManagedListServers():Promise<Array<managed.ServerInfo>>;
 
 export function ManagedListWireGuardProfiles():Promise<Array<main.WGProfileView>>;
+
+export function ManagedLocalNetwork(arg1:boolean):Promise<localnet.Result>;
 
 export function ManagedLogin(arg1:string,arg2:string,arg3:string):Promise<main.ManagedLoginResult>;
 
@@ -82,7 +93,15 @@ export function ManagedServerStatus():Promise<main.ServerStatus>;
 
 export function ManagedSetMode(arg1:string):Promise<void>;
 
-export function PlaceTrayWindow(arg1:number,arg2:number):Promise<boolean>;
+export function ManagedSetupBeginTOTP():Promise<main.TOTPSetupInfo>;
+
+export function ManagedSetupChangePassword(arg1:string,arg2:string):Promise<void>;
+
+export function ManagedSetupConfirmProIdentity(arg1:string):Promise<void>;
+
+export function ManagedSetupConfirmTOTP(arg1:string):Promise<void>;
+
+export function ManagedSetupEnrollProIdentity():Promise<managed.ProIdentityEnrollment>;
 
 export function SetUILanguage(arg1:string):Promise<void>;
 

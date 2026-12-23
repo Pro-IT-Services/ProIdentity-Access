@@ -39,6 +39,9 @@ func (e *APIError) Error() string { return e.Message }
 type UnavailableError struct {
 	Status int   // the HTTP status that came back, 0 when nothing did
 	Err    error // the network error, if any
+	// Message is our server's own explanation of a 5xx (its JSON "error"),
+	// empty when something else answered. Error() does not use it.
+	Message string
 }
 
 func (e *UnavailableError) Error() string {
@@ -75,6 +78,12 @@ var httpTransport = func() *http.Transport {
 	t.ResponseHeaderTimeout = 12 * time.Second
 	return t
 }()
+
+// CloseIdleConnections drops kept-open connections, which die while the
+// computer sleeps: a request on one would wait for its timeout.
+func CloseIdleConnections() {
+	httpTransport.CloseIdleConnections()
+}
 
 func newHTTPClient() *http.Client {
 	return &http.Client{Timeout: 15 * time.Second, Transport: httpTransport}
@@ -123,6 +132,12 @@ type LoginResponse struct {
 	TOTPEnabled     bool   `json:"totp_enabled"`
 	PushAuthEnabled bool   `json:"push_auth_enabled"`
 	PushRequestID   string `json:"push_request_id"`
+	// PushSetupMessage says why no approval request was sent.
+	PushSetupMessage string `json:"push_setup_message"`
+	// SetupRequired: the sign-in worked, but the account must be set up
+	// (own password and/or 2FA) before anything else is allowed.
+	SetupRequired bool        `json:"setup_required"`
+	Setup         *SetupNeeds `json:"setup,omitempty"`
 }
 
 // ServerInfo is a WireGuard server the user can connect to.
@@ -156,6 +171,9 @@ type SessionResponse struct {
 	Endpoints       []EndpointCandidate `json:"endpoints"`
 	RequireTOTP     bool                `json:"require_totp"`
 	PushAuthEnabled bool                `json:"push_auth_enabled"`
+	// SessionTimeout: seconds without a keepalive after which the server ends
+	// the session. 0 = not said (servers up to 0.7.36).
+	SessionTimeout int `json:"session_timeout"`
 }
 
 // PushAuthResponse is the response from POST /api/v1/auth/push.
@@ -345,6 +363,12 @@ func (c *Client) CreateSessionWithPush(serverID, clientPublicKey, pushAuthID str
 
 func (c *Client) Keepalive(sessionID string) error {
 	return c.postAuth("/sessions/"+sessionID+"/keepalive", nil, nil)
+}
+
+// Logout revokes this token on the server. Older servers answer 404; signing
+// out on this computer doesn't depend on the answer.
+func (c *Client) Logout() error {
+	return c.postAuth("/auth/logout", map[string]bool{"everywhere": false}, nil)
 }
 
 func (c *Client) DeleteSession(sessionID string) error {
@@ -638,7 +662,17 @@ func (c *Client) do(method, path string, headers map[string]string, body any, ou
 // msg is the "error" field of our server's JSON body; it is empty when something
 // else answered, so a proxy's 401 or 403 page can't end a session.
 func classifyHTTPError(status int, msg string, body []byte, authRequest bool) error {
+	if authRequest {
+		if se := setupRequiredErr(status, msg, body); se != nil {
+			if h := setupRequiredHandler; h != nil {
+				h(se)
+			}
+			return se
+		}
+	}
 	switch {
+	case msg != "" && status >= 500:
+		return &UnavailableError{Status: status, Message: msg}
 	case status == 401 && (msg == "device revoked" || msg == "unknown device"):
 		return ErrDeviceRevoked
 	case authRequest && status == 401 && sessionRejected[msg]:

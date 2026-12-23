@@ -127,6 +127,16 @@ class VPNManager {
         return Self.statusString(mgr.connection.status)
     }
 
+    /// Whether any tunnel of this app is up, on its way up, or going down.
+    var anyTunnelActive: Bool {
+        providerManagers.values.contains { mgr in
+            switch mgr.connection.status {
+            case .connected, .connecting, .reasserting, .disconnecting: return true
+            default: return false
+            }
+        }
+    }
+
     /// When the system reports the tunnel came up (drives the session timer).
     func connectedDate(id: String) -> Date? {
         providerManagers[id]?.connection.connectedDate

@@ -63,6 +63,7 @@ private val components = listOf(
     Component("Go", R.string.licenses_detail_go, "BSD-3-Clause", "go"),
     Component("OkHttp and Okio", R.string.licenses_detail_okhttp, "Apache-2.0", "apache-2.0", "Copyright 2019 Square, Inc."),
     Component("Bouncy Castle", R.string.licenses_detail_bouncycastle, "MIT", "bouncycastle"),
+    Component("ZXing", R.string.licenses_detail_zxing, "Apache-2.0", "apache-2.0", "Copyright ZXing authors."),
     Component(
         "Kotlin and kotlinx.coroutines", R.string.licenses_detail_kotlin, "Apache-2.0", "apache-2.0",
         "Copyright 2000-2025 JetBrains s.r.o. and Kotlin Programming Language contributors.",

@@ -3,6 +3,7 @@
 package daemon
 
 import (
+	"bytes"
 	_ "embed"
 	"os"
 	"path/filepath"
@@ -36,10 +37,14 @@ func extractWintun() error {
 	}
 	dllPath := filepath.Join(filepath.Dir(exe), "wintun.dll")
 
-	// Skip if already present and non-empty
-	if info, err := os.Stat(dllPath); err == nil && info.Size() > 0 {
+	return writeWintun(dllPath)
+}
+
+// writeWintun makes dllPath the DLL built into this binary. This service loads
+// it with system rights, so a different file there is replaced, not used.
+func writeWintun(dllPath string) error {
+	if have, err := os.ReadFile(dllPath); err == nil && bytes.Equal(have, wintunDLL) {
 		return nil
 	}
-
 	return os.WriteFile(dllPath, wintunDLL, 0644)
 }

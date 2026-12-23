@@ -8,6 +8,7 @@ import com.proitservices.proidentity.access.R
 import com.proitservices.proidentity.access.bridge.AppSettings
 import com.proitservices.proidentity.access.bridge.DeviceCrypto
 import com.proitservices.proidentity.access.bridge.ManagedClient
+import com.proitservices.proidentity.access.bridge.SetupNeeds
 import com.proitservices.proidentity.access.bridge.defaultDeviceName
 import com.proitservices.proidentity.access.bridge.userMessage
 import kotlinx.coroutines.Dispatchers
@@ -24,7 +25,10 @@ import kotlinx.coroutines.launch
 
 enum class SetupStep { MODE, SERVER, REGISTER, LOGIN, DONE }
 
-enum class StartRoute { ONBOARDING, SIGN_IN, HOME }
+enum class StartRoute { ONBOARDING, SIGN_IN, ACCOUNT_SETUP, HOME }
+
+/** What the setup wizard starts from after a sign-in that needs it. */
+class AccountSetupStart(val needs: SetupNeeds, val signInPassword: String)
 
 data class SetupUiState(
     val step: SetupStep = SetupStep.MODE,
@@ -55,6 +59,13 @@ class SetupViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _setupComplete = MutableSharedFlow<Unit>()
     val setupComplete = _setupComplete.asSharedFlow()
+
+    /**
+     * Signed in, but the server requires the account to finish setting up first.
+     * Carries the password typed at sign-in, for the wizard's password step only.
+     */
+    private val _accountSetupRequired = MutableSharedFlow<AccountSetupStart>()
+    val accountSetupRequired = _accountSetupRequired.asSharedFlow()
 
     private var pushPollJob: Job? = null
 
@@ -264,6 +275,14 @@ class SetupViewModel(application: Application) : AndroidViewModel(application) {
         settings.totpEnabled = resp.totpEnabled
         settings.setupDone = true
         try { settings.allowPersonalImport = buildClient().getInfo().allowPersonalImport } catch (_: Exception) {}
+        val setup = resp.setup
+        if (setup != null) {
+            val password = _uiState.value.password
+            // The wizard holds it from here on, and only until the password step.
+            _uiState.update { it.copy(isLoading = false, pushStatus = "idle", password = "", totpCode = "") }
+            viewModelScope.launch { _accountSetupRequired.emit(AccountSetupStart(setup, password)) }
+            return
+        }
         _uiState.update { it.copy(isLoading = false, pushStatus = "idle") }
         viewModelScope.launch { _setupComplete.emit(Unit) }
     }

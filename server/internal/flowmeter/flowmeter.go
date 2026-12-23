@@ -19,10 +19,10 @@ import (
 
 // flowKey uniquely identifies a flow we're tracking byte counts for.
 type flowKey struct {
-	src, dst   netip.Addr
-	sport      uint16
-	dport      uint16
-	proto      uint8
+	src, dst netip.Addr
+	sport    uint16
+	dport    uint16
+	proto    uint8
 }
 
 type counters struct {
@@ -90,7 +90,7 @@ type sessionRow struct {
 
 // resourceMatcher matches a destination IP to a resource row.
 type resourceMatcher struct {
-	hosts    map[netip.Addr]string             // exact host -> resource id
+	hosts    map[netip.Addr]string // exact host -> resource id
 	networks []struct {
 		prefix netip.Prefix
 		id     string
@@ -147,13 +147,31 @@ func itoa(n int) string {
 	return string(digits)
 }
 
+// rowKey is what one row of a sampling window stands for. The source port isn't
+// part of it: a program that keeps opening connections must not fill the table.
+type rowKey struct {
+	userID, serverID, resourceID string
+	dst                          netip.Addr
+	dport                        uint16
+	proto                        string
+}
+
+type trafficRow struct {
+	src netip.Addr
+	counters
+}
+
 func (m *Meter) sample(conn *conntrack.Conn) {
 	flows, err := conn.Dump(nil)
 	if err != nil {
 		log.Printf("flowmeter: conntrack dump: %v", err)
 		return
 	}
+	m.record(flows)
+}
 
+// record writes what the open connections transferred since the last call.
+func (m *Meter) record(flows []conntrack.Flow) {
 	// Snapshot lookup tables once per sample.
 	var sessions []sessionRow
 	if err := m.db.Select(&sessions, "SELECT user_id, assigned_ip, server_id FROM sessions"); err != nil {
@@ -185,13 +203,7 @@ func (m *Meter) sample(conn *conntrack.Conn) {
 	curr := map[flowKey]counters{}
 	m.mu.Unlock()
 
-	type insertRow struct {
-		key      flowKey
-		delta    counters
-		userRow  sessionRow
-		resID    string
-	}
-	rows := []insertRow{}
+	rows := map[rowKey]*trafficRow{}
 
 	for _, f := range flows {
 		// We only care about flows whose orig source matches a VPN client.
@@ -232,12 +244,25 @@ func (m *Meter) sample(conn *conntrack.Conn) {
 		if d.bytesTX == 0 && d.bytesRX == 0 && d.pktsTX == 0 && d.pktsRX == 0 {
 			continue // no traffic this window
 		}
-		rows = append(rows, insertRow{
-			key:     k,
-			delta:   d,
-			userRow: sess,
-			resID:   matcher.match(dst),
-		})
+		rk := rowKey{
+			userID:     sess.UserID,
+			resourceID: matcher.match(dst),
+			dst:        dst,
+			dport:      k.dport,
+			proto:      protoName(k.proto),
+		}
+		if sess.ServerID != nil {
+			rk.serverID = *sess.ServerID
+		}
+		row := rows[rk]
+		if row == nil {
+			row = &trafficRow{src: src}
+			rows[rk] = row
+		}
+		row.bytesTX += d.bytesTX
+		row.bytesRX += d.bytesRX
+		row.pktsTX += d.pktsTX
+		row.pktsRX += d.pktsRX
 	}
 
 	m.mu.Lock()
@@ -258,20 +283,20 @@ func (m *Meter) sample(conn *conntrack.Conn) {
 		(ts, user_id, server_id, resource_id, src_ip, dst_ip, dst_port, proto,
 		 bytes_tx, bytes_rx, pkts_tx, pkts_rx)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-	for _, r := range rows {
+	for k, r := range rows {
 		var resArg, srvArg, portArg any
-		if r.resID != "" {
-			resArg = r.resID
+		if k.resourceID != "" {
+			resArg = k.resourceID
 		}
-		if r.userRow.ServerID != nil {
-			srvArg = *r.userRow.ServerID
+		if k.serverID != "" {
+			srvArg = k.serverID
 		}
-		if r.key.dport != 0 {
-			portArg = int(r.key.dport)
+		if k.dport != 0 {
+			portArg = int(k.dport)
 		}
-		if _, err := tx.Exec(stmt, now, r.userRow.UserID, srvArg, resArg,
-			r.key.src.String(), r.key.dst.String(), portArg, protoName(r.key.proto),
-			r.delta.bytesTX, r.delta.bytesRX, r.delta.pktsTX, r.delta.pktsRX,
+		if _, err := tx.Exec(stmt, now, k.userID, srvArg, resArg,
+			r.src.String(), k.dst.String(), portArg, k.proto,
+			r.bytesTX, r.bytesRX, r.pktsTX, r.pktsRX,
 		); err != nil {
 			log.Printf("flowmeter: insert: %v", err)
 		}

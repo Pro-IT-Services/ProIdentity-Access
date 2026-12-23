@@ -3,10 +3,12 @@ set -eu
 
 usage() {
   cat >&2 <<'EOF'
-Usage: install-release.sh OWNER/REPO VERSION
+Usage: install-release.sh OWNER/REPO [VERSION]
+
+Installs the newest release, or VERSION when it is given.
 
 Example:
-  sudo ./server/install-release.sh Pro-IT-Services/ProIdentity-Access 0.5.21
+  sudo ./server/install-release.sh Pro-IT-Services/ProIdentity-Access
 
 Environment:
   PROIDENTITY_INSTALL_DIR   default: /opt/proidentity
@@ -29,22 +31,18 @@ if [ "$(id -u)" -ne 0 ]; then
   exit 1
 fi
 
-if [ "$#" -lt 2 ]; then
+if [ "$#" -lt 1 ]; then
   usage
   exit 1
 fi
 
 repo="$1"
-version="$2"
+version="${2:-}"
 target_os="${PROIDENTITY_SERVER_OS:-linux}"
 target_arch="${PROIDENTITY_SERVER_ARCH:-amd64}"
 install_dir="${PROIDENTITY_INSTALL_DIR:-/opt/proidentity}"
 config_dir="${PROIDENTITY_CONFIG_DIR:-/etc/proidentity}"
 service_name="${PROIDENTITY_SERVICE_NAME:-proidentity}"
-
-asset="ProIdentity-Access-Server-$version-$target_os-$target_arch.tar.gz"
-sums="ProIdentity-Access-$version-SHA256SUMS.txt"
-base_url="https://github.com/$repo/releases/download/v$version"
 
 require_cmd() {
   if ! command -v "$1" >/dev/null 2>&1; then
@@ -74,6 +72,21 @@ require_cmd curl
 require_cmd sha256sum
 require_cmd tar
 require_cmd systemctl
+
+if [ -z "$version" ]; then
+  latest_tag="$(curl -fsSL "https://api.github.com/repos/$repo/releases/latest" |
+    sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+  version="${latest_tag#v}"
+  if [ -z "$version" ]; then
+    echo "ERROR: could not find the newest release of $repo. Try again later, or give a version." >&2
+    exit 1
+  fi
+fi
+echo "Installing version $version"
+
+asset="ProIdentity-Access-Server-$version-$target_os-$target_arch.tar.gz"
+sums="ProIdentity-Access-$version-SHA256SUMS.txt"
+base_url="https://github.com/$repo/releases/download/v$version"
 
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
@@ -146,7 +159,7 @@ if [ ! -f "$config_dir/proidentity.env" ]; then
 PROIDENTITY_JWT_SECRET=$jwt_secret
 PROIDENTITY_DATABASE_DSN=$db_dsn
 PROIDENTITY_TRUSTED_PROXIES=${PROIDENTITY_TRUSTED_PROXIES:-}
-PROIDENTITY_TRUST_LOOPBACK_PROXY=${PROIDENTITY_TRUST_LOOPBACK_PROXY:-}
+PROIDENTITY_TRUST_LOOPBACK_PROXY=${PROIDENTITY_TRUST_LOOPBACK_PROXY:-1}
 PROIDENTITY_DISABLE_X_FORWARDED_FOR=${PROIDENTITY_DISABLE_X_FORWARDED_FOR:-}
 PROIDENTITY_TRUST_FORWARDED_HEADER=${PROIDENTITY_TRUST_FORWARDED_HEADER:-}
 WG_ADMIN_USER=admin

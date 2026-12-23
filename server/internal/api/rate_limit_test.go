@@ -43,7 +43,7 @@ func TestLockoutKeysCannotCollide(t *testing.T) {
 		t.Fatal("sign-in key collides with a second-factor key")
 	}
 	for i := 0; i < loginLockThreshold; i++ {
-		recordLoginFailure(secondFactorKey(victim))
+		reserveLoginAttempt(secondFactorKey(victim))
 	}
 	t.Cleanup(func() { clearLoginFailures(secondFactorKey(victim)) })
 	clearLoginFailures(signInKey("2fa:" + victim))

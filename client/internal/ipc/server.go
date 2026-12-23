@@ -9,6 +9,24 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"time"
+)
+
+const (
+	// maxMessage is the longest request line.
+	maxMessage = 1 << 20
+	// maxUserConns is how many connections one user may have. The app uses one.
+	maxUserConns = 16
+)
+
+// Variables for tests.
+var (
+	listen = Listen
+	// Another program can hold the service's address, by accident or on purpose,
+	// so Start keeps trying for a while.
+	listenFor     = 5 * time.Minute
+	listenRetry   = 2 * time.Second
+	peerPrincipal = PeerPrincipal
 )
 
 // Handler is implemented by the daemon to handle RPC calls.
@@ -38,13 +56,17 @@ type UpdateHandler interface {
 
 // Server listens on the IPC socket and dispatches RPC calls to a Handler.
 type Server struct {
-	handler  Handler
-	updater  UpdateHandler
-	listener net.Listener
-	token    string // optional legacy session auth token
+	handler Handler
+	updater UpdateHandler
+	token   string // optional legacy session auth token
 
-	mu      sync.RWMutex
-	clients map[net.Conn]Principal
+	mu       sync.RWMutex
+	listener net.Listener
+	clients  map[*client]bool
+	conns    map[string]int // open connections by user ID, also ones that said nothing yet
+
+	stopped  chan struct{}
+	stopOnce sync.Once
 }
 
 // NewServer creates a new IPC server backed by the given handler.
@@ -52,7 +74,9 @@ func NewServer(h Handler, token string) *Server {
 	return &Server{
 		handler: h,
 		token:   token,
-		clients: make(map[net.Conn]Principal),
+		clients: make(map[*client]bool),
+		conns:   make(map[string]int),
+		stopped: make(chan struct{}),
 	}
 }
 
@@ -65,7 +89,8 @@ func (s *Server) ConnectedPrincipals() []Principal {
 	defer s.mu.RUnlock()
 	seen := map[string]bool{}
 	var out []Principal
-	for _, p := range s.clients {
+	for c := range s.clients {
+		p := c.principal
 		if p.Valid() && !seen[p.UserID] {
 			seen[p.UserID] = true
 			out = append(out, p)
@@ -74,27 +99,63 @@ func (s *Server) ConnectedPrincipals() []Principal {
 	return out
 }
 
-// Start begins listening and serving connections.
+// Start begins listening and serving connections. It waits while the address is
+// taken, for a few minutes, and returns net.ErrClosed if Stop ends that.
 func (s *Server) Start() error {
-	l, err := Listen()
+	l, err := s.openListener()
 	if err != nil {
 		return fmt.Errorf("ipc listen: %w", err)
 	}
+	s.mu.Lock()
 	s.listener = l
+	s.mu.Unlock()
+	select {
+	case <-s.stopped: // while it was opening
+		l.Close()
+		return fmt.Errorf("ipc listen: %w", net.ErrClosed)
+	default:
+	}
 	log.Printf("IPC server listening on %s", SocketPath())
-	go s.acceptLoop()
+	go s.acceptLoop(l)
 	return nil
+}
+
+func (s *Server) openListener() (net.Listener, error) {
+	giveUp := time.Now().Add(listenFor)
+	for try := 1; ; try++ {
+		l, err := listen()
+		if err == nil {
+			return l, nil
+		}
+		if time.Now().After(giveUp) {
+			return nil, err
+		}
+		if try == 1 {
+			log.Printf("ipc: can't open %s, another program may be using it. Trying again for %s: %v", SocketPath(), listenFor, err)
+		}
+		select {
+		case <-s.stopped:
+			return nil, net.ErrClosed
+		case <-time.After(listenRetry):
+		}
+	}
 }
 
 // Stop closes the listener and all active connections.
 func (s *Server) Stop() {
-	if s.listener != nil {
-		s.listener.Close()
-	}
+	s.stopOnce.Do(func() { close(s.stopped) })
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	l := s.listener
+	clients := make([]*client, 0, len(s.clients))
 	for c := range s.clients {
-		c.Close()
+		clients = append(clients, c)
+	}
+	s.mu.Unlock()
+	if l != nil {
+		l.Close()
+	}
+	for _, c := range clients {
+		c.close()
 	}
 }
 
@@ -108,17 +169,16 @@ func (s *Server) Broadcast(evt Event) {
 
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	for c, principal := range s.clients {
-		if !eventVisibleToPrincipal(evt, principal) {
-			continue
+	for c := range s.clients {
+		if eventVisibleToPrincipal(evt, c.principal) {
+			c.send(data)
 		}
-		_, _ = c.Write(data)
 	}
 }
 
-func (s *Server) acceptLoop() {
+func (s *Server) acceptLoop(l net.Listener) {
 	for {
-		conn, err := s.listener.Accept()
+		conn, err := l.Accept()
 		if err != nil {
 			return // listener closed
 		}
@@ -126,23 +186,49 @@ func (s *Server) acceptLoop() {
 	}
 }
 
-func (s *Server) serveConn(conn net.Conn) {
-	defer func() {
-		conn.Close()
-		s.mu.Lock()
-		delete(s.clients, conn)
-		s.mu.Unlock()
-	}()
+// admit counts a new connection of userID, unless there are too many already.
+func (s *Server) admit(userID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.conns[userID] >= maxUserConns {
+		return false
+	}
+	s.conns[userID]++
+	return true
+}
 
-	principal, err := PeerPrincipal(conn)
+func (s *Server) release(c *client) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.clients, c)
+	if id := c.principal.UserID; s.conns[id] > 1 {
+		s.conns[id]--
+	} else {
+		delete(s.conns, id)
+	}
+}
+
+func (s *Server) serveConn(conn net.Conn) {
+	defer conn.Close()
+
+	principal, err := peerPrincipal(conn)
 	if err != nil || !principal.Valid() {
 		log.Printf("ipc: rejected connection: unable to identify peer: %v", err)
 		conn.Write([]byte("DENIED\n")) //nolint:errcheck
 		return
 	}
+	if !s.admit(principal.UserID) {
+		log.Printf("ipc: rejected connection: %s already has %d", principal.Username, maxUserConns)
+		conn.Write([]byte("DENIED\n")) //nolint:errcheck
+		return
+	}
+	c := newClient(conn, principal)
+	defer s.release(c)
+	defer c.close()
 
+	// Small until a longer request arrives: anyone can open a connection.
 	scanner := bufio.NewScanner(conn)
-	scanner.Buffer(make([]byte, 1<<20), 1<<20)
+	scanner.Buffer(make([]byte, 0, 4<<10), maxMessage)
 
 	firstLine := true
 	registered := false
@@ -151,7 +237,7 @@ func (s *Server) serveConn(conn net.Conn) {
 			return
 		}
 		s.mu.Lock()
-		s.clients[conn] = principal
+		s.clients[c] = true
 		s.mu.Unlock()
 		registered = true
 	}
@@ -168,7 +254,7 @@ func (s *Server) serveConn(conn net.Conn) {
 			}
 		}
 		register()
-		writeResponse(conn, s.dispatchLine(line, principal))
+		c.respond(s.dispatchLine(line, principal))
 	}
 }
 
@@ -355,7 +441,7 @@ func (s *Server) dispatch(req Request, principal Principal) Response {
 }
 
 func eventVisibleToPrincipal(evt Event, principal Principal) bool {
-	if !principal.Valid() {
+	if !principal.Valid() || (evt.Only != "" && evt.Only != principal.UserID) {
 		return false
 	}
 	switch evt.Type {
@@ -396,11 +482,10 @@ func errResponse(id, code int, msg string) Response {
 	return Response{Error: &RPCError{Code: code, Message: msg}, ID: id}
 }
 
-func writeResponse(conn net.Conn, resp Response) {
+func (c *client) respond(resp Response) {
 	data, err := json.Marshal(resp)
 	if err != nil {
 		return
 	}
-	data = append(data, '\n')
-	_, _ = conn.Write(data)
+	c.send(append(data, '\n'))
 }

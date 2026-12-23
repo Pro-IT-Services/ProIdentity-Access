@@ -33,12 +33,18 @@ data class Connection(
     /** Live tunnel for this connection, if one exists. */
     val tunnelId: String? = null,
     val error: String? = null,
+    /** A managed server whose own network the device is on: the VPN isn't needed for it. */
+    val onLocalNetwork: Boolean = false,
 ) {
     val isActive get() = status == TunnelStatus.CONNECTED || status == TunnelStatus.CONNECTING
     val canDelete get() = kind != ConnectionKind.Managed
 }
 
-fun buildConnections(managed: ManagedUiState, tunnels: TunnelUiState): List<Connection> {
+fun buildConnections(
+    managed: ManagedUiState,
+    tunnels: TunnelUiState,
+    localServerIds: Set<String> = emptySet(),
+): List<Connection> {
     val rows = mutableListOf<Connection>()
     val tunnelById = tunnels.tunnels.associateBy { it.id }
     val managedTunnelIds = mutableSetOf<String>()
@@ -55,6 +61,7 @@ fun buildConnections(managed: ManagedUiState, tunnels: TunnelUiState): List<Conn
             serverId = ss.server.id,
             tunnelId = ss.tunnelId,
             error = ss.error,
+            onLocalNetwork = ss.server.id in localServerIds,
         )
     }
 

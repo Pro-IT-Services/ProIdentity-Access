@@ -5,6 +5,8 @@ import { useOpenVPNStore, ovpnErrorText } from '../stores/useOpenVPNStore'
 import { useServerStatusStore } from '../stores/useServerStatusStore'
 import { Trash2, ShieldCheck, Plus, FileKey, Building2 } from 'lucide-react'
 import { ConnRow, RowTag } from './ConnRow'
+import { DashboardDialog } from './dashboard/DashboardDialog'
+import { Button } from './ui/Button'
 import type { Status } from './ui/StatusDot'
 import {
   managedListOpenVPNProfiles,
@@ -13,6 +15,7 @@ import {
   type OpenVPNProfileView, type OpenVPNStatus,
 } from '../wailsbridge'
 import { toast } from './ui/Toast'
+import { errorText } from '../lib/errorText'
 import { fmtDecimal, t } from '../i18n'
 
 const inputCls = 'w-full h-8 rounded-md border border-border bg-background px-2 text-sm'
@@ -73,19 +76,21 @@ export function OpenVPNRow({ profile: p, session: st, formOpen, onToggleForm, on
 }) {
   const reloadSessions = useOpenVPNStore(s => s.load)
   const [busy, setBusy] = useState(false)
+  const [askDelete, setAskDelete] = useState(false)
   const status: Status = st?.status === 'connected' || st?.status === 'connecting' || st?.status === 'error' ? st.status : 'disconnected'
   const live = status === 'connected' || status === 'connecting'
 
   const disconnect = async () => {
     setBusy(true)
     try { await managedDisconnectOpenVPN(sid(p)); await reloadSessions() }
-    catch (e: any) { toast(String(e?.message ?? e), 'warning', 6000) }
+    catch (e: any) { toast(errorText(e), 'warning', 6000) }
     finally { setBusy(false) }
   }
 
   const del = async () => {
-    if (!confirm(t('ovpn.deleteConfirm', { name: p.name }))) return
-    try { await deleteLocalOpenVPNProfile(p.id); onDeleted() } catch { /* ignore */ }
+    setAskDelete(false)
+    try { await deleteLocalOpenVPNProfile(p.id); onDeleted() }
+    catch (e: any) { toast(errorText(e), 'warning', 6000) }
   }
 
   return (
@@ -103,7 +108,7 @@ export function OpenVPNRow({ profile: p, session: st, formOpen, onToggleForm, on
       onDisconnect={disconnect}
       cancelMode={formOpen}
       actions={p.source === 'local' && !live ? (
-        <button onClick={e => { e.stopPropagation(); del() }} aria-label={t('common.delete')} title={t('common.delete')}
+        <button onClick={e => { e.stopPropagation(); setAskDelete(true) }} aria-label={t('common.delete')} title={t('common.delete')}
           className="h-8 w-8 inline-flex items-center justify-center rounded-md text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition-colors">
           <Trash2 className="w-3.5 h-3.5" />
         </button>
@@ -122,6 +127,20 @@ export function OpenVPNRow({ profile: p, session: st, formOpen, onToggleForm, on
       {formOpen && !live && (
         <ConnectForm profile={p} lastError={st?.error_code} onDone={onFormDone} />
       )}
+      {/* The app's own dialog: Wails shows none of the browser's on macOS. */}
+      <DashboardDialog
+        open={askDelete}
+        onClose={() => setAskDelete(false)}
+        title={t('ovpn.deleteConfirm', { name: p.name })}
+        footer={
+          <>
+            <Button variant="ghost" size="sm" autoFocus onClick={() => setAskDelete(false)}>{t('common.cancel')}</Button>
+            <Button variant="destructive" size="sm" onClick={del}>{t('common.delete')}</Button>
+          </>
+        }
+      >
+        <p>{t('ovpn.deleteDesc')}</p>
+      </DashboardDialog>
     </ConnRow>
   )
 }
@@ -197,7 +216,7 @@ function ConnectForm({ profile, lastError, onDone }: { profile: OpenVPNProfileVi
     try {
       await managedConnectOpenVPN(profile.id, profile.source, username, password, totp, customIP, passphrase, remember)
       onDone()
-    } catch (err: any) { setError(String(err?.message ?? err)) }
+    } catch (err: any) { setError(errorText(err)) }
     finally { setBusy(false) }
   }
 
@@ -263,7 +282,7 @@ function ImportForm({ onDone }: { onDone: () => void }) {
     if (!config) { setError(t('ovpn.chooseFile')); return }
     setBusy(true); setError('')
     try { await importOpenVPNProfile(name || t('ovpn.defaultName'), config, requiresTotp); onDone() }
-    catch (err: any) { setError(String(err?.message ?? err)) }
+    catch (err: any) { setError(errorText(err)) }
     finally { setBusy(false) }
   }
 

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"wg-client/internal/secretstore"
@@ -15,6 +16,9 @@ func useTempUserConfig(t *testing.T) string {
 	t.Setenv("APPDATA", dir)
 	t.Setenv("HOME", dir)
 	t.Setenv("XDG_CONFIG_HOME", dir)
+	if runtime.GOOS != "windows" {
+		secretstore.UseMemory() // empty again
+	}
 	return dir
 }
 

@@ -138,6 +138,15 @@ func (a *App) checkServer(ctx context.Context, mc *managed.Client, fails *int) (
 		}
 	}
 
+	// While the account must be set up, everything but the setup calls is
+	// refused; the wizard is open, so don't keep asking.
+	a.mMu.Lock()
+	setupPending := a.mSetupPending
+	a.mMu.Unlock()
+	if setupPending {
+		return pollEvery, false
+	}
+
 	if err := a.syncServerConfigs(mc); err != nil {
 		if handled := a.handleManagedAuthError(err); handled != nil {
 			return 0, true

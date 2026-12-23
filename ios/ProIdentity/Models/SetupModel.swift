@@ -30,6 +30,9 @@ final class SetupModel {
     @ObservationIgnored var onComplete: (() -> Void)?
     /// The server no longer knows this device — the app must be set up again.
     @ObservationIgnored var onRevoked: (() -> Void)?
+    /// Signed in, but the server requires the account to be set up first
+    /// (own password, 2FA). Gets what's needed and the password typed here.
+    @ObservationIgnored var onSetupRequired: ((AccountSetup, String) -> Void)?
     @ObservationIgnored private var pushTask: Task<Void, Never>?
 
     init(reauth: Bool = false) {
@@ -265,9 +268,14 @@ final class SetupModel {
         s.totpEnabled = resp["totp_enabled"] as? Bool ?? false
         s.setupDone = true
         s.allowPersonalImport = true // refreshed from the server on the first poll
+        let typedPassword = password
         password = ""
         code = ""
         pushTask?.cancel()
+        if resp["setup_required"] as? Bool == true, let onSetupRequired {
+            onSetupRequired(AccountSetup(resp["setup"] as? [String: Any]), typedPassword)
+            return
+        }
         onComplete?()
     }
 

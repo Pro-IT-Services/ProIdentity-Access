@@ -13,6 +13,11 @@ import org.json.JSONObject
 import java.io.IOException
 import java.net.URI
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 
 data class RegisterResponse(val deviceId: String, val serverPublicKey: String)
 data class LoginResponse(
@@ -25,8 +30,87 @@ data class LoginResponse(
     val pushAuthEnabled: Boolean = false,
     val pushRequestId: String = "",
     /** Set when the person's ProIdentity account was just created and no push could be sent. */
-    val pushSetupMessage: String = ""
+    val pushSetupMessage: String = "",
+    /** The server requires 2FA and this account isn't set up yet: the token only reaches the setup routes. */
+    val setup: SetupNeeds? = null,
 )
+
+/**
+ * What an account still has to do before the server lets it do anything else
+ * (servers that require 2FA). [method] is "totp" (any authenticator app) or
+ * "proidentity" (the authenticator in the ProIdentity app).
+ */
+data class SetupNeeds(val password: Boolean, val twoFactor: Boolean, val method: String = METHOD_TOTP) {
+    val pending: Boolean get() = password || twoFactor
+
+    companion object {
+        const val METHOD_TOTP = "totp"
+        const val METHOD_PROIDENTITY = "proidentity"
+
+        fun from(obj: JSONObject?): SetupNeeds? = obj?.let {
+            SetupNeeds(
+                password = it.optBoolean("password", false),
+                twoFactor = it.optBoolean("two_factor", false),
+                method = it.optString("method", "").ifEmpty { METHOD_TOTP },
+            )
+        }
+    }
+}
+
+/** GET /auth/setup. [email] is the work email ProIdentity knows the person by. */
+data class SetupStatus(val required: Boolean, val needs: SetupNeeds, val email: String)
+data class TotpSetup(val secret: String, val uri: String)
+data class ProIdentityEnrollment(
+    val email: String,
+    /** ProIdentity created the account just now: the person sets up the app with [email] first. */
+    val accountCreated: Boolean,
+    val otpauthUrl: String,
+    /** The PNG of the enrolment QR code, or null when the server sent none we can read. */
+    val qrPng: ByteArray?,
+)
+
+/**
+ * The server refused the request because the account must finish setting up
+ * first. Not a sign-out: the app opens the setup wizard instead.
+ */
+class SetupRequiredException(val needs: SetupNeeds, message: String) : Exception(message)
+
+/**
+ * Raised by every [ManagedClient] call the server refuses with
+ * `403 {"code":"setup_required"}`, whichever screen made it, so the app can open
+ * the setup wizard from one place. Replays the last one so a screen that starts
+ * listening late still sees it; the listener clears it once handled.
+ */
+object AccountSetupSignal {
+    private val _events = MutableSharedFlow<SetupNeeds>(replay = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+    val events: SharedFlow<SetupNeeds> = _events.asSharedFlow()
+
+    fun raise(needs: SetupNeeds) { _events.tryEmit(needs) }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun handled() = _events.resetReplayCache()
+}
+
+/**
+ * The setup an error response asks for: only our server's own
+ * `403 {"code":"setup_required"}` qualifies, never a proxy's 403 page.
+ */
+internal fun setupRequiredFrom(status: Int, body: String): SetupNeeds? {
+    if (status != 403) return null
+    val obj = try { JSONObject(body) } catch (_: Exception) { return null }
+    if (obj.optString("code", "") != "setup_required") return null
+    return SetupNeeds.from(obj.optJSONObject("setup")) ?: SetupNeeds(password = false, twoFactor = true)
+}
+
+/** The PNG in a `data:image/png;base64,...` URL, or null when it isn't one. */
+internal fun decodePngDataUrl(url: String): ByteArray? {
+    val prefix = "data:image/png;base64,"
+    if (!url.startsWith(prefix, ignoreCase = true)) return null
+    return try {
+        java.util.Base64.getMimeDecoder().decode(url.substring(prefix.length))
+            .takeIf { it.size > 8 && it[1] == 'P'.code.toByte() && it[2] == 'N'.code.toByte() && it[3] == 'G'.code.toByte() }
+    } catch (_: IllegalArgumentException) { null }
+}
 /** allowPersonalImport defaults to true: servers that predate it allow imports. */
 data class InfoResponse(val vpnName: String, val allowPersonalImport: Boolean = true)
 data class ServerInfo(
@@ -205,7 +289,12 @@ class ManagedClient(
         throw ServerUnavailableException(host, cause = e)
     }
 
-    private fun execute(request: Request): String {
+    /**
+     * [keepServerMessage]: a 502 that carries our server's own message (an
+     * upstream service such as ProIdentity failed) is shown as that message
+     * instead of a generic outage.
+     */
+    private fun execute(request: Request, keepServerMessage: Boolean = false): String {
         val (response, bodyStr) = send(request)
 
         // Encrypted endpoints encrypt their errors too, so decrypt before
@@ -219,6 +308,13 @@ class ManagedClient(
         if (!response.isSuccessful) {
             val errBody = decrypted ?: bodyStr
             val errMsg = try { JSONObject(errBody).optString("error", "") } catch (_: Exception) { "" }
+            setupRequiredFrom(response.code, errBody)?.let { needs ->
+                AccountSetupSignal.raise(needs)
+                throw SetupRequiredException(needs, errMsg)
+            }
+            if (keepServerMessage && response.code == 502 && errMsg.isNotEmpty()) {
+                throw ApiException(response.code, errMsg)
+            }
             throw classifyHttpError(response.code, errMsg, token.isNotEmpty(), host)
         }
 
@@ -238,8 +334,8 @@ class ManagedClient(
 
     private fun get(path: String): String = execute(buildRequest(path))
 
-    private fun post(path: String, body: JSONObject): String =
-        execute(buildRequest(path, body, "POST"))
+    private fun post(path: String, body: JSONObject, keepServerMessage: Boolean = false): String =
+        execute(buildRequest(path, body, "POST"), keepServerMessage)
 
     private fun delete(path: String): String =
         execute(buildRequest(path, method = "DELETE"))
@@ -291,9 +387,53 @@ class ManagedClient(
             pushAuthEnabled = resp.optBoolean("push_auth_enabled", false),
             pushRequestId = resp.optString("push_request_id", ""),
             pushSetupMessage = if (resp.optBoolean("push_setup_required", false))
-                resp.optString("push_setup_message", "") else ""
+                resp.optString("push_setup_message", "") else "",
+            setup = if (resp.optBoolean("setup_required", false))
+                (SetupNeeds.from(resp.optJSONObject("setup")) ?: SetupNeeds(password = false, twoFactor = true))
+                    .takeIf { it.pending }
+            else null,
         )
     }
+
+    // --- Account setup (servers that require 2FA) ---
+
+    fun getSetupStatus(): SetupStatus {
+        val resp = JSONObject(get("/auth/setup"))
+        return SetupStatus(
+            required = resp.optBoolean("required", false),
+            needs = SetupNeeds.from(resp)!!,
+            email = resp.optString("email", ""),
+        )
+    }
+
+    /** Sets the person's own password. Returns the new token: the old one stops working. */
+    fun changePassword(currentPassword: String, newPassword: String): String {
+        val body = JSONObject().put("current_password", currentPassword).put("new_password", newPassword)
+        return JSONObject(post("/auth/change-password", body)).getString("token")
+    }
+
+    fun totpSetup(): TotpSetup {
+        val resp = JSONObject(post("/auth/totp/setup", JSONObject()))
+        return TotpSetup(secret = resp.getString("secret"), uri = resp.getString("uri"))
+    }
+
+    /** Turns 2FA on. Returns the new token. */
+    fun totpConfirm(code: String): String =
+        JSONObject(post("/auth/totp/confirm", JSONObject().put("code", code))).getString("token")
+
+    fun proIdentityEnroll(): ProIdentityEnrollment {
+        val resp = JSONObject(post("/auth/proidentity/enroll", JSONObject(), keepServerMessage = true))
+        return ProIdentityEnrollment(
+            email = resp.optString("email", ""),
+            accountCreated = resp.optBoolean("account_created", false),
+            otpauthUrl = resp.optString("otpauth_url", ""),
+            qrPng = decodePngDataUrl(resp.optString("qr_data_url", "")),
+        )
+    }
+
+    /** Turns 2FA on with a code from the ProIdentity app. Returns the new token. */
+    fun proIdentityConfirm(code: String): String =
+        JSONObject(post("/auth/proidentity/confirm", JSONObject().put("code", code), keepServerMessage = true)).getString("token")
 
     fun getInfo(): InfoResponse {
         val resp = JSONObject(get("/info"))
@@ -302,6 +442,19 @@ class ManagedClient(
             allowPersonalImport = resp.optBoolean("allow_personal_import", true),
         )
     }
+
+    /**
+     * The dashboards assigned to the signed-in person, as the decrypted JSON
+     * (the caller caches it as is). Parse it with [parseDashboards].
+     */
+    fun getDashboardsJson(): String = get("/dashboards")
+
+    /**
+     * Which of the person's servers have "Disable VPN on local network" on, as
+     * the decrypted JSON. Parse it with [parseLocalNetwork]. An older server
+     * answers 404 ([ApiException]): none has it on.
+     */
+    fun getLocalNetworkJson(): String = get("/local-network")
 
     fun listServers(): List<ServerInfo> {
         val body = get("/servers")
@@ -344,6 +497,11 @@ class ManagedClient(
             endpoints = parseEndpointCandidates(resp.optJSONArray("endpoints")),
             requireTotp = false
         )
+    }
+
+    /** Revokes this token on the server (older servers answer 404). */
+    fun logout() {
+        post("/auth/logout", JSONObject().put("everywhere", false))
     }
 
     fun keepalive(sessionID: String) {

@@ -54,26 +54,44 @@ func (r *Recorder) Log(e Entry) {
 		   status_code, success, error_message, ip, user_agent, detail)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		uuid.New().String(),
-		nullIfEmpty(e.ActorUserID),
-		nullIfEmpty(e.ActorUsername),
-		e.Method, e.Path,
-		nullIfEmpty(e.Action), nullIfEmpty(e.TargetType), nullIfEmpty(e.TargetID), nullIfEmpty(e.TargetLabel),
-		e.StatusCode, boolToInt(e.Success), nullIfEmpty(e.ErrorMessage),
-		nullIfEmpty(e.IP), nullIfEmpty(truncate(e.UserAgent, 255)),
+		nullIfEmpty(fit(e.ActorUserID, 36)),
+		nullIfEmpty(fit(e.ActorUsername, 64)),
+		fit(e.Method, 8), fit(e.Path, 255),
+		nullIfEmpty(fit(e.Action, 64)), nullIfEmpty(fit(e.TargetType, 32)), nullIfEmpty(fit(e.TargetID, 64)), nullIfEmpty(fit(e.TargetLabel, 128)),
+		e.StatusCode, boolToInt(e.Success), nullIfEmpty(fit(e.ErrorMessage, 255)),
+		nullIfEmpty(fit(e.IP, 45)), nullIfEmpty(fit(e.UserAgent, 255)),
 		detailJSON,
 	)
 	if err != nil {
 		log.Printf("audit: insert failed: %v", err)
+		// An event must never vanish because of what is in it: keep the facts
+		// that can't be the cause, and say a row was lost.
+		if _, err := r.db.Exec(`
+			INSERT INTO audit_logs (id, method, path, action, status_code, success, error_message)
+			VALUES (?, ?, ?, 'audit.write_failed', ?, ?, 'audit row could not be stored in full')`,
+			uuid.New().String(), fit(e.Method, 8), fit(e.Path, 255), e.StatusCode, boolToInt(e.Success),
+		); err != nil {
+			log.Printf("audit: fallback insert failed: %v", err)
+		}
 	}
 }
 
 func nullIfEmpty(s string) any { if s == "" { return nil }; return s }
 func boolToInt(b bool) int     { if b { return 1 }; return 0 }
-func truncate(s string, n int) string {
-	if len(s) <= n {
+
+// fit makes a value storable in a VARCHAR(n) column: invalid UTF-8 or an overlong
+// string would make the insert fail, so an attacker could keep their own failed
+// sign-ins out of the log just by choosing the username.
+func fit(s string, n int) string {
+	s = strings.ToValidUTF8(s, "\uFFFD")
+	if len(s) <= n { // bytes >= characters, so this is the common fast path
 		return s
 	}
-	return s[:n]
+	runes := []rune(s)
+	if len(runes) > n {
+		runes = runes[:n]
+	}
+	return string(runes)
 }
 
 // IPFromRequest extracts the client IP, honoring X-Forwarded-For if present.

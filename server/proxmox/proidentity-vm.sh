@@ -3,7 +3,6 @@ set -Eeuo pipefail
 
 TITLE="ProIdentity Access VM Installer"
 DEFAULT_REPO="Pro-IT-Services/ProIdentity-Access"
-DEFAULT_VERSION="0.7.0"
 DEFAULT_IMAGE_URL="https://cloud.debian.org/images/cloud/trixie/latest/debian-13-generic-amd64.qcow2"
 DEFAULT_SNIPPET_STORAGE="local"
 SNIPPET_STORAGE=""
@@ -280,9 +279,9 @@ run_self_test() {
   ADMIN_PASS="testAdmin123"
   ADMIN_EMAIL="admin@localhost"
   JWT_SECRET="testJwtSecret1234567890"
-  PUBLIC_URL="http://10.10.2.69:8080"
+  PUBLIC_URL="http://192.0.2.10:8080"
   REPO="$DEFAULT_REPO"
-  VERSION="$DEFAULT_VERSION"
+  VERSION="0.0.0"
   SERVER_HOST="0.0.0.0"
   SERVER_PORT="8080"
   TRUST_LOOPBACK_PROXY=""
@@ -310,16 +309,12 @@ run_self_test() {
   echo "Self-test passed: outer script and generated firstboot script syntax look OK."
 }
 
+# Empty when the newest release can't be found: an older one could lack security
+# fixes, so there is no fallback.
 latest_release_version() {
-  local latest=""
-  latest="$(curl -fsSL "https://api.github.com/repos/${DEFAULT_REPO}/releases/latest" 2>>"$LOG_FILE" |
+  curl -fsSL "https://api.github.com/repos/${DEFAULT_REPO}/releases/latest" 2>>"$LOG_FILE" |
     sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"v\{0,1\}\([^"]*\)".*/\1/p' |
-    head -n 1 || true)"
-  if [[ -n "$latest" ]]; then
-    printf "%s" "$latest"
-  else
-    printf "%s" "$DEFAULT_VERSION"
-  fi
+    head -n 1 || true
 }
 
 storage_content_list() {
@@ -444,6 +439,13 @@ write_files:
     content: |
       #!/usr/bin/env bash
       set -Eeuo pipefail
+
+      # cloud-init runs this again when the VM gets another IP, DNS or MAC in
+      # Proxmox. That must not put the first version and its settings back.
+      if [ -e /opt/proidentity/VERSION ]; then
+        echo "ProIdentity Access is already installed (/opt/proidentity/VERSION exists). Nothing was changed."
+        exit 0
+      fi
 
       DB_NAME=${db_name_q}
       DB_USER=${db_user_q}
@@ -622,6 +624,10 @@ write_files:
         systemctl status proidentity --no-pager
         journalctl -u proidentity -n 100 --no-pager
       SUMMARY
+
+      # The VM is set up. Running again, cloud-init would reset the SSH password
+      # and keys; from here on, network changes are made in the VM itself.
+      touch /etc/cloud/cloud-init.disabled
 runcmd:
   - [bash, -lc, "/root/proidentity-firstboot.sh 2>&1 | tee /root/proidentity-firstboot.log"]
 final_message: "ProIdentity Access VM setup finished. See /root/proidentity-install-summary.txt"
@@ -722,8 +728,8 @@ collect_inputs() {
 
   IP_MODE="$(menu "Guest network mode" "dhcp" "Use DHCP" "static" "Set static IP")"
   if [[ "$IP_MODE" == "static" ]]; then
-    IP_CIDR="$(input "Static IP with CIDR, for example 10.10.2.69/24" "")"
-    GATEWAY="$(input "Gateway, for example 10.10.2.1" "")"
+    IP_CIDR="$(input "Static IP with CIDR, for example 192.168.1.10/24" "")"
+    GATEWAY="$(input "Gateway, for example 192.168.1.1" "")"
     validate_required "Static IP" "$IP_CIDR"
     validate_required "Gateway" "$GATEWAY"
   else
@@ -735,15 +741,20 @@ collect_inputs() {
 
   REPO="$DEFAULT_REPO"
   VERSION="$(latest_release_version)"
+  [[ -n "$VERSION" ]] || die "could not find the newest ProIdentity Access release on GitHub. Check this host's internet connection and run the installer again."
   msg "Using public GitHub repository:\nhttps://github.com/${REPO}\n\nLatest release detected:\nv${VERSION}\n\nNo GitHub username, password, or SSH key is needed."
   SERVER_PORT="$(input "ProIdentity HTTP port" "8080")"
   validate_number "ProIdentity HTTP port" "$SERVER_PORT"
   VERSION="$(input "ProIdentity release version" "$VERSION")"
   IMAGE_URL="$(input "Debian 13 cloud image URL" "$DEFAULT_IMAGE_URL")"
 
-  LISTEN_MODE="$(menu "HTTP listen mode" \
-    "direct" "No Nginx: listen on 0.0.0.0" \
-    "proxy" "Reverse proxy: listen on 127.0.0.1")"
+  LISTEN_MODE="$(menu "How will the server be reached?" \
+    "proxy" "HTTPS through a web proxy in this VM (recommended)" \
+    "direct" "Without encryption, only for a test")"
+  if [[ "$LISTEN_MODE" == "direct" ]] &&
+    ! yesno "WARNING: without HTTPS, everyone on the network between you and this VM can read the admin password and take over the admin panel.\n\nThe desktop and Android apps refuse to connect to such a server.\n\nContinue without encryption?\n\nNo = use a web proxy instead."; then
+    LISTEN_MODE="proxy"
+  fi
   if [[ "$LISTEN_MODE" == "direct" ]]; then
     SERVER_HOST="0.0.0.0"
     TRUST_LOOPBACK_PROXY=""
@@ -751,12 +762,14 @@ collect_inputs() {
     SERVER_HOST="127.0.0.1"
     TRUST_LOOPBACK_PROXY="1"
   fi
-  if [[ "$IP_MODE" == "static" ]]; then
+  if [[ "$LISTEN_MODE" == "proxy" ]]; then
+    DEFAULT_PUBLIC_URL="https://vpn.example.com"
+  elif [[ "$IP_MODE" == "static" ]]; then
     DEFAULT_PUBLIC_URL="http://$(ip_without_cidr "$IP_CIDR"):${SERVER_PORT}"
   else
     DEFAULT_PUBLIC_URL="http://<vm-ip>:${SERVER_PORT}"
   fi
-  PUBLIC_URL="$(input "Public or direct server URL. For direct mode this was generated from the VM IP you entered." "$DEFAULT_PUBLIC_URL")"
+  PUBLIC_URL="$(input "Address people will open. With a web proxy: https:// and your own name." "$DEFAULT_PUBLIC_URL")"
   CORS_EXTRA="$(input "Extra CORS origin. Leave empty if not needed." "")"
 
   DB_NAME="$(input "MariaDB database name. Leave empty for proidentity." "proidentity")"
@@ -858,7 +871,11 @@ main() {
     die "failed to start VM $VMID. Check Proxmox task log and installer log: $LOG_FILE"
   fi
 
-  msg "VM $VMID has been created and started.\n\nFirst boot will install MariaDB, WireGuard tools, ProIdentity Access $VERSION, write all config/env values, and start the service.\n\nGuest setup log:\n/root/proidentity-firstboot.log\n\nSummary file:\n/root/proidentity-install-summary.txt\n\nInitial admin: $ADMIN_USER\nInitial admin password: $ADMIN_PASS\n\nSSH user: $CI_USER\nSSH password: $CI_PASSWORD"
+  local next_step=""
+  if [[ "$SERVER_HOST" == "127.0.0.1" ]]; then
+    next_step="\n\nNext: install Nginx with a certificate in the VM. Until then nobody can open the admin panel. See the README, section Reverse Proxy."
+  fi
+  msg "VM $VMID has been created and started.${next_step}\n\nFirst boot will install MariaDB, WireGuard tools, ProIdentity Access $VERSION, write all config/env values, and start the service.\n\nGuest setup log:\n/root/proidentity-firstboot.log\n\nSummary file:\n/root/proidentity-install-summary.txt\n\nInitial admin: $ADMIN_USER\nInitial admin password: $ADMIN_PASS\n\nSSH user: $CI_USER\nSSH password: $CI_PASSWORD"
 }
 
 if [[ "${1:-}" == "--self-test" ]]; then

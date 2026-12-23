@@ -42,6 +42,16 @@ if (-not $Version) {
     else { throw "Pass -Version; it can't be read from the file name." }
 }
 
+# Installed Windows apps refuse an installer without our company's signature.
+if ([IO.Path]::GetExtension($fileName) -eq ".msi") {
+    $publisher = [regex]::Match((Get-Content "$Root\internal\daemon\authenticode_windows.go" -Raw), 'updatePublisher = "([^"]+)"').Groups[1].Value
+    if (-not $publisher) { throw "updatePublisher not found in authenticode_windows.go" }
+    $sig = Get-AuthenticodeSignature -LiteralPath $File
+    if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -cnotmatch "(^|, )O=$([regex]::Escape($publisher))(,|$)") {
+        throw "Not published: installed apps would refuse $fileName. It needs a valid signature by $publisher (now: $($sig.Status), $(if ($sig.SignerCertificate) { $sig.SignerCertificate.Subject }))."
+    }
+}
+
 $serverRoot = Resolve-Path "$Root\..\server" -ErrorAction SilentlyContinue
 if (-not $serverRoot) { throw "Server repository not found next to the client." }
 $feedDir = Join-Path $serverRoot "internal\api\client_updates\$Platform"

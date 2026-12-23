@@ -6,9 +6,9 @@
     Downloads official, pinned artifacts and stages the files the MSI bundles
     into build\third_party\openvpn-windows\:
 
-      bin\openvpn.exe + DLLs, tapctl.exe      from the OpenVPN 2.7.7 MSI (OpenVPN Inc.)
+      bin\openvpn.exe + DLLs, tapctl.exe      from the OpenVPN 2.7.10 MSI (OpenVPN Inc.)
       ssl\modules\legacy.dll                  (OpenSSL legacy provider, old ciphers)
-      msm\ovpn-dco-amd64.msm                  ovpn-dco-win 2.8.7 driver (DCO, TUN)
+      msm\ovpn-dco-amd64.msm                  ovpn-dco-win 2.8.15 driver (DCO, TUN)
       msm\tap-windows-9.27.0-I0-amd64.msm     tap-windows6 9.27.0 driver (TAP, fallback)
       license.txt                             OpenVPN license (GPLv2 + bundled libraries)
 
@@ -30,12 +30,12 @@ $Out = Join-Path $Root "build\third_party\openvpn-windows"
 $Cache = Join-Path $Root "build\third_party\downloads"
 
 $Artifacts = @(
-    @{ Name = "OpenVPN-2.7.7-I001-amd64.msi"
-       Url = "https://swupdate.openvpn.org/community/releases/OpenVPN-2.7.7-I001-amd64.msi"
-       Sha256 = "9069a48397c4fd4135fb9c9baea4863c74a465651f67e55a423a433e503100bb" },
+    @{ Name = "OpenVPN-2.7.10-I001-amd64.msi"
+       Url = "https://swupdate.openvpn.org/community/releases/OpenVPN-2.7.10-I001-amd64.msi"
+       Sha256 = "77b20c83628280422ca04d8979ff61e5871592283231b258eec63afd1e8f3bc3" },
     @{ Name = "ovpn-dco-amd64.msm"
-       Url = "https://github.com/OpenVPN/ovpn-dco-win/releases/download/2.8.7/ovpn-dco-amd64.msm"
-       Sha256 = "03ec775ea1be356b7ce0a3001b3eff477c21247640db9d0f637e32c3ec96ac3f" },
+       Url = "https://github.com/OpenVPN/ovpn-dco-win/releases/download/2.8.15/ovpn-dco-amd64.msm"
+       Sha256 = "3408012ebeb796901ff23144d79a0fc529464e2f73a3a324ca0bf302c3333b54" },
     @{ Name = "tap-windows-9.27.0-I0-amd64.msm"
        Url = "https://github.com/OpenVPN/tap-windows6/releases/download/9.27.0/tap-windows-9.27.0-I0-amd64.msm"
        Sha256 = "0f52d8e2b22a0b827b0d5f1e23077dc53f2b41b67839737c39503dc20c435063" }
@@ -45,7 +45,10 @@ $BinFiles = @("openvpn.exe", "libcrypto-3-x64.dll", "libssl-3-x64.dll",
               "libpkcs11-helper-1.dll", "vcruntime140.dll", "tapctl.exe")
 
 $stamp = Join-Path $Out ".complete"
-if ((Test-Path $stamp) -and -not $Force) {
+# The stamp names the pinned files it was staged from, so changing a pin
+# restages instead of bundling the old runtime.
+$pins = ($Artifacts | ForEach-Object { $_.Sha256 }) -join ","
+if ((Test-Path $stamp) -and -not $Force -and (Get-Content $stamp -Raw).Trim() -eq $pins) {
     Write-Host "  OpenVPN runtime already staged ($Out)" -ForegroundColor DarkGray
     return
 }
@@ -92,5 +95,5 @@ foreach ($f in $BinFiles) {
     if ($s.Status -ne "Valid") { throw "bin\$f is not validly signed ($($s.Status))." }
 }
 Remove-Item $extract -Recurse -Force
-Set-Content -Path $stamp -Value (Get-Date).ToString("o")
+Set-Content -Path $stamp -Value $pins
 Write-Host "  OpenVPN runtime staged: $Out" -ForegroundColor Green

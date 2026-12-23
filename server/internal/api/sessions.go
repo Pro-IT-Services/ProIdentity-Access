@@ -1,12 +1,16 @@
 package api
 
 import (
+	"database/sql"
 	"encoding/base64"
+	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"proidentity/internal/model"
 	"proidentity/internal/session"
 )
 
@@ -64,19 +68,23 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var totpEnabled bool
-	var totpSecret *string
-	if err := s.db.QueryRow("SELECT totp_enabled, totp_secret FROM users WHERE id=?", claims.UserID).
-		Scan(&totpEnabled, &totpSecret); err != nil {
+	var owner codeOwner
+	if err := s.db.QueryRow("SELECT totp_enabled, id, email, totp_method, totp_secret FROM users WHERE id=?", claims.UserID).
+		Scan(&totpEnabled, &owner.ID, &owner.Email, &owner.Method, &owner.Secret); err != nil {
 		jsonError(w, http.StatusInternalServerError, "user not found")
 		return
 	}
 	if totpEnabled {
 		pushEnabled := s.pushAuthEnabled()
-		// Wrong codes here lock this account's 2FA attempts for a while, so
-		// this endpoint is no side door for guessing codes.
-		if lockedUntil, locked := loginLocked(secondFactorKey(claims.UserID)); locked {
+		key := secondFactorKey(claims.UserID)
+		tooMany := func(lockedUntil time.Time) {
 			w.Header().Set("Retry-After", fmt.Sprintf("%.0f", time.Until(lockedUntil).Seconds()))
 			jsonError(w, http.StatusTooManyRequests, "too many failed attempts")
+		}
+		// Wrong codes here lock this account's 2FA attempts for a while, so
+		// this endpoint is no side door for guessing codes.
+		if lockedUntil, locked := loginLocked(key); locked {
+			tooMany(lockedUntil)
 			return
 		}
 
@@ -85,24 +93,29 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		pc := s.pushAuthClient()
+		if req.PushAuthID != "" && (pc == nil || !pushEnabled) {
+			jsonError(w, http.StatusInternalServerError, "push auth not configured")
+			return
+		}
+		// Counted before the check, so that guesses sent at the same moment
+		// can't all get through, and taken back if it was right.
+		if lockedUntil, ok := reserveLoginAttempt(key); !ok {
+			tooMany(lockedUntil)
+			return
+		}
 		if req.PushAuthID != "" {
-			pc := s.pushAuthClient()
-			if pc == nil || !pushEnabled {
-				jsonError(w, http.StatusInternalServerError, "push auth not configured")
-				return
-			}
 			if err := verifyBoundPushAuth(pc, req.PushAuthID, claims.UserID, "session"); err != nil {
-				recordLoginFailure(secondFactorKey(claims.UserID))
+				s.secondStepFailed(r, claims.UserID, key, "approval request not approved when connecting")
 				jsonError(w, http.StatusUnauthorized, "push auth not approved")
 				return
 			}
-		} else if req.TOTPCode != "" {
-			if !checkTOTP(claims.UserID, "session", totpSecret, req.TOTPCode) {
-				recordLoginFailure(secondFactorKey(claims.UserID))
-				jsonError(w, http.StatusUnauthorized, "invalid 2FA code")
-				return
-			}
+		} else if !s.checkCode(owner, "session", req.TOTPCode) {
+			s.secondStepFailed(r, claims.UserID, key, "wrong 2FA code when connecting")
+			jsonError(w, http.StatusUnauthorized, "invalid 2FA code")
+			return
 		}
+		releaseLoginAttempt(key)
 	}
 
 	meta := session.SessionMetadata{
@@ -112,23 +125,35 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		UserAgent:  r.UserAgent(),
 	}
 	sess, wgConfig, endpoints, err := s.sessions.CreateSession(claims.UserID, req.ServerID, req.ClientPublicKey, meta)
+	if errors.Is(err, session.ErrTooManySessions) {
+		jsonError(w, http.StatusConflict, err.Error())
+		return
+	}
 	if err != nil {
 		jsonError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 
+	jsonOK(w, s.sessionReply(sess, wgConfig, endpoints))
+}
+
+// sessionReply is what the app gets when a session starts.
+func (s *Server) sessionReply(sess *model.Session, wgConfig string, endpoints []session.EndpointCandidate) map[string]any {
 	vpnName := s.sessions.Setting("vpn_name")
 	if vpnName == "" {
 		vpnName = "Managed VPN"
 	}
-	jsonOK(w, map[string]any{
+	return map[string]any{
 		"session_id":  sess.ID,
 		"assigned_ip": sess.AssignedIP,
 		"server_id":   sess.ServerID,
 		"wg_config":   wgConfig,
 		"vpn_name":    vpnName,
 		"endpoints":   endpoints,
-	})
+		// Seconds without a keepalive after which the server ends the session.
+		// Apps up to 0.7.36 ignore it.
+		"session_timeout": s.sessions.SessionTimeout(),
+	}
 }
 
 // POST /api/v1/sessions/{id}/keepalive
@@ -136,23 +161,38 @@ func (s *Server) handleKeepalive(w http.ResponseWriter, r *http.Request) {
 	claims := claimsFrom(r)
 	id := chi.URLParam(r, "id")
 
+	// The apps remove the VPN when they get a 404, so it must mean that the
+	// session is gone, never that the database didn't answer.
+	refuse := func(err error) {
+		if errors.Is(err, sql.ErrNoRows) || errors.Is(err, session.ErrSessionNotFound) {
+			jsonError(w, http.StatusNotFound, "session not found")
+			return
+		}
+		log.Printf("warn: keepalive of session %s: %v", id, err)
+		jsonError(w, http.StatusServiceUnavailable, "the session can't be checked right now")
+	}
+
 	// Verify session belongs to this user
 	sess, err := s.sessions.GetSession(id)
-	if err != nil || sess.UserID != claims.UserID {
-		jsonError(w, http.StatusNotFound, "session not found")
+	if err != nil {
+		refuse(err)
+		return
+	}
+	if sess.UserID != claims.UserID {
+		refuse(session.ErrSessionNotFound)
 		return
 	}
 	// A session whose user lost access to the server ends here at the latest.
 	if ok, err := s.sessions.CheckAccess(sess); err != nil {
-		jsonError(w, http.StatusInternalServerError, "access check failed")
+		refuse(err)
 		return
 	} else if !ok {
-		jsonError(w, http.StatusNotFound, "session not found")
+		refuse(session.ErrSessionNotFound)
 		return
 	}
 
 	if err := s.sessions.Keepalive(id); err != nil {
-		jsonError(w, http.StatusNotFound, "session not found")
+		refuse(err)
 		return
 	}
 
@@ -164,13 +204,23 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 	claims := claimsFrom(r)
 	id := chi.URLParam(r, "id")
 
+	// Already gone is what was asked for. Apps up to 0.7.36 repeat the request
+	// for as long as the answer is an error.
 	sess, err := s.sessions.GetSession(id)
-	if err != nil || (sess.UserID != claims.UserID && !claims.IsAdmin) {
+	if errors.Is(err, sql.ErrNoRows) {
+		jsonOK(w, map[string]bool{"ok": true})
+		return
+	}
+	if err != nil {
+		jsonError(w, http.StatusServiceUnavailable, "could not read the session")
+		return
+	}
+	if sess.UserID != claims.UserID && !claims.IsAdmin {
 		jsonError(w, http.StatusNotFound, "session not found")
 		return
 	}
 
-	if err := s.sessions.Terminate(id); err != nil {
+	if err := s.sessions.Terminate(id); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		jsonError(w, http.StatusInternalServerError, err.Error())
 		return
 	}

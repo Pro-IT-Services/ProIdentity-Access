@@ -27,7 +27,3 @@ clean:
 install-server:
 	install -m 755 $(SERVER) /usr/local/bin/proidentity
 	install -m 640 config.yaml /etc/proidentity/config.yaml
-
-.PHONY: migrate
-migrate:
-	mariadb -u wgmanager -pwgmanager_dev_pass wgmanager < migrations/001_initial.sql

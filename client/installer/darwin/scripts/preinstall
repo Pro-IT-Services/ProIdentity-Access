@@ -24,6 +24,16 @@ if [ -n "$CURRENT_USER" ] && [ "$CURRENT_USER" != "root" ]; then
             launchctl unload "$plist" 2>/dev/null || true
         fi
     done
+
+    # The user may also have opened the app by hand, and then it isn't the agent's.
+    # The new one closes right away while an old one runs, so the old one would stay.
+    APP_RUNS='^/Applications/ProIdentity.*\.app/Contents/MacOS/ProIdentity( Access)?$'
+    pkill -u "$USER_UID" -f "$APP_RUNS" 2>/dev/null || true
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+        pgrep -u "$USER_UID" -f "$APP_RUNS" >/dev/null || break
+        [ "$i" != 6 ] || pkill -9 -u "$USER_UID" -f "$APP_RUNS" 2>/dev/null || true
+        sleep 0.5
+    done
 fi
 
 rm -rf "/Applications/ProIdentity.app"

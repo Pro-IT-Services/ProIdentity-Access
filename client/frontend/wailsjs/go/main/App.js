@@ -14,6 +14,10 @@ export function ConnectTunnel(arg1) {
   return window['go']['main']['App']['ConnectTunnel'](arg1);
 }
 
+export function DashboardOpen(arg1, arg2) {
+  return window['go']['main']['App']['DashboardOpen'](arg1, arg2);
+}
+
 export function DeleteLocalOpenVPNProfile(arg1) {
   return window['go']['main']['App']['DeleteLocalOpenVPNProfile'](arg1);
 }
@@ -102,6 +106,18 @@ export function ManagedDisconnectServer(arg1) {
   return window['go']['main']['App']['ManagedDisconnectServer'](arg1);
 }
 
+export function ManagedFinishAccountSetup() {
+  return window['go']['main']['App']['ManagedFinishAccountSetup']();
+}
+
+export function ManagedGetAccountSetup() {
+  return window['go']['main']['App']['ManagedGetAccountSetup']();
+}
+
+export function ManagedGetDashboards(arg1) {
+  return window['go']['main']['App']['ManagedGetDashboards'](arg1);
+}
+
 export function ManagedGetSettings() {
   return window['go']['main']['App']['ManagedGetSettings']();
 }
@@ -124,6 +140,10 @@ export function ManagedListServers() {
 
 export function ManagedListWireGuardProfiles() {
   return window['go']['main']['App']['ManagedListWireGuardProfiles']();
+}
+
+export function ManagedLocalNetwork(arg1) {
+  return window['go']['main']['App']['ManagedLocalNetwork'](arg1);
 }
 
 export function ManagedLogin(arg1, arg2, arg3) {
@@ -158,8 +178,24 @@ export function ManagedSetMode(arg1) {
   return window['go']['main']['App']['ManagedSetMode'](arg1);
 }
 
-export function PlaceTrayWindow(arg1, arg2) {
-  return window['go']['main']['App']['PlaceTrayWindow'](arg1, arg2);
+export function ManagedSetupBeginTOTP() {
+  return window['go']['main']['App']['ManagedSetupBeginTOTP']();
+}
+
+export function ManagedSetupChangePassword(arg1, arg2) {
+  return window['go']['main']['App']['ManagedSetupChangePassword'](arg1, arg2);
+}
+
+export function ManagedSetupConfirmProIdentity(arg1) {
+  return window['go']['main']['App']['ManagedSetupConfirmProIdentity'](arg1);
+}
+
+export function ManagedSetupConfirmTOTP(arg1) {
+  return window['go']['main']['App']['ManagedSetupConfirmTOTP'](arg1);
+}
+
+export function ManagedSetupEnrollProIdentity() {
+  return window['go']['main']['App']['ManagedSetupEnrollProIdentity']();
 }
 
 export function SetUILanguage(arg1) {

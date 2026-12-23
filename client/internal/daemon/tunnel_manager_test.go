@@ -63,6 +63,37 @@ func TestImportTunnelPersistsEncryptedConfigWhenKeyIsSet(t *testing.T) {
 	}
 }
 
+// Encrypted data starts with random bytes, so one tunnel in 256 starts like JSON.
+func TestEncryptedTunnelThatStartsLikeJSONIsLoaded(t *testing.T) {
+	dir := t.TempDir()
+	key := []byte("0123456789abcdef0123456789abcdef")
+	data := []byte{0}
+	for data[0] != '{' {
+		var err error
+		if data, err = encryptAES256GCM(key, []byte(`{"id":"t1","name":"corp"}`)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	path := filepath.Join(dir, "users", "user-a", "t1.json")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m, err := NewTunnelManager(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	user := ipc.Principal{Platform: "test", UserID: "user-a", Username: "user-a"}
+	if err := m.SetEncryptionKey(user, key); err != nil {
+		t.Fatal(err)
+	}
+	if list, _ := m.ListTunnels(user); len(list) != 1 || list[0].Name != "corp" {
+		t.Fatalf("tunnels: %v", list)
+	}
+}
+
 func TestTunnelOperationsAreIsolatedByOwner(t *testing.T) {
 	dir := t.TempDir()
 	m, err := NewTunnelManager(dir, nil)

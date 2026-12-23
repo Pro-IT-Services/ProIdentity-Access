@@ -1,8 +1,10 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"log"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -56,12 +58,22 @@ func main() {
 	if err != nil {
 		log.Fatalf("init tunnel manager: %v", err)
 	}
+	manager.RemoveStaleOpenVPNFiles()
+	daemon.RemoveStaleDNS()
 
 	// IPC authorization is based on OS peer identity and per-user ownership.
 	// Stale legacy token files are removed so old GUI clients do not depend
 	// on a machine-wide shared secret.
 	ipc.RemoveTokenFile()
 	server = ipc.NewServer(manager, "")
+	daemon.SetOwnerConnected(func(ownerID string) bool {
+		for _, p := range server.ConnectedPrincipals() {
+			if p.UserID == ownerID {
+				return true
+			}
+		}
+		return false
+	})
 
 	// Client updates are downloaded, verified and installed by this service
 	// (LocalSystem / root), so users without admin rights can update.
@@ -72,14 +84,16 @@ func main() {
 	stopUpdates := make(chan struct{})
 
 	runFn := func() error {
-		if err := server.Start(); err != nil {
+		if err := server.Start(); errors.Is(err, net.ErrClosed) {
+			return nil // stopped before it got to listen
+		} else if err != nil {
 			return err
 		}
 		log.Println("Daemon ready")
 		updater.ResumeAfterUpdate()
 		go updater.Run(stopUpdates)
-		// Block until stopped
-		select {}
+		<-stopUpdates // until stopped
+		return nil
 	}
 
 	stopFn := func() {

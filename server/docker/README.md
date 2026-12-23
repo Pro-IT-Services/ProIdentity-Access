@@ -101,7 +101,7 @@ nano .env
 | `PROIDENTITY_HTTP_PORT` | Yes | `8080` | Host HTTP port for reverse proxy. |
 | `PROIDENTITY_WG_UDP_PORTS` | Yes | `51820-51840` | Host UDP range mapped to container `51820-51840/udp`. |
 | `PROIDENTITY_JWT_SECRET` | Yes | generated or placeholder | Long random JWT signing secret. |
-| `PROIDENTITY_TRUSTED_PROXIES` | Recommended | private networks | Reverse proxy IPs/CIDRs allowed to pass client IP headers. |
+| `PROIDENTITY_TRUSTED_PROXIES` | Behind a proxy | empty | Exact address of the reverse proxy, which may pass on client addresses. For a proxy on the Docker host, `up.sh` shows it. Don't enter whole networks: everyone in them could fake their address. |
 | `PROIDENTITY_TRUST_LOOPBACK_PROXY` | Recommended | `1` | Trust proxy headers from same-host reverse proxies. |
 | `PROIDENTITY_DISABLE_X_FORWARDED_FOR` | Optional | empty | Set to `1` to ignore `X-Forwarded-For`. |
 | `PROIDENTITY_TRUST_FORWARDED_HEADER` | Optional | empty | Set to `1` to read the RFC 7239 `Forwarded` header from trusted proxies. Only do this if your proxy overwrites it; nginx passes a client-sent one through unless you add `proxy_set_header Forwarded "";`. |
@@ -148,7 +148,7 @@ server {
         proxy_http_version 1.1;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-For $remote_addr;
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_set_header Forwarded "";
     }
@@ -180,10 +180,17 @@ docker compose restart proidentity
 Back up:
 
 - `.env`
-- Docker volumes `proidentity_db_data` and `proidentity_app_data`
+- Docker volumes `docker_db_data` and `docker_app_data`
 - Database dump from `./backup.sh`
 
-Keep backups encrypted and off the Docker host.
+The dump has the VPN keys and 2FA secrets of all users. `backup.sh` encrypts it
+when you give it a file with your GPG public key, and warns otherwise:
+
+```sh
+PROIDENTITY_BACKUP_GPG_KEY=/root/backup-public.asc ./backup.sh
+```
+
+Keep backups encrypted and off the Docker host, and `.env` apart from the dump.
 
 ## Troubleshooting
 

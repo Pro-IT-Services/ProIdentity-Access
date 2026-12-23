@@ -5,6 +5,7 @@ import { managedPollPushAuth } from '../wailsbridge'
 import { Sheet } from './ui/Sheet'
 import { Button } from './ui/Button'
 import { Input } from './ui/Input'
+import { errorText } from '../lib/errorText'
 import { t } from '../i18n'
 
 interface Props {
@@ -60,7 +61,7 @@ export function LoginSheet({ open, onClose, onLoggedIn }: Props) {
         onLoggedIn?.()
         onClose()
       })
-      .catch(e => { if (!cancelled) setPushError(String(e?.message ?? e)) })
+      .catch(e => { if (!cancelled) setPushError(errorText(e)) })
       .finally(() => { if (!cancelled) setPushLoading(false) })
     return () => { cancelled = true }
   }, [pushStatus, pushRequestId])
@@ -91,6 +92,9 @@ export function LoginSheet({ open, onClose, onLoggedIn }: Props) {
           setPushRequestId(r.pushRequestId)
           setMode('push')
           startPolling(r.pushRequestId)
+        } else if (r.pushMessage) {
+          // No request was sent: say why, next to the code field.
+          setPushError(r.pushMessage)
         }
         return
       }
@@ -122,6 +126,9 @@ export function LoginSheet({ open, onClose, onLoggedIn }: Props) {
       if (r.pushRequestId) {
         setPushRequestId(r.pushRequestId)
         startPolling(r.pushRequestId)
+      } else if (r.pushMessage) {
+        setMode('totp')
+        setPushError(r.pushMessage)
       }
     } catch { /* error in store */ }
   }

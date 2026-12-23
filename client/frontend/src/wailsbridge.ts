@@ -3,7 +3,8 @@
  * In dev mode (browser without Wails), all calls return mock data.
  */
 
-import type { TunnelInfo, StatsInfo, ManagedSettings, ManagedLoginResult, ServerInfo } from './types'
+import type { TunnelInfo, StatsInfo, ManagedSettings, ManagedLoginResult, ServerInfo, AccountSetupState, TOTPSetupInfo, ProIdentityEnrollment, DashboardsResult, DashboardOpenResult, LocalNetworkResult } from './types'
+import { errorText } from './lib/errorText'
 
 // Check if we're running inside Wails
 const isWails = (): boolean =>
@@ -22,17 +23,6 @@ export async function systemLanguage(): Promise<string> {
     return await (await App()).SystemLanguage()
   } catch {
     return ''
-  }
-}
-
-/** Place the tray popover in the primary screen's work area (Windows). False = not handled. */
-export async function placeTrayWindow(width: number, height: number): Promise<boolean> {
-  if (!isWails()) return false
-  try {
-    const app = await App() as { PlaceTrayWindow?: (w: number, h: number) => Promise<boolean> }
-    return (await app.PlaceTrayWindow?.(width, height)) ?? false
-  } catch {
-    return false
   }
 }
 
@@ -121,7 +111,7 @@ export async function getStats(id: string): Promise<StatsInfo> {
 // --- Managed mode API ---
 
 export async function managedGetSettings(): Promise<ManagedSettings> {
-  if (!isWails()) return { server_url: '', username: '', is_admin: false, logged_in: false, vpn_name: '', totp_enabled: false }
+  if (!isWails()) return { ...MOCK_MANAGED_SETTINGS } // a mock sign-in sticks
   return await (await App()).ManagedGetSettings() as ManagedSettings
 }
 
@@ -151,6 +141,41 @@ export async function managedLogout(): Promise<void> {
     return
   }
   await (await App()).ManagedLogout()
+}
+
+// --- Account setup (servers that require 2FA) ---
+
+/** True when err says the account must be set up first (Go: managed.SetupRequiredError). */
+export function isSetupRequiredError(err: unknown): boolean {
+  return errorText(err).includes('setup_required')
+}
+
+export async function managedGetAccountSetup(): Promise<AccountSetupState> {
+  return await (await App()).ManagedGetAccountSetup() as AccountSetupState
+}
+
+export async function managedSetupChangePassword(currentPassword: string, newPassword: string): Promise<void> {
+  await (await App()).ManagedSetupChangePassword(currentPassword, newPassword)
+}
+
+export async function managedSetupBeginTOTP(): Promise<TOTPSetupInfo> {
+  return await (await App()).ManagedSetupBeginTOTP() as TOTPSetupInfo
+}
+
+export async function managedSetupConfirmTOTP(code: string): Promise<void> {
+  await (await App()).ManagedSetupConfirmTOTP(code)
+}
+
+export async function managedSetupEnrollProIdentity(): Promise<ProIdentityEnrollment> {
+  return await (await App()).ManagedSetupEnrollProIdentity() as ProIdentityEnrollment
+}
+
+export async function managedSetupConfirmProIdentity(code: string): Promise<void> {
+  await (await App()).ManagedSetupConfirmProIdentity(code)
+}
+
+export async function managedFinishAccountSetup(): Promise<void> {
+  await (await App()).ManagedFinishAccountSetup()
 }
 
 export async function managedListServers(): Promise<ServerInfo[]> {
@@ -431,3 +456,88 @@ const MOCK_SERVERS: ServerInfo[] = [
   { id: 'server-1', name: 'EU West', endpoint: 'eu.vpn.example.com', port: 51820, public_key: '', subnet: '10.8.1.0/24' },
   { id: 'server-2', name: 'US East', endpoint: 'us.vpn.example.com', port: 51820, public_key: '', subnet: '10.8.2.0/24' },
 ]
+
+// --- Dashboards ---
+
+/**
+ * The signed-in person's dashboards. Pass the version shown now: when it is
+ * still current the reply says `unchanged` and carries nothing else. When the
+ * server can't be reached the last reply kept on this computer comes back,
+ * marked `stale`.
+ */
+export async function managedGetDashboards(knownVersion: string): Promise<DashboardsResult> {
+  if (!isWails()) {
+    if (knownVersion === MOCK_DASHBOARDS.version) return { ...MOCK_DASHBOARDS, dashboards: null, images: null, servers: null, unchanged: true }
+    return MOCK_DASHBOARDS
+  }
+  return await (await App()).ManagedGetDashboards(knownVersion) as unknown as DashboardsResult
+}
+
+/**
+ * Open a dashboard tile by id (the Go side looks up and re-checks its address).
+ * A launcher not confirmed yet comes back with `needs_confirm` and its exact
+ * target; call again with confirmed = true once the person agreed.
+ */
+export async function dashboardOpen(itemId: string, confirmed: boolean): Promise<DashboardOpenResult> {
+  if (!isWails()) {
+    const launch = itemId === 'mock-files'
+    if (launch && !confirmed && !MOCK_CONFIRMED.has(itemId)) return { opened: false, needs_confirm: true, target: MOCK_SHARE, host: 'files' }
+    if (confirmed) MOCK_CONFIRMED.add(itemId)
+    return { opened: true, needs_confirm: false }
+  }
+  return await (await App()).DashboardOpen(itemId, confirmed) as DashboardOpenResult
+}
+
+const MOCK_CONFIRMED = new Set<string>()
+const MOCK_SHARE = String.raw`\\files\public`
+const MOCK_DASHBOARDS: DashboardsResult = {
+  version: 'mock-1',
+  unchanged: false,
+  stale: false,
+  fetched_at: 0,
+  servers: { 'server-1': 'EU West', 'server-2': 'US East' },
+  images: {},
+  dashboards: [
+    {
+      id: 'd1', name: 'Company', description: 'Everyday tools',
+      items: [
+        { id: 'mock-intranet', kind: 'link', title: 'Intranet', description: 'News, policies and the staff directory', url: 'https://intranet.example.com', icon: 'globe', color: 'blue', needs_vpn: true, server_ids: ['server-1'] },
+        { id: 'mock-mail', kind: 'link', title: 'Mail', url: 'https://mail.example.com', icon: 'mail', color: 'teal', needs_vpn: false },
+        { id: 'mock-files', kind: 'launch', title: 'Shared files', description: 'Public network share', url: MOCK_SHARE, icon: 'folder', color: 'amber', needs_vpn: true, server_ids: ['server-2'] },
+        { id: 'mock-h', kind: 'heading', title: 'Support', needs_vpn: false },
+        { id: 'mock-note', kind: 'text', title: 'Help desk', description: 'Call 1234 or write to help@example.com, weekdays 8:00 to 17:00.', needs_vpn: false },
+        { id: 'mock-help', kind: 'link', title: 'Help desk', url: 'mailto:help@example.com', icon: 'help-circle', needs_vpn: false },
+      ],
+      sections: [
+        { type: 'bundle', id: 'b1', name: 'Finance', items: [
+          { id: 'mock-erp', kind: 'link', title: 'ERP', description: 'Orders and invoices', url: 'https://erp.example.com', icon: 'bar-chart', color: 'violet', needs_vpn: true, server_ids: [] },
+        ] },
+      ],
+    },
+    { id: 'd2', name: 'IT', items: [], sections: [] },
+  ],
+}
+
+// --- Disable VPN on local network ---
+
+/**
+ * Per VPN server, whether this device is on that server's own network. With
+ * fresh = true a result older than 30 s is checked again first (the Go side
+ * waits at most ~3 s; without a result by then no server is local). Never
+ * local while a tunnel of this app is up or connecting.
+ */
+export async function managedLocalNetwork(fresh: boolean): Promise<LocalNetworkResult> {
+  if (!isWails()) {
+    // Dev mock: "EU West" is the office network and "US East" only looks like
+    // it, unless a managed server is connected.
+    const up = MOCK_TUNNELS.some(t => t.id.startsWith('managed-') && t.status !== 'disconnected')
+    if (fresh) await new Promise(r => setTimeout(r, 600))
+    const now = Date.now()
+    const servers = {
+      'server-1': { local: !up, confirmed: !up, checked_at: now },
+      'server-2': { local: !up, confirmed: false, checked_at: now },
+    }
+    return { servers, checked_at: now, paused: up }
+  }
+  return await (await App()).ManagedLocalNetwork(fresh) as unknown as LocalNetworkResult
+}

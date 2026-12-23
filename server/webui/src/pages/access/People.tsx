@@ -1,6 +1,8 @@
+import { useAdminConfirm } from '@/components/AdminConfirm'
 import { useEffect, useMemo, useState } from 'react'
-import { api, type User, type ReachRow, type DenialRow, type ResourceGroup } from '../../api/client'
-import { Plus, Trash2, KeyRound, Pencil, Shield, ShieldOff, Search, ChevronRight, ShieldAlert, Package, Lock, Route } from 'lucide-react'
+import { api, type User, type ReachRow, type DenialRow, type ResourceGroup, type ConfirmAction, type UserPasskey } from '../../api/client'
+import { useAuthStore } from '../../stores/useAuthStore'
+import { Plus, Trash2, KeyRound, Pencil, Shield, ShieldOff, Search, ChevronRight, ShieldAlert, Package, Lock, Route, Fingerprint } from 'lucide-react'
 import { Activity } from '@/components/Activity'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from '@/components/ui/dialog'
 import { Button } from '@/components/ui/button'
@@ -14,6 +16,7 @@ import { Chip } from '@/components/Chip'
 import { Empty } from '@/components/Empty'
 import { ConfirmDelete } from '@/components/ConfirmDelete'
 import { DangerZone, DangerAction } from '@/components/DangerZone'
+import { PasswordInput } from '@/components/PasswordInput'
 
 type Mode = { kind: 'closed' } | { kind: 'create' } | { kind: 'edit'; id: string }
 
@@ -135,6 +138,8 @@ function PersonSheet({
   })
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
+  const { confirm: confirmAdmin, confirmDialog } = useAdminConfirm()
+  const self = useAuthStore(s => s.user)?.id === editing?.id
 
   useEffect(() => {
     if (mode.kind === 'create') {
@@ -159,9 +164,32 @@ function PersonSheet({
       if (isEdit && editing) {
         const patch: any = { email: form.email, first_name: form.first_name, last_name: form.last_name, is_admin: form.is_admin }
         if (form.password) patch.password = form.password
+        // Everything to confirm is asked for at once, as a code or approval
+        // counts only once. The server uses the same rule for the action.
+        const promote = form.is_admin && !editing.is_admin
+        const adminPassword = !!form.password && editing.is_admin
+        const what: string[] = []
+        if (promote) what.push(`Make ${editing.username} a full admin.`)
+        if (adminPassword) what.push(`Set a new password for the full admin ${editing.username}.`)
+        // Sign-in approvals (and ProIdentity 2FA codes) follow the email, so
+        // changing it on an account with 2FA needs the same proof as turning 2FA off.
+        const adminEmail = editing.is_admin && form.email !== editing.email
+        if (adminEmail && !editing.totp_enabled) what.push(`Change the email of the full admin ${editing.username}.`)
+        if (editing.totp_enabled && form.email !== editing.email) {
+          what.push(editing.totp_method === 'proidentity'
+            ? `Change ${editing.username}'s email. Their 2FA is linked to the ProIdentity app by email, so it is turned off and they set it up again at their next sign-in.${self ? '' : ' Their passkeys are removed.'}`
+            : `Change ${editing.username}'s email. Their sign-in approvals go to the ProIdentity account of the new email.`)
+        }
+        if (what.length > 0) {
+          const proof = await confirmAdmin(promote || adminPassword || adminEmail ? 'admin_account' : 'disable_user_2fa', what.join(' '))
+          if (!proof) return
+          Object.assign(patch, proof)
+        }
         await api.updateUser(editing.id, patch)
       } else {
-        await api.createUser({ ...form })
+        const proof = form.is_admin ? await confirmAdmin('admin_account', `Create the full admin ${form.username}.`) : {}
+        if (!proof) return
+        await api.createUser({ ...form, ...proof })
       }
       onSaved()
     } catch (e: any) { setError(e.message ?? 'Failed') }
@@ -195,8 +223,10 @@ function PersonSheet({
                   <Input value={form.last_name} onChange={e => setForm(p => ({ ...p, last_name: e.target.value }))} />
                 </Field>
               </div>
-              <Field label={isEdit ? 'New password (leave blank to keep)' : 'Password'} hint={isEdit ? 'Only set this if you want to reset.' : 'They\'ll use this to sign in.'}>
-                <Input type="password" value={form.password} onChange={e => setForm(p => ({ ...p, password: e.target.value }))} required={!isEdit} />
+              <Field label={isEdit ? 'New password (leave blank to keep)' : 'Password'} hint={!isEdit ? 'They\'ll use this to sign in.'
+                : self ? 'Only set this if you want to reset. You are signed out everywhere.'
+                : 'Only set this if you want to reset. It also removes their passkeys, signs them out everywhere and disconnects their VPN.'}>
+                <PasswordInput value={form.password} onChange={v => setForm(p => ({ ...p, password: v }))} required={!isEdit} />
               </Field>
               <label className="flex items-center gap-2 cursor-pointer">
                 <input type="checkbox" checked={form.is_admin} onChange={e => setForm(p => ({ ...p, is_admin: e.target.checked }))} />
@@ -209,6 +239,7 @@ function PersonSheet({
             <Button type="submit" disabled={busy}>{busy ? 'Saving…' : isEdit ? 'Save' : 'Create User'}</Button>
           </SheetFooter>
         </form>
+        {confirmDialog}
       </SheetContent>
     </Sheet>
   )
@@ -229,10 +260,11 @@ function PersonDrawer({
   const [denials, setDenials] = useState<DenialRow[]>([])
   const [confirm, setConfirm] = useState(false)
   const [showReach, setShowReach] = useState(false)
-  const [showDisable2FA, setShowDisable2FA] = useState(false)
-  const [adminPw, setAdminPw] = useState('')
-  const [disable2FAError, setDisable2FAError] = useState('')
-  const [disable2FALoading, setDisable2FALoading] = useState(false)
+  const { confirm: confirmAdmin, confirmDialog } = useAdminConfirm()
+  const [accountError, setAccountError] = useState('')
+  const self = useAuthStore(s => s.user)?.id === user.id
+  const [passkeys, setPasskeys] = useState<UserPasskey[]>([])
+  const [removing, setRemoving] = useState<UserPasskey | null>(null)
   const [userBundles, setUserBundles] = useState<Record<string, ResourceGroup[]>>({})
   const [serverAllowedBundles, setServerAllowedBundles] = useState<Record<string, ResourceGroup[]>>({})
 
@@ -247,8 +279,22 @@ function PersonDrawer({
     })
     api.userReach(user.id).then(d => setReach(d ?? []))
     api.adminDenials({ user_id: user.id, limit: 20 }).then(d => setDenials(d.items ?? [])).catch(() => {})
+    loadPasskeys()
   }
+  const loadPasskeys = () => { api.adminUserPasskeys(user.id).then(d => setPasskeys(d ?? [])).catch(() => setPasskeys([])) }
   useEffect(load, [user.id])
+
+  // Changes the account, after the admin confirms it when what is given.
+  const change = async (patch: Parameters<typeof api.updateUser>[1], action?: ConfirmAction, what = '') => {
+    setAccountError('')
+    const proof = action ? await confirmAdmin(action, what) : {}
+    if (!proof) return
+    try {
+      await api.updateUser(user.id, { ...patch, ...proof })
+      onChanged()
+      loadPasskeys()
+    } catch (e: any) { setAccountError(e.message || 'Failed') }
+  }
 
   const addServer = async (sid: string) => { await api.adminAddUserServer(user.id, sid); load() }
   const removeServer = async (sid: string) => { await api.adminRemoveUserServer(user.id, sid); load() }
@@ -365,39 +411,47 @@ function PersonDrawer({
             <Section title="Account">
               <div className="grid grid-cols-2 gap-2">
                 <Button variant="ghost" onClick={onEdit}><Pencil className="w-4 h-4" /> Edit profile</Button>
-                <Button variant="ghost" onClick={async () => { await api.updateUser(user.id, { is_active: !user.is_active }); onChanged() }}>
+                <Button variant="ghost" onClick={() => change({ is_active: !user.is_active })}>
                   {user.is_active ? <><ShieldOff className="w-4 h-4" /> Disable</> : <><Shield className="w-4 h-4" /> Enable</>}
                 </Button>
-                <Button variant="ghost" onClick={async () => { await api.updateUser(user.id, { is_admin: !user.is_admin }); onChanged() }}>
+                <Button variant="ghost" onClick={() => user.is_admin
+                  ? change({ is_admin: false })
+                  : change({ is_admin: true }, 'admin_account', `Make ${user.username} a full admin, with access to everything in this panel.`)}>
                   <KeyRound className="w-4 h-4" /> {user.is_admin ? 'Demote to user' : 'Promote to admin'}
                 </Button>
                 {user.totp_enabled && (
-                  <Button variant="ghost" onClick={() => { setShowDisable2FA(true); setAdminPw(''); setDisable2FAError('') }}>
+                  <Button variant="ghost" onClick={() => change({ disable_totp: true }, 'disable_user_2fa',
+                    `Turn off 2FA for ${user.username}. Their sign-ins will need only the password.${self ? '' : ' Their passkeys are removed too, and they are signed out everywhere and disconnected.'}`)}>
                     <Lock className="w-4 h-4" /> Disable 2FA
                   </Button>
                 )}
               </div>
-              {showDisable2FA && (
-                <div className="mt-3 rounded-md border border-warning/30 bg-warning/5 p-3 space-y-2">
-                  <p className="text-sm font-medium">Enter your admin password to disable this user's 2FA</p>
-                  <Input type="password" placeholder="Your password" value={adminPw} onChange={e => setAdminPw(e.target.value)} />
-                  {disable2FAError && <p className="text-xs text-destructive">{disable2FAError}</p>}
-                  <div className="flex gap-2">
-                    <Button size="sm" variant="destructive" disabled={!adminPw || disable2FALoading} onClick={async () => {
-                      setDisable2FALoading(true); setDisable2FAError('')
-                      try {
-                        await api.updateUser(user.id, { disable_totp: true, admin_password: adminPw })
-                        setShowDisable2FA(false); setAdminPw(''); onChanged()
-                      } catch (e: any) { setDisable2FAError(e.message || 'Failed') }
-                      finally { setDisable2FALoading(false) }
-                    }}>
-                      {disable2FALoading ? 'Disabling…' : 'Confirm'}
-                    </Button>
-                    <Button size="sm" variant="ghost" onClick={() => setShowDisable2FA(false)}>Cancel</Button>
-                  </div>
-                </div>
-              )}
+              {accountError && <p className="text-xs text-destructive mt-2">{accountError}</p>}
+              {confirmDialog}
             </Section>
+
+            {passkeys.length > 0 && (
+              <Section title="Passkeys" hint="Sign in without a password or 2FA">
+                <div className="rounded-md border border-border bg-card/60 divide-y divide-border">
+                  {passkeys.map(p => (
+                    <div key={p.id} className="px-3 py-2 flex items-center gap-3">
+                      <Fingerprint className="w-4 h-4 text-muted-foreground shrink-0" />
+                      <div className="flex-1 min-w-0">
+                        <p className="text-sm truncate">{p.name}</p>
+                        <p className="text-[11px] text-muted-foreground">
+                          Added {new Date(p.created_at).toLocaleDateString()}
+                          {p.last_used && ` · last used ${new Date(p.last_used).toLocaleString()}`}
+                        </p>
+                      </div>
+                      {!self && (
+                        <Button variant="ghost" size="sm" onClick={() => setRemoving(p)}><Trash2 className="w-4 h-4" /> Remove</Button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+                {self && <p className="text-[11px] text-muted-foreground mt-2">Remove your own passkeys on your Profile page.</p>}
+              </Section>
+            )}
 
             <DangerZone>
               <DangerAction
@@ -454,6 +508,21 @@ function PersonDrawer({
           </div>
         </DialogContent>
       </Dialog>
+
+      <ConfirmDelete
+        open={removing !== null}
+        onOpenChange={open => { if (!open) setRemoving(null) }}
+        title={`Remove passkey "${removing?.name ?? ''}"`}
+        description={<>{user.username} can't sign in with it any more, and is signed out everywhere.</>}
+        confirmText={user.username}
+        actionLabel="Remove passkey"
+        onConfirm={async () => {
+          setAccountError('')
+          try { if (removing) await api.adminRemoveUserPasskey(user.id, removing.id) }
+          catch (e: any) { setAccountError(e.message || 'Failed') }
+          loadPasskeys()
+        }}
+      />
 
       <ConfirmDelete
         open={confirm}

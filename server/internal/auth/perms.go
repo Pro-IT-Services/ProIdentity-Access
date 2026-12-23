@@ -12,19 +12,20 @@ import (
 type Perm string
 
 const (
-	PermUsersManage     Perm = "users.manage"
-	PermRolesManage     Perm = "roles.manage"
-	PermResourcesManage Perm = "resources.manage"
-	PermServersManage   Perm = "servers.manage"
-	PermOpenVPNManage   Perm = "openvpn.manage"
+	PermUsersManage      Perm = "users.manage"
+	PermRolesManage      Perm = "roles.manage"
+	PermResourcesManage  Perm = "resources.manage"
+	PermServersManage    Perm = "servers.manage"
+	PermOpenVPNManage    Perm = "openvpn.manage"
 	PermWGProfilesManage Perm = "wgprofiles.manage"
-	PermSessionsManage  Perm = "sessions.manage"
-	PermAuditRead       Perm = "audit.read"
-	PermDenialsRead     Perm = "denials.read"
-	PermTrafficRead     Perm = "traffic.read"
-	PermSystemSettings  Perm = "system.settings"
-	PermTopologyRead    Perm = "topology.read"
-	PermDiagnosticsRead Perm = "diagnostics.read"
+	PermSessionsManage   Perm = "sessions.manage"
+	PermAuditRead        Perm = "audit.read"
+	PermDenialsRead      Perm = "denials.read"
+	PermTrafficRead      Perm = "traffic.read"
+	PermSystemSettings   Perm = "system.settings"
+	PermTopologyRead     Perm = "topology.read"
+	PermDiagnosticsRead  Perm = "diagnostics.read"
+	PermDashboardsManage Perm = "dashboards.manage"
 )
 
 // PermDef describes a permission for the UI catalog endpoint.
@@ -38,19 +39,20 @@ type PermDef struct {
 // PermCatalog returns all known permissions in display order.
 func PermCatalog() []PermDef {
 	return []PermDef{
-		{PermUsersManage,     "Manage users",        "Create, edit, disable, delete users; manage their server access.", "Access"},
-		{PermResourcesManage, "Manage resources",    "Create, edit, delete resources and bundles; attach bundles to servers.", "Access"},
-		{PermServersManage,   "Manage servers",      "Create, edit, delete WireGuard servers; manage attachments.", "Access"},
-		{PermOpenVPNManage,   "Manage OpenVPN",      "Upload OpenVPN profiles and assign them to users.", "Access"},
+		{PermUsersManage, "Manage users", "Create, edit, disable, delete users; manage their server access.", "Access"},
+		{PermResourcesManage, "Manage resources", "Create, edit, delete resources and bundles; attach bundles to servers.", "Access"},
+		{PermServersManage, "Manage servers", "Create, edit, delete WireGuard servers; manage attachments.", "Access"},
+		{PermOpenVPNManage, "Manage OpenVPN", "Upload OpenVPN profiles and assign them to users.", "Access"},
 		{PermWGProfilesManage, "Manage WireGuard profiles", "Upload WireGuard profiles, assign or share them, and free profiles in use.", "Access"},
-		{PermSessionsManage,  "Manage sessions",     "View live sessions and terminate them.", "Access"},
-		{PermTopologyRead,    "View topology",       "See the access graph (Topology page).", "Visibility"},
-		{PermTrafficRead,     "View traffic",        "See per-user / per-resource traffic analytics.", "Visibility"},
-		{PermDenialsRead,     "View denials",        "See blocked-attempt log.", "Visibility"},
-		{PermAuditRead,       "View audit log",      "See the who-did-what audit trail.", "Visibility"},
-		{PermDiagnosticsRead, "View diagnostics",    "See server health and drift warnings.", "Visibility"},
-		{PermRolesManage,     "Manage roles",        "Create, edit, delete roles and assign permissions.", "Admin"},
-		{PermSystemSettings,  "Manage settings",     "Edit server-wide settings.", "Admin"},
+		{PermDashboardsManage, "Manage dashboards", "Create dashboards for the apps, assign them to people and roles, and add tiles to resources and bundles.", "Access"},
+		{PermSessionsManage, "Manage sessions", "View live sessions and terminate them.", "Access"},
+		{PermTopologyRead, "View topology", "See the access graph (Topology page).", "Visibility"},
+		{PermTrafficRead, "View traffic", "See per-user / per-resource traffic analytics.", "Visibility"},
+		{PermDenialsRead, "View denials", "See blocked-attempt log.", "Visibility"},
+		{PermAuditRead, "View audit log", "See the who-did-what audit trail.", "Visibility"},
+		{PermDiagnosticsRead, "View diagnostics", "See server health and drift warnings.", "Visibility"},
+		{PermRolesManage, "Manage roles", "Create, edit, delete roles and assign permissions.", "Admin"},
+		{PermSystemSettings, "Manage settings", "Edit server-wide settings.", "Admin"},
 	}
 }
 

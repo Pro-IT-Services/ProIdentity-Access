@@ -119,6 +119,8 @@ fun HomeScreen(
     showPrimaryBar: Boolean = true,
     serverOutage: ServerOutage? = null,
     onRetryServer: () -> Unit = {},
+    /** The dashboard entry, when the person has a dashboard. */
+    dashboardEntry: (@Composable () -> Unit)? = null,
 ) {
     ConnectionHaptics(active?.status)
 
@@ -170,7 +172,8 @@ fun HomeScreen(
                 if (serverOutage != null) {
                     item(key = "serverOutage") { ServerOutageNotice(serverOutage, onRetryServer) }
                 }
-                item(key = "hero") { ConnectionHero(active, primary, live) }
+                item(key = "hero") { ConnectionHero(active, primary, live, serverDown = serverOutage != null) }
+                if (dashboardEntry != null) item(key = "dashboard") { dashboardEntry() }
                 if (connections.isEmpty()) {
                     // During an outage the list is empty because the server can't
                     // be asked, not because nothing was assigned.
@@ -242,7 +245,7 @@ private fun ConnectionHaptics(status: TunnelStatus?) {
 }
 
 @Composable
-fun ConnectionHero(active: Connection?, primary: Connection?, live: Live) {
+fun ConnectionHero(active: Connection?, primary: Connection?, live: Live, serverDown: Boolean = false) {
     val status = active?.status ?: if (primary?.status == TunnelStatus.ERROR) TunnelStatus.ERROR else TunnelStatus.DISCONNECTED
     val headline = when (status) {
         TunnelStatus.CONNECTED -> stringResource(R.string.status_connected)
@@ -253,6 +256,8 @@ fun ConnectionHero(active: Connection?, primary: Connection?, live: Live) {
     val subtitle = when {
         active != null -> active.name
         primary != null -> stringResource(R.string.home_ready_to_connect, primary.name)
+        // The list is empty because the server can't be asked, not because there's nothing to add.
+        serverDown -> stringResource(R.string.server_waiting)
         else -> stringResource(R.string.home_add_connection)
     }
     Surface(

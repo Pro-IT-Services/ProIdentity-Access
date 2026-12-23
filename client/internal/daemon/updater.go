@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -39,7 +40,8 @@ type Updater struct {
 	// Replaceable in tests; production uses the platform implementations.
 	verify      func(*update.Manifest) error
 	prepare     func(dir string) error
-	run         func(pkg, version, dir string, principals []ipc.Principal, onFail func(error)) error
+	notesKey    func() ed25519.PublicKey
+	run         func(pkg *heldPackage, version, dir string, principals []ipc.Principal, onFail func(error)) error
 	activeUsers func() []string
 	openApp     func(userIDs []string)
 	pause       time.Duration
@@ -47,9 +49,16 @@ type Updater struct {
 	mu      sync.Mutex
 	state   ipc.UpdateState
 	busy    bool
-	source  string            // management server that publishes updates (last one the app used)
-	snoozes map[string]snooze // user ID -> "Later" choice
-	opened  map[string]string // user ID -> version the app was opened for (once per version per boot)
+	sources map[string]updateSource // user ID -> management server their app gets updates from
+	offered *offer                  // the update on offer, nil if there's none
+	snoozes map[string]snooze       // user ID -> "Later" choice
+	opened  map[string]string       // user ID -> version the app was opened for (once per version per boot)
+}
+
+// offer is an update found on a management server.
+type offer struct {
+	url   string
+	state ipc.UpdateState
 }
 
 // snooze is a user's "Later" for one version.
@@ -84,12 +93,14 @@ func NewUpdater(dir string, emit func(ipc.Event), principals func() []ipc.Princi
 		},
 	}
 	u.verify = func(m *update.Manifest) error { return m.Verify() }
+	u.notesKey = update.ReleaseKey
 	u.prepare = prepareUpdateDir
 	u.run = runInstaller
 	u.activeUsers = activeUserIDs
 	u.openApp = relaunchApp
 	u.pause = 3 * time.Second
 	u.state = ipc.UpdateState{State: "idle", Supported: updatesSupported, CurrentVersion: update.Version}
+	u.sources = map[string]updateSource{}
 	u.snoozes = map[string]snooze{}
 	u.opened = map[string]string{}
 	u.loadPrefs()
@@ -104,7 +115,7 @@ func (u *Updater) UpdateStatus() ipc.UpdateState {
 }
 
 // CheckUpdate implements ipc.UpdateHandler.
-func (u *Updater) CheckUpdate(_ ipc.Principal, serverURL string) (*ipc.UpdateState, error) {
+func (u *Updater) CheckUpdate(p ipc.Principal, serverURL string) (*ipc.UpdateState, error) {
 	if !updatesSupported {
 		st := u.UpdateStatus()
 		return &st, nil
@@ -116,22 +127,79 @@ func (u *Updater) CheckUpdate(_ ipc.Principal, serverURL string) (*ipc.UpdateSta
 		return &st, nil
 	}
 	u.mu.Unlock()
+	base, err := parseServerURL(serverURL)
+	if err != nil {
+		return nil, err
+	}
+	serverURL = base.String()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	m, err := u.fetchManifest(ctx, serverURL)
-	if err == nil || errors.Is(err, errNotNewer) || errors.Is(err, errNoUpdatePublished) {
-		u.rememberSource(serverURL)
+	// Background checks ask it from now on, once it has shown that it serves the
+	// release key's updates. (fetchManifest leaves m.Version empty when the
+	// signature doesn't hold.)
+	if err == nil || (errors.Is(err, errNotNewer) && m.Version != "") {
+		u.rememberSource(p, serverURL)
 	}
+	st := ipc.UpdateState{State: "up_to_date"}
 	switch {
+	case err == nil:
+		st = u.available(m)
 	case errors.Is(err, errNoUpdatePublished):
-		return u.set(ipc.UpdateState{State: "up_to_date"}), nil
 	case errors.Is(err, errNotNewer):
-		return u.set(ipc.UpdateState{State: "up_to_date", LatestVersion: m.Version}), nil
-	case err != nil:
+		st.LatestVersion = m.Version // empty unless the signature held
+	default:
 		return nil, err
 	}
-	return u.set(ipc.UpdateState{State: "available", LatestVersion: m.Version, Mandatory: m.Mandatory, Notes: m.Notes}), nil
+
+	u.mu.Lock()
+	if u.busy { // since then: leave its progress alone
+		st = u.state
+		u.mu.Unlock()
+		return &st, nil
+	}
+	if u.keepOffer(st, serverURL) {
+		st = u.offered.state
+		u.mu.Unlock()
+		return &st, nil
+	}
+	st = u.found(st, serverURL)
+	u.mu.Unlock()
+	u.send(st, "")
+	return &st, nil
+}
+
+// keepOffer reports whether the update on offer stays, although serverURL has st.
+// If other users here have a server of their own, only a newer update replaces it,
+// and only the periodic check, which asks all the servers, takes it back. Otherwise
+// one user's server could hide it from the others. The caller holds u.mu.
+func (u *Updater) keepOffer(st ipc.UpdateState, serverURL string) bool {
+	if u.offered == nil || (st.State == "available" && update.Newer(st.LatestVersion, u.offered.state.LatestVersion)) {
+		return false
+	}
+	for _, s := range u.sources {
+		if s.URL != serverURL {
+			return true
+		}
+	}
+	return false
+}
+
+// available is the state while m is on offer.
+func (u *Updater) available(m *update.Manifest) ipc.UpdateState {
+	return ipc.UpdateState{State: "available", LatestVersion: m.Version, Mandatory: m.Mandatory, Notes: m.VerifiedNotes(u.notesKey())}
+}
+
+// found makes st, the result of a check, the current state. serverURL is where an
+// available update is. The caller holds u.mu, and sends what this returns.
+func (u *Updater) found(st ipc.UpdateState, serverURL string) ipc.UpdateState {
+	st = u.change(st)
+	u.offered = nil
+	if st.State == "available" {
+		u.offered = &offer{serverURL, st}
+	}
+	return st
 }
 
 // InstallUpdate implements ipc.UpdateHandler. It returns once the download
@@ -156,24 +224,49 @@ func (u *Updater) InstallUpdate(p ipc.Principal, serverURL string) error {
 		u.mu.Unlock()
 		if err != nil {
 			log.Printf("update: %v", err)
-			u.set(ipc.UpdateState{State: "failed", Error: err.Error(), LatestVersion: u.UpdateStatus().LatestVersion})
+			// Everyone sees that it failed; which server it was, only who asked.
+			failed := ipc.UpdateState{State: "failed", Error: publicError(err), LatestVersion: u.UpdateStatus().LatestVersion}
+			st := u.set(failed)
+			if detail := err.Error(); detail != st.Error && p.Valid() {
+				st.Error = detail
+				u.send(*st, p.UserID)
+			}
 		}
 	}()
 	return nil
 }
 
-func (u *Updater) install(serverURL string, requester ipc.Principal) error {
+func (u *Updater) install(serverURL string, requester ipc.Principal) (err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
 	defer cancel()
 
 	m, err := u.fetchManifest(ctx, serverURL)
+	if err != nil {
+		// What's on offer may come from another user's server. That's as good: the
+		// release key signed it.
+		u.mu.Lock()
+		offered := u.offered
+		u.mu.Unlock()
+		if offered != nil && offered.url != serverURL {
+			if om, oerr := u.fetchManifest(ctx, offered.url); oerr == nil {
+				m, err, serverURL = om, nil, offered.url
+				// Which server that is, isn't for the requester to see either.
+				defer func() {
+					if err != nil {
+						log.Printf("update: %v", err)
+						err = errors.New(publicError(err))
+					}
+				}()
+			}
+		}
+	}
 	if errors.Is(err, errNotNewer) {
-		return fmt.Errorf("version %s is not newer than the installed %s", m.Version, update.Version)
+		return fmt.Errorf("the published update is not newer than the installed %s", update.Version)
 	}
 	if err != nil {
 		return err
 	}
-	base := ipc.UpdateState{LatestVersion: m.Version, Mandatory: m.Mandatory, Notes: m.Notes}
+	base := ipc.UpdateState{LatestVersion: m.Version, Mandatory: m.Mandatory, Notes: m.VerifiedNotes(u.notesKey())}
 
 	if err := u.prepare(u.dir); err != nil {
 		return fmt.Errorf("prepare update folder: %w", err)
@@ -184,9 +277,22 @@ func (u *Updater) install(serverURL string, requester ipc.Principal) error {
 	if err != nil {
 		return err
 	}
-	final := filepath.Join(u.dir, m.FileName)
+	// A new folder for this package, so the path msiexec gets was never available
+	// to anything else, whatever happened in the update folder before.
+	stage, err := os.MkdirTemp(u.dir, stagePrefix)
+	if err != nil {
+		return fmt.Errorf("prepare update folder: %w", err)
+	}
+	final := filepath.Join(stage, m.FileName)
 	if err := u.download(ctx, src, final, m, base); err != nil {
+		os.RemoveAll(stage)
 		return err
+	}
+
+	pkg, err := holdPackage(final, m.SHA256)
+	if err != nil {
+		os.RemoveAll(stage)
+		return fmt.Errorf("update rejected: %w", err)
 	}
 
 	// Record whose app to reopen now: announcing "installing" makes the apps
@@ -200,7 +306,7 @@ func (u *Updater) install(serverURL string, requester ipc.Principal) error {
 
 	// Give the GUIs a moment to quit before the installer replaces their files.
 	time.Sleep(u.pause)
-	return u.run(final, m.Version, u.dir, reopen, func(err error) {
+	err = u.run(pkg, m.Version, u.dir, reopen, func(err error) {
 		// Called only if the installer failed while this daemon was still running.
 		log.Printf("update: installer failed: %v", err)
 		u.set(ipc.UpdateState{State: "failed", LatestVersion: m.Version, Error: "The installer failed. See the update log on this computer."})
@@ -209,6 +315,59 @@ func (u *Updater) install(serverURL string, requester ipc.Principal) error {
 			go u.openApp(info.UserIDs)
 		}
 	})
+	if err != nil {
+		pkg.release()
+	}
+	return err
+}
+
+// watchInstaller calls onFail when the file failed appears, or if nothing happens
+// for the whole timeout: a successful install replaces this service long before.
+// It ends quietly if the folder of the file goes, which is when another update has
+// taken over.
+func watchInstaller(failed string, every, timeout time.Duration, onFail func(error)) {
+	for deadline := time.Now().Add(timeout); time.Now().Before(deadline); time.Sleep(every) {
+		if _, err := os.Stat(failed); err == nil {
+			onFail(errors.New("it reported an error"))
+			return
+		}
+		if _, err := os.Stat(filepath.Dir(failed)); err != nil {
+			return
+		}
+	}
+	onFail(fmt.Errorf("it didn't finish within %s", timeout))
+}
+
+// heldPackage is an installer that has passed every check. Where the platform
+// can do that (Windows), file keeps it from being changed until it's released.
+type heldPackage struct {
+	path string
+	file *os.File
+}
+
+func (p *heldPackage) release() {
+	if p.file != nil {
+		p.file.Close()
+	}
+}
+
+// contactError is a failure while talking to a management server. Its details name
+// the server, or this computer's address, which other users needn't know.
+type contactError struct {
+	doing string
+	err   error
+}
+
+func (e *contactError) Error() string { return e.doing + ": " + e.err.Error() }
+func (e *contactError) Unwrap() error { return e.err }
+
+// publicError is the text of err for every user of this computer.
+func publicError(err error) string {
+	var contact *contactError
+	if errors.As(err, &contact) {
+		return "The update could not be downloaded: the connection to the server failed."
+	}
+	return err.Error()
 }
 
 var (
@@ -229,7 +388,7 @@ func (u *Updater) fetchManifest(ctx context.Context, serverURL string) (*update.
 	req.Header.Set("User-Agent", "ProIdentity-Access")
 	res, err := u.http.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("check for updates: %w", err)
+		return nil, &contactError{"check for updates", err}
 	}
 	defer res.Body.Close()
 	if res.StatusCode == http.StatusNotFound {
@@ -240,15 +399,22 @@ func (u *Updater) fetchManifest(ctx context.Context, serverURL string) (*update.
 	}
 	var m update.Manifest
 	if err := json.NewDecoder(io.LimitReader(res.Body, 64<<10)).Decode(&m); err != nil {
-		return nil, fmt.Errorf("read update manifest: %w", err)
+		return nil, &contactError{"read update manifest", err}
 	}
-	// Nothing older or equal is ever installed, so it needn't be verified
-	// (servers may still publish an unsigned manifest from before 0.7.2).
+	// Nothing from the manifest is believed, or shown to anyone, before its
+	// signature is checked. Whoever answers this request may be anyone.
+	verifyErr := u.verify(&m)
 	if !update.Newer(m.Version, update.Version) {
+		// Nothing older or equal is ever installed, so a bad signature doesn't
+		// matter here (servers may still publish an unsigned manifest from
+		// before 0.7.2), but then its version isn't repeated either.
+		if verifyErr != nil {
+			return &update.Manifest{}, errNotNewer
+		}
 		return &m, errNotNewer
 	}
-	if err := u.verify(&m); err != nil {
-		return nil, fmt.Errorf("update rejected: %w", err)
+	if verifyErr != nil {
+		return nil, fmt.Errorf("update rejected: %w", verifyErr)
 	}
 	if m.Platform != update.CurrentPlatform() {
 		return nil, fmt.Errorf("update rejected: built for %s, not %s", m.Platform, update.CurrentPlatform())
@@ -264,7 +430,7 @@ func (u *Updater) download(ctx context.Context, src *url.URL, final string, m *u
 	req.Header.Set("User-Agent", "ProIdentity-Access")
 	res, err := u.http.Do(req)
 	if err != nil {
-		return fmt.Errorf("download update: %w", err)
+		return &contactError{"download update", err}
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
@@ -305,7 +471,7 @@ func (u *Updater) download(ctx context.Context, src *url.URL, final string, m *u
 		if rerr != nil {
 			f.Close()
 			os.Remove(part)
-			return fmt.Errorf("download update: %w", rerr)
+			return &contactError{"download update", rerr}
 		}
 	}
 	if err := f.Close(); err != nil {
@@ -324,17 +490,29 @@ func (u *Updater) download(ctx context.Context, src *url.URL, final string, m *u
 }
 
 func (u *Updater) set(st ipc.UpdateState) *ipc.UpdateState {
+	u.mu.Lock()
+	st = u.change(st)
+	u.mu.Unlock()
+	u.send(st, "")
+	return &st
+}
+
+// change makes st the current state. The caller holds u.mu.
+func (u *Updater) change(st ipc.UpdateState) ipc.UpdateState {
 	st.Supported = updatesSupported
 	st.CurrentVersion = update.Version
-	u.mu.Lock()
 	u.state = st
-	u.mu.Unlock()
-	if u.emit != nil {
-		if data, err := json.Marshal(st); err == nil {
-			u.emit(ipc.Event{Type: ipc.EventUpdateState, Payload: data})
-		}
+	return st
+}
+
+// send tells the apps about st: those of one user, or all if only is empty.
+func (u *Updater) send(st ipc.UpdateState, only string) {
+	if u.emit == nil {
+		return
 	}
-	return &st
+	if data, err := json.Marshal(st); err == nil {
+		u.emit(ipc.Event{Type: ipc.EventUpdateState, Payload: data, Only: only})
+	}
 }
 
 func parseServerURL(raw string) (*url.URL, error) {
@@ -375,12 +553,19 @@ func resolvePackageURL(serverURL, ref string) (*url.URL, error) {
 	return base.ResolveReference(r), nil
 }
 
-// allowedScheme permits https, and plain http only to this machine (development).
+// devBuild is a binary built without a release version. Plain http, even to
+// this machine, is for those only: any local program can listen on a port here.
+var devBuild = update.Version == "0.0.0-dev"
+
+// allowedScheme permits https, and in development plain http to this machine.
 func allowedScheme(u *url.URL) bool {
 	switch strings.ToLower(u.Scheme) {
 	case "https":
 		return true
 	case "http":
+		if !devBuild {
+			return false
+		}
 		host := u.Hostname()
 		if host == "localhost" {
 			return true
@@ -390,6 +575,9 @@ func allowedScheme(u *url.URL) bool {
 	}
 	return false
 }
+
+// stagePrefix names the folder each downloaded package gets.
+const stagePrefix = "pkg-"
 
 // cleanUpdateDir removes earlier downloads, keeping the relaunch marker.
 func cleanUpdateDir(dir string) {
@@ -402,6 +590,10 @@ func cleanUpdateDir(dir string) {
 			continue
 		}
 		name := strings.ToLower(e.Name())
+		if e.IsDir() && strings.HasPrefix(e.Name(), stagePrefix) {
+			os.RemoveAll(filepath.Join(dir, e.Name()))
+			continue
+		}
 		if strings.HasSuffix(name, ".msi") || strings.HasSuffix(name, ".pkg") ||
 			strings.HasSuffix(name, ".part") || strings.HasSuffix(name, ".plist") {
 			os.Remove(filepath.Join(dir, e.Name()))

@@ -1,6 +1,6 @@
 # Versioning
 
-Current version: **0.7.25**
+Current version: **0.7.37**
 
 Version is defined in `wails.json` → `info.productVersion`.  
 The build script (`build.ps1` / `build.bat`) reads it from there automatically.
@@ -33,6 +33,17 @@ git commit -m "Bump version to 0.7.13"
 
 | Version | Type    | Description                                                  |
 |---------|---------|--------------------------------------------------------------|
+| 0.7.36  | patch   | Waking from sleep: VPN sessions are checked right away, dead tunnels are removed (with a message) and stale network connections dropped, so connecting and push approval no longer hang after sleep. |
+| 0.7.37  | patch   | Security fixes: safer data folders and updates (Windows also checks our company signature), the service restarts after a crash and can no longer be blocked by another program, safer OpenVPN on macOS, links and tiles are checked before opening, a VPN that still works is kept after sleep even if the server doesn't answer, and saved tunnels are kept when the old version is uninstalled first (the service copies them and notes it in the Windows event log). OpenVPN connects again after a lost connection. macOS: DNS servers of WireGuard and OpenVPN connections are used, the window moves by its top bar, network share tiles open, imported OpenVPN profiles can be deleted, uninstalling finishes and removes the sign-in, a failed update is reported, and the installer always replaces the old app and closes one opened by hand. |
+| 0.7.35  | patch   | OpenVPN: a working connection no longer stays on Connecting and gets stopped after 90 s when OpenVPN's state notifications are lost; "Can't reach the VPN server" is cleared once the server answers. |
+| 0.7.34  | patch   | Desktop dashboard: the lock on needs-VPN tiles opens in green on the office network and in blue when connected over the VPN. |
+| 0.7.33  | minor   | Disable VPN on local network: per VPN server, admins set office public addresses, subnets and an address to reach; on that network the apps say the VPN is not needed (with Connect anyway) and needs-VPN dashboard tiles open directly. The tray icon opens the full app window. |
+| 0.7.32  | patch   | Dashboards: uploaded logos sit on a light plate in every app, as in the web panel, so dark logos stay visible in the dark theme. |
+| 0.7.31  | patch   | Server: role members are listed again (Roles page showed 0 members, a person's roles looked empty, opening a role returned not found); roles were saved and granted their permissions all along. |
+| 0.7.30  | minor   | Dashboards: admins build dashboards of links, app launchers (desktop), headings and notes, assign them to people or roles, and add tiles to resources and bundles that show to everyone who reaches them; tiles can ask to connect the VPN first. Shown only to people with a dashboard. Server: Manage dashboards permission, launchers need Manage settings and allow known app links only. |
+| 0.7.29  | patch   | Account setup wizard: when the server requires 2FA, new accounts choose their own password and set up 2FA (authenticator app, or the ProIdentity app when sign-in approvals use ProIdentity) before anything else. Server: Require 2FA setting, setup page in the web panel, email changes of accounts with 2FA need the admin's proof. |
+| 0.7.28  | patch   | Desktop service security fixes (OpenVPN profile directives, per-user sessions, private run folders, service pipe, folder permissions, updater signature first), server address and version shown right after sign-in, reason shown when no sign-in approval is sent; OpenVPN 2.7.10, OpenSSL 3.5.10 (macOS), ovpn-dco-win 2.8.15, Go 1.26.11, vite 8. Server: ProIdentity accounts created again once per user without pushes, password generator, Docker start with forwarding on. |
+| 0.7.27  | patch   | Server only: security fixes (push approval, sign-in tokens, passkeys, settings), alerts to admins through ProIdentity notifications, protected admin changes confirmed with phone approval or authenticator code. Desktop apps stay at 0.7.25. The next desktop build is 0.7.28 |
 | 0.7.25  | patch   | Warning when the management server can't be reached (main window, connections, tray), outages no longer sign out or drop tunnels, wrong 2FA code at connect no longer signs out; the service can no longer leave a live adapter behind when a connection is stopped while coming up, leftovers from an earlier attempt are replaced, and the connect button waits for the whole attempt |
 | 0.7.13  | patch   | Slovak translation (system UI language decides: Slovak -> sk, otherwise English); server admin UI: navigation, stored WireGuard profiles page, user panel, own sessions, paged and searchable connection history |
 | 0.7.12  | patch   | Release with all platforms on 0.7.12 (desktop, server, Android, iOS); no functional desktop changes since 0.7.11 |
@@ -75,8 +86,18 @@ and newer than the installed version.
   verify new updates and must be updated by hand once.
 - Public key: `internal/update/manifest.go` → `ReleasePublicKey`.
 
+On Windows the service also checks the installer's own (Authenticode) signature,
+from 0.7.37 on: it must be valid and made in the name of the company in
+`internal/daemon/authenticode_windows.go` (`updatePublisher`). If the company's name
+in the certificate ever changes, release a version that accepts both names first.
+A PC that has no root certificate for these signatures and can't download it (then
+the service's own signature doesn't hold there either) goes by the release signing
+key alone, or it could never update again.
+
 **Windows.** `build.ps1` builds the MSI and publishes it automatically.
-The build fails if the signing key is missing.
+The build fails if the signing key is missing. An unsigned test build
+(`-SkipSign -SkipServerPackage`) stays out of the feed; only such a build accepts an
+unsigned installer as an update.
 
 **macOS.** Build the `.pkg` on the Mac (`build.sh`), copy it to this machine, then:
 

@@ -53,6 +53,7 @@ struct SignInView: View {
         .tint(Brand.primary)
         .onAppear {
             setup.onComplete = { app.setupCompleted() }
+            setup.onSetupRequired = { needs, password in app.requireAccountSetup(needs, password: password) }
             setup.onRevoked = { app.resetAll(notice: String(localized: "This device is no longer registered. Set it up again.")) }
         }
         .onDisappear { setup.cancel() }

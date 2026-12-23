@@ -27,8 +27,12 @@ struct RootView: View {
                 OnboardingView().transition(.opacity)
             case .signIn:
                 SignInView().transition(.opacity)
+            case .accountSetup:
+                if let setup = app.accountSetup {
+                    AccountSetupView(model: setup).transition(.opacity)
+                }
             case .home:
-                HomeView().transition(.opacity)
+                MainView().transition(.opacity)
             }
         }
         .animation(.easeInOut(duration: 0.25), value: app.route)

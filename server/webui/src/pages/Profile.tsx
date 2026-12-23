@@ -1,9 +1,9 @@
-import { useEffect, useRef, useState } from 'react'
-import { api, type Passkey } from '../api/client'
+import { useEffect, useState } from 'react'
+import { api, type Passkey, type SetupStatus } from '../api/client'
+import { TwoFactorSetup } from '@/components/TwoFactorSetup'
 import { useAuthStore } from '../stores/useAuthStore'
-import { Shield, Fingerprint, Trash2, Plus, CheckCircle, KeyRound, Smartphone } from 'lucide-react'
+import { Shield, Fingerprint, Trash2, Plus, CheckCircle, KeyRound } from 'lucide-react'
 import { startRegistration } from '@simplewebauthn/browser'
-import QRCode from 'qrcode'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -11,28 +11,17 @@ import { Badge } from '@/components/ui/badge'
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Separator } from '@/components/ui/separator'
+import { PasswordInput } from '@/components/PasswordInput'
 
 export default function Profile() {
   const user = useAuthStore(s => s.user)
   const [passkeys, setPasskeys] = useState<Passkey[]>([])
-  const [totpSetup, setTotpSetup] = useState<{ secret: string; uri: string } | null>(null)
-  // The QR code is drawn in the browser: the otpauth URI holds the TOTP
-  // secret, so it must never be sent to a QR-code web service.
-  const [totpQR, setTotpQR] = useState('')
-  useEffect(() => {
-    if (!totpSetup) { setTotpQR(''); return }
-    let cancelled = false
-    QRCode.toDataURL(totpSetup.uri, { width: 180, margin: 1 })
-      .then(url => { if (!cancelled) setTotpQR(url) })
-      .catch(() => { if (!cancelled) setTotpQR('') })
-    return () => { cancelled = true }
-  }, [totpSetup])
-  const [totpCode, setTotpCode] = useState('')
   const [totpEnabled, setTotpEnabled] = useState(user?.totp_enabled ?? false)
-  const [pushAuthEnabled, setPushAuthEnabled] = useState(false)
-  const [pushStep, setPushStep] = useState<'idle' | 'pending' | 'approved' | 'denied' | 'expired'>('idle')
-  const pushPollRef = useRef<ReturnType<typeof setInterval> | null>(null)
+  const [setup, setSetup] = useState<SetupStatus | null>(null)
+  const [enrolling, setEnrolling] = useState(false)
   const [passkeyName, setPasskeyName] = useState('My Device')
+  const [passkeyPassword, setPasskeyPassword] = useState('')
+  const [passkeyCode, setPasskeyCode] = useState('')
   const [disableCode, setDisableCode] = useState('')
   const [pwForm, setPwForm] = useState({ current: '', next: '', confirm: '' })
   const [msg, setMsg] = useState('')
@@ -40,49 +29,10 @@ export default function Profile() {
 
   useEffect(() => { api.listPasskeys().then(d => setPasskeys(d ?? [])) }, [])
   useEffect(() => { setTotpEnabled(user?.totp_enabled ?? false) }, [user])
-  useEffect(() => { api.serverInfo().then(i => setPushAuthEnabled(i.push_auth_enabled)).catch(() => {}) }, [])
-  useEffect(() => () => { if (pushPollRef.current) clearInterval(pushPollRef.current) }, [])
+  useEffect(() => { api.setupStatus().then(setSetup).catch(() => {}) }, [])
 
   const flash = (m: string) => { setMsg(m); setTimeout(() => setMsg(''), 3000) }
   const err = (e: string) => { setError(e); setTimeout(() => setError(''), 5000) }
-
-  const startTOTP = async () => {
-    try { setTotpSetup(await api.totpSetup()) } catch (e: any) { err(e.message) }
-  }
-
-  const confirmTOTP = async (e: React.FormEvent) => {
-    e.preventDefault()
-    try {
-      await api.totpConfirm(totpCode)
-      if (pushAuthEnabled) {
-        setPushStep('pending')
-        try {
-          const resp = await api.createPushAuth('2FA setup verification')
-          pushPollRef.current = setInterval(async () => {
-            try {
-              const st = await api.pollPushStatus(resp.request_id)
-              if (st.status === 'approved') {
-                if (pushPollRef.current) clearInterval(pushPollRef.current)
-                setPushStep('approved')
-                setTotpEnabled(true); setTotpSetup(null); setTotpCode('')
-                flash('2FA enabled with push verification!')
-              } else if (st.status === 'denied' || st.status === 'expired') {
-                if (pushPollRef.current) clearInterval(pushPollRef.current)
-                setPushStep(st.status as any)
-              }
-            } catch { /* keep polling */ }
-          }, 2000)
-        } catch (e: any) {
-          setTotpEnabled(true); setTotpSetup(null); setTotpCode('')
-          setPushStep('idle')
-          flash('2FA enabled (push verification failed: ' + (e.message || e) + ')')
-        }
-      } else {
-        setTotpEnabled(true); setTotpSetup(null); setTotpCode('')
-        flash('2FA enabled!')
-      }
-    } catch (e: any) { err(e.message) }
-  }
 
   const disableTOTP = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -95,8 +45,9 @@ export default function Profile() {
 
   const addPasskey = async () => {
     try {
-      const options = await api.passkeyRegisterBegin()
-      const attestation = await startRegistration(options as any)
+      const options = await api.passkeyRegisterBegin(passkeyPassword, passkeyCode)
+      setPasskeyPassword(''); setPasskeyCode('')
+      const attestation = await startRegistration(options.publicKey)
       const result = await api.passkeyRegisterFinish(passkeyName, attestation)
       setPasskeys(prev => [...prev, { ...result, user_id: user?.id ?? '', created_at: new Date().toISOString() }])
       flash('Passkey registered!')
@@ -151,15 +102,14 @@ export default function Profile() {
               <Label>Current Password</Label>
               <Input type="password" value={pwForm.current} onChange={e => setPwForm(p => ({ ...p, current: e.target.value }))} required />
             </div>
-            <div className="grid grid-cols-2 gap-3">
-              <div className="space-y-1.5">
-                <Label>New Password</Label>
-                <Input type="password" value={pwForm.next} onChange={e => setPwForm(p => ({ ...p, next: e.target.value }))} required />
-              </div>
-              <div className="space-y-1.5">
-                <Label>Confirm Password</Label>
-                <Input type="password" value={pwForm.confirm} onChange={e => setPwForm(p => ({ ...p, confirm: e.target.value }))} required />
-              </div>
+            <div className="space-y-1.5">
+              <Label>New Password</Label>
+              <PasswordInput value={pwForm.next} onChange={v => setPwForm(p => ({ ...p, next: v }))}
+                onGenerate={v => setPwForm(p => ({ ...p, confirm: v }))} required />
+            </div>
+            <div className="space-y-1.5">
+              <Label>Confirm Password</Label>
+              <Input type="password" autoComplete="new-password" value={pwForm.confirm} onChange={e => setPwForm(p => ({ ...p, confirm: e.target.value }))} required />
             </div>
             <Button type="submit" size="sm">Update Password</Button>
           </form>
@@ -173,63 +123,26 @@ export default function Profile() {
             <Shield className="w-5 h-5 text-primary" />
             <div className="flex-1">
               <CardTitle className="text-sm">Two-Factor Authentication</CardTitle>
-              <CardDescription>TOTP via authenticator app</CardDescription>
+              <CardDescription>{setup?.method === 'proidentity' ? 'Codes and approvals in the ProIdentity app' : 'TOTP via authenticator app'}</CardDescription>
             </div>
             <Badge variant={totpEnabled ? 'success' : 'muted'}>{totpEnabled ? 'Enabled' : 'Disabled'}</Badge>
           </div>
         </CardHeader>
         <CardContent className="space-y-4">
-          {!totpEnabled && !totpSetup && (
-            <Button size="sm" onClick={startTOTP}>
+          {!totpEnabled && !enrolling && (
+            <Button size="sm" onClick={() => setEnrolling(true)}>
               <Shield /> Enable 2FA
             </Button>
           )}
-          {totpSetup && pushStep === 'idle' && (
-            <div className="space-y-3 bg-secondary/50 rounded-lg p-4">
-              <p className="text-xs text-muted-foreground">Scan this QR code with your authenticator app, then enter the 6-digit code to confirm.</p>
-              <div className="flex justify-center">
-                {totpQR && (
-                  <img
-                    src={totpQR}
-                    width={180}
-                    height={180}
-                    alt="TOTP QR Code"
-                    className="rounded-lg border border-border bg-white"
-                  />
-                )}
-              </div>
-              <p className="text-xs text-center text-muted-foreground font-mono">{totpSetup.secret}</p>
-              <form onSubmit={confirmTOTP} className="flex gap-2">
-                <Input className="text-center tracking-widest font-mono" value={totpCode}
-                  onChange={e => setTotpCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                  placeholder="000000" maxLength={6} />
-                <Button type="submit">Verify</Button>
-                <Button type="button" variant="ghost" onClick={() => setTotpSetup(null)}>Cancel</Button>
-              </form>
-            </div>
+          {!totpEnabled && enrolling && setup && (
+            <TwoFactorSetup method={setup.method} email={setup.email} askPassword
+              onDone={() => { setEnrolling(false); setTotpEnabled(true); flash('2FA enabled') }}
+              onCancel={() => setEnrolling(false)} />
           )}
-          {pushStep !== 'idle' && pushStep !== 'approved' && (
-            <div className="space-y-3 bg-secondary/50 rounded-lg p-4 text-center">
-              <div className="inline-flex items-center justify-center w-12 h-12 rounded-xl bg-primary/10 border border-primary/20 mx-auto">
-                {pushStep === 'pending'
-                  ? <Smartphone className="w-6 h-6 text-primary animate-pulse" />
-                  : <Smartphone className="w-6 h-6 text-destructive" />}
-              </div>
-              <p className="text-sm font-medium">
-                {pushStep === 'pending' && 'Approve the push notification to complete setup…'}
-                {pushStep === 'denied' && 'Push denied. 2FA was enabled but push verification failed.'}
-                {pushStep === 'expired' && 'Push expired. 2FA was enabled but push verification failed.'}
-              </p>
-              <p className="text-xs text-muted-foreground">
-                {pushStep === 'pending' && 'Check your phone for a notification from ProIdentity Access.'}
-                {(pushStep === 'denied' || pushStep === 'expired') && 'You can still use your authenticator app for 2FA.'}
-              </p>
-              {(pushStep === 'denied' || pushStep === 'expired') && (
-                <Button size="sm" variant="outline" onClick={() => setPushStep('idle')}>Done</Button>
-              )}
-            </div>
+          {totpEnabled && setup?.require_2fa && (
+            <p className="text-xs text-muted-foreground">Your organisation requires 2FA, so it can't be turned off here.</p>
           )}
-          {totpEnabled && (
+          {totpEnabled && !setup?.require_2fa && (
             <form onSubmit={disableTOTP} className="flex gap-2 items-end">
               <div className="flex-1 space-y-1.5">
                 <Label className="text-xs text-muted-foreground">Enter current code to disable</Label>
@@ -272,12 +185,24 @@ export default function Profile() {
             </div>
           ))}
           <Separator />
+          <p className="text-xs text-muted-foreground">A passkey signs you in without your password, so adding one asks for your password{totpEnabled ? ' and a 2FA code' : ''} again.</p>
+          <div className="space-y-1.5">
+            <Label className="text-xs text-muted-foreground">Device name</Label>
+            <Input value={passkeyName} onChange={e => setPasskeyName(e.target.value)} placeholder="My MacBook" />
+          </div>
           <div className="flex gap-2 items-end">
             <div className="flex-1 space-y-1.5">
-              <Label className="text-xs text-muted-foreground">Device name</Label>
-              <Input value={passkeyName} onChange={e => setPasskeyName(e.target.value)} placeholder="My MacBook" />
+              <Label htmlFor="passkey-password" className="text-xs text-muted-foreground">Your password</Label>
+              <Input id="passkey-password" type="password" autoComplete="current-password" value={passkeyPassword} onChange={e => setPasskeyPassword(e.target.value)} />
             </div>
-            <Button onClick={addPasskey}>
+            {totpEnabled && (
+              <div className="w-28 space-y-1.5">
+                <Label htmlFor="passkey-code" className="text-xs text-muted-foreground">2FA code</Label>
+                <Input id="passkey-code" className="text-center tracking-widest font-mono" inputMode="numeric" autoComplete="one-time-code" maxLength={6}
+                  value={passkeyCode} onChange={e => setPasskeyCode(e.target.value.replace(/\D/g, '').slice(0, 6))} placeholder="000000" />
+              </div>
+            )}
+            <Button onClick={addPasskey} disabled={!passkeyPassword || (totpEnabled && passkeyCode.length !== 6)}>
               <Plus /> Add Passkey
             </Button>
           </div>

@@ -147,6 +147,15 @@ func (s *Server) claimWGProfile(r *http.Request, profileID string) (holder *wgHo
 		return nil, http.StatusBadRequest, errWGNeedsDevice
 	}
 
+	// Claiming again from the same device is not a new connection.
+	var holderBefore, profileName string
+	_ = s.db.QueryRow("SELECT COALESCE(holder_installation_id,''), name FROM wireguard_profiles WHERE id=?", profileID).Scan(&holderBefore, &profileName)
+	connected := func() {
+		if holderBefore != deviceID {
+			s.vpnEvent("connected", "", claims.UserID, profileName+" (assigned WireGuard profile)", deviceName, remoteAddr(r))
+		}
+	}
+
 	// held_since is set first: MySQL applies SET assignments left to right,
 	// so the comparison still sees the previous holder.
 	res, err := s.db.Exec(`
@@ -161,6 +170,7 @@ func (s *Server) claimWGProfile(r *http.Request, profileID string) (holder *wgHo
 		return nil, http.StatusInternalServerError, err.Error()
 	}
 	if n, _ := res.RowsAffected(); n > 0 {
+		connected()
 		return nil, http.StatusOK, ""
 	}
 	// MySQL reports 0 rows when nothing changed: same holder within the same
@@ -239,8 +249,8 @@ func (s *Server) handleHeartbeatWGProfile(w http.ResponseWriter, r *http.Request
 		jsonError(w, http.StatusNotFound, errWGProfileAbsent)
 		return
 	}
-	if _, err := s.db.Exec(`UPDATE wireguard_profiles SET holder_seen=NOW() WHERE id=? AND holder_installation_id=?`,
-		id, deviceID); err != nil {
+	if _, err := s.db.Exec(`UPDATE wireguard_profiles SET holder_seen=NOW() WHERE id=? AND holder_installation_id=? AND holder_user_id=?`,
+		id, deviceID, claims.UserID); err != nil {
 		jsonError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -272,13 +282,25 @@ func (s *Server) handleReleaseWGProfile(w http.ResponseWriter, r *http.Request) 
 		jsonError(w, http.StatusBadRequest, errWGNeedsDevice)
 		return
 	}
-	_, err := s.db.Exec(`
+	var held struct {
+		Name   string  `db:"name"`
+		Device *string `db:"holder_device_name"`
+	}
+	_ = s.db.Get(&held, "SELECT name, holder_device_name FROM wireguard_profiles WHERE id=? AND holder_installation_id=? AND holder_user_id=?", chi.URLParam(r, "id"), deviceID, claimsFrom(r).UserID)
+	res, err := s.db.Exec(`
 		UPDATE wireguard_profiles
 		SET holder_user_id=NULL, holder_installation_id=NULL, holder_device_name=NULL, held_since=NULL, holder_seen=NULL
-		WHERE id=? AND holder_installation_id=?`, chi.URLParam(r, "id"), deviceID)
+		WHERE id=? AND holder_installation_id=? AND holder_user_id=?`, chi.URLParam(r, "id"), deviceID, claimsFrom(r).UserID)
 	if err != nil {
 		jsonError(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		device := ""
+		if held.Device != nil {
+			device = *held.Device
+		}
+		s.vpnEvent("disconnected", "requested", claimsFrom(r).UserID, held.Name+" (assigned WireGuard profile)", device, remoteAddr(r))
 	}
 	jsonOK(w, map[string]bool{"ok": true})
 }

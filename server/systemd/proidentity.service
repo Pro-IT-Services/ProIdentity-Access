@@ -1,7 +1,9 @@
 [Unit]
 Description=ProIdentity Access Server
 Wants=network-online.target
-After=network-online.target mariadb.service mysql.service
+# Docker and ufw put their firewall rules first when they start. Ours have to
+# come before those, so start later.
+After=network-online.target mariadb.service mysql.service docker.service ufw.service
 
 [Service]
 Type=simple

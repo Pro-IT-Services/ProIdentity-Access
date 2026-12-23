@@ -216,6 +216,8 @@ class TunnelViewModel(application: Application) : AndroidViewModel(application) 
                 triggerAuthReset(revoked = true)
             } catch (e: AuthInvalidException) {
                 triggerAuthReset(revoked = false)
+            } catch (e: com.proitservices.proidentity.access.bridge.SetupRequiredException) {
+                setStatus(id, TunnelStatus.DISCONNECTED) // the setup wizard opens instead
             } catch (e: Exception) {
                 setStatus(id, TunnelStatus.ERROR)
                 setError(errorText(e) ?: str(R.string.error_connect_failed))

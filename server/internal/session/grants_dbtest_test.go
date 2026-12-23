@@ -3,6 +3,7 @@
 package session
 
 import (
+	"errors"
 	"os"
 	"testing"
 
@@ -44,5 +45,33 @@ func TestC19UserResourcesRequireServerBundleAccess(t *testing.T) {
 	rules, _ = m.userResources(srv, user)
 	if len(rules) != 1 || rules[0].CIDR != "10.20.0.5/32" {
 		t.Fatalf("rules = %v, want the bundle's resource", rules)
+	}
+}
+
+// N15: one account can't take the whole address pool.
+func TestN15SessionLimit(t *testing.T) {
+	dsn := os.Getenv("PROIDENTITY_TEST_DSN")
+	if dsn == "" {
+		t.Skip("PROIDENTITY_TEST_DSN not set")
+	}
+	d, err := db.OpenForMigration(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	if err := db.MigrateDir(d, os.Getenv("PROIDENTITY_TEST_MIGRATIONS")); err != nil {
+		t.Fatal(err)
+	}
+	m := NewManager(d, nil, nil, func(string) string { return "" })
+	user := uuid.New().String()
+	d.MustExec("INSERT INTO users (id, username, email, password_hash, is_active) VALUES (?, ?, ?, 'x', 1)", user, "u"+user[:8], user[:8]+"@example.test")
+	for i := 0; i < maxSessionsPerUser; i++ {
+		if err := m.checkSessionLimit(user); err != nil {
+			t.Fatalf("session %d refused: %v", i, err)
+		}
+		d.MustExec("INSERT INTO sessions (id, user_id, client_public_key, assigned_ip) VALUES (?, ?, 'k', ?)", uuid.New().String(), user, "10.0.0.1")
+	}
+	if err := m.checkSessionLimit(user); !errors.Is(err, ErrTooManySessions) {
+		t.Fatalf("over the limit: %v", err)
 	}
 }

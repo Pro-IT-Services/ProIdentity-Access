@@ -1,6 +1,7 @@
 import { create } from 'zustand'
 import * as api from '../wailsbridge'
 import type { UpdateState } from '../wailsbridge'
+import { errorText } from '../lib/errorText'
 import { t } from '../i18n'
 
 /** "Later" hides the prompt for this long, per version (not for mandatory updates). */
@@ -45,7 +46,7 @@ export const useUpdateStore = create<UpdateStore>((set, get) => ({
       const status = await api.checkForUpdate()
       set({ status, dismissed: false })
     } catch (e: any) {
-      if (!silent) set({ error: String(e?.message ?? e) })
+      if (!silent) set({ error: errorText(e) })
     } finally {
       set({ checking: false })
     }
@@ -56,7 +57,7 @@ export const useUpdateStore = create<UpdateStore>((set, get) => ({
     try {
       await api.installUpdate()
     } catch (e: any) {
-      set({ installing: false, error: String(e?.message ?? e) })
+      set({ installing: false, error: errorText(e) })
     }
   },
 

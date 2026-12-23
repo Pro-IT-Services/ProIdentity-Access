@@ -113,6 +113,19 @@
        ═══════════════════════════════════════════ -->
   <Fragment>
     <ComponentGroup Id="ProductComponents">
+      <!-- ── Locked folders ───────────────────── -->
+      <!-- SDDL, not user names: those are translated on localized Windows. -->
+      <Component Id="InstallDirAcl" Directory="INSTALLDIR" Guid="32DFFB31-A77D-4B6D-8859-38D9B16EDE7C">
+        <CreateFolder>
+          <PermissionEx Sddl="O:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;BU)" />
+        </CreateFolder>
+      </Component>
+      <Component Id="OpenVPNBinAcl" Directory="OPENVPNBIN" Guid="3752C87C-7349-4E1B-A734-6A236AEBA7B6">
+        <CreateFolder>
+          <PermissionEx Sddl="O:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;BU)" />
+        </CreateFolder>
+      </Component>
+
 
       <!-- ── GUI application ─────────────────── -->
       <Component Id="MainApp" Directory="INSTALLDIR" Guid="*">
@@ -143,7 +156,20 @@
           Type="ownProcess"
           Start="auto"
           ErrorControl="normal"
-          Account="LocalSystem" />
+          Account="LocalSystem">
+          <!--
+            Restart after a crash. The service itself turns this on for stopping
+            with an error too (platform.restartOnError): Windows Installer's own
+            way to set that isn't reliable (WIX1149). A normal stop, as during an
+            update or uninstall, reports no error and restarts nothing.
+          -->
+          <util:ServiceConfig
+            FirstFailureActionType="restart"
+            SecondFailureActionType="restart"
+            ThirdFailureActionType="restart"
+            RestartServiceDelayInSeconds="60"
+            ResetPeriodInDays="1" />
+        </ServiceInstall>
 
         <ServiceControl
           Id="ProIdentitySvcCtrl"
@@ -152,6 +178,22 @@
           Stop="both"
           Remove="uninstall"
           Wait="yes" />
+      </Component>
+
+      <!--
+        Tells the service that an earlier version was here, so the data folder it
+        finds at its first start is its own. Otherwise it moves that folder aside,
+        and only copies the saved tunnels: a user could have prepared it
+        (internal/daemon/acl_windows.go).
+      -->
+      <Component Id="UpgradeNote" Directory="INSTALLDIR" Guid="DC692D61-FF27-40E5-AE1D-78BBE4849071" Condition="WIX_UPGRADE_DETECTED">
+        <RegistryValue
+          Root="HKLM"
+          Key="SOFTWARE\Pro-IT-Services\ProIdentity Access"
+          Name="UpgradedInstall"
+          Type="integer"
+          Value="1"
+          KeyPath="yes" />
       </Component>
 
       <!-- ── Start Menu shortcut ───────────────── -->

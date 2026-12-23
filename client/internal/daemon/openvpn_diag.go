@@ -2,6 +2,8 @@ package daemon
 
 import (
 	"bufio"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"log"
@@ -71,14 +73,13 @@ func diagnose(line string) (diagnosis, bool) {
 }
 
 // openSessionLog creates the per-connection log file (replaced each attempt).
-func openSessionLog(id string) io.WriteCloser {
-	dir := openvpnLogDir()
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return nil
-	}
-	name := "openvpn-" + safeFileName(id) + ".log"
-	f, err := os.OpenFile(filepath.Join(dir, name), os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o640)
+func openSessionLog(ownerID, id string) io.WriteCloser {
+	// Per user: profile ids aren't unique across the users of this computer.
+	owner := sha256.Sum256([]byte(ownerID))
+	name := "openvpn-" + hex.EncodeToString(owner[:4]) + "-" + safeFileName(id) + ".log"
+	f, err := createLog(openvpnLogDir(), name)
 	if err != nil {
+		log.Printf("warn: openvpn %s: no log file: %v", id, err)
 		return nil
 	}
 	fmt.Fprintf(f, "# ProIdentity Access OpenVPN session %s, started %s\n", id, time.Now().Format(time.RFC3339))
@@ -87,7 +88,7 @@ func openSessionLog(id string) io.WriteCloser {
 
 // watchOutput reads openvpn's log, keeps it on disk and reacts to failures.
 func (m *OpenVPNManager) watchOutput(sess *ovpnSession, r io.Reader) {
-	logFile := openSessionLog(sess.id)
+	logFile := openSessionLog(sess.ownerID, sess.id)
 	if logFile != nil {
 		defer logFile.Close()
 	}
@@ -110,10 +111,37 @@ func (m *OpenVPNManager) watchOutput(sess *ovpnSession, r io.Reader) {
 			sess.hint = fmt.Sprintf("Can't reach the VPN server at %s (%s). Check that the server is running and that its firewall allows this port.", addr, proto)
 			sess.mu.Unlock()
 		}
+		msg := trimLogPrefix(line)
+		// The server answered: "can't reach <address>" no longer applies.
+		// openvpn's own line starts with the peer name in brackets.
+		if strings.HasPrefix(msg, "[") && strings.Contains(msg, "] Peer Connection Initiated with ") {
+			sess.mu.Lock()
+			sess.hint = ""
+			if strings.HasPrefix(sess.errMsg, "Can't reach the VPN server at") {
+				sess.errMsg = ""
+			}
+			sess.mu.Unlock()
+		}
 		// The server told us its networks: remember them, and stop right away
 		// if another live VPN already uses any of them.
 		if pushed, ok := parsePushReply(line); ok {
+			if ip := pushedIfconfig(line); ip != "" {
+				sess.mu.Lock()
+				if sess.ip == "" {
+					sess.ip = ip
+				}
+				sess.mu.Unlock()
+			}
 			m.onPushedNetworks(sess, pushed)
+			continue
+		}
+		// Connected, also when openvpn's state notifications never arrive
+		// (a lost "state on" left a working tunnel stuck on Connecting until
+		// the 90 s timeout stopped it). Only openvpn's own status line counts,
+		// matched whole and after the pushed networks were checked, so text a
+		// server sends can't pass for it.
+		if msg == "Initialization Sequence Completed" || strings.HasPrefix(msg, "Initialization Sequence Completed With Errors") {
+			m.markConnected(sess, "")
 			continue
 		}
 		// With some key formats OpenSSL doesn't report a bad decrypt over the
@@ -163,7 +191,7 @@ func (m *OpenVPNManager) onPushedNetworks(sess *ovpnSession, pushed netSet) {
 	sess.mu.Unlock()
 
 	m.mu.Lock()
-	m.known[id] = nets
+	m.known[ovpnKey{owner, id}] = nets
 	m.mu.Unlock()
 
 	if msg, bad := m.checkConflict(id, owner, nets); bad {
@@ -245,4 +273,19 @@ func safeFileName(id string) string {
 		}
 		return '_'
 	}, id)
+}
+
+// pushedIfconfig returns the tunnel address from a PUSH_REPLY line
+// ("...,ifconfig 172.16.0.11 255.255.255.0,...").
+func pushedIfconfig(line string) string {
+	i := strings.Index(line, "PUSH_REPLY,")
+	if i < 0 {
+		return ""
+	}
+	for _, opt := range strings.Split(strings.TrimRight(line[i+len("PUSH_REPLY,"):], "' "), ",") {
+		if f := strings.Fields(opt); len(f) >= 2 && f[0] == "ifconfig" {
+			return f[1]
+		}
+	}
+	return ""
 }

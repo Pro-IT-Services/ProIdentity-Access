@@ -26,7 +26,8 @@ param(
     [switch]$SkipUI,
     [switch]$SkipServerPackage,
     # Authenticode-sign our own binaries + installer with Azure Artifact Signing.
-    # On by default; -SkipSign produces an unsigned local build.
+    # On by default; -SkipSign produces an unsigned local build. Only such builds
+    # accept an unsigned installer as an update, so it needs -SkipServerPackage.
     [switch]$SkipSign,
     # Azure signing metadata JSON (endpoint/account/profile). Defaults to the
     # per-user guide file; override with $env:ARTIFACT_SIGNING_METADATA.
@@ -38,11 +39,18 @@ $ErrorActionPreference = "Stop"
 $Root   = $PSScriptRoot
 $BinDir = "$Root\build\bin"
 
+if ($SkipSign -and -not $SkipServerPackage) {
+    Write-Host "  ERROR: installed apps refuse an unsigned update. Add -SkipServerPackage to keep this build out of the update feed." -ForegroundColor Red; exit 1
+}
+# The company installed apps expect in an installer's signature.
+$Publisher = [regex]::Match((Get-Content "$Root\internal\daemon\authenticode_windows.go" -Raw), 'updatePublisher = "([^"]+)"').Groups[1].Value
+if (-not $Publisher) { throw "updatePublisher not found in authenticode_windows.go" }
+
 # ---------------------------------------------------------------------------
 # Code signing (Azure Artifact Signing — PRO IT SERVICES s.r.o.)
 # Signs only our own files (app exe, daemon exe, MSI). Third-party binaries
 # (OpenVPN, OpenSSL, wintun, driver MSMs) keep their vendor signatures and are
-# never re-signed. Guide: C:\Users\Marko\signing\README.md
+# never re-signed.
 # ---------------------------------------------------------------------------
 function Resolve-SignTool {
     $c = Get-Command signtool.exe -ErrorAction SilentlyContinue
@@ -93,6 +101,9 @@ function Invoke-Sign {
         if ($sig.Status -ne 'Valid') {
             Write-Host "  ERROR: signature not Valid on $([IO.Path]::GetFileName($p)): $($sig.Status)" -ForegroundColor Red; exit 1
         }
+        if ($sig.SignerCertificate.Subject -cnotmatch "(^|, )O=$([regex]::Escape($Publisher))(,|$)") {
+            Write-Host "  ERROR: $([IO.Path]::GetFileName($p)) is not signed by $Publisher, so installed apps would refuse the update: $($sig.SignerCertificate.Subject)" -ForegroundColor Red; exit 1
+        }
     }
 }
 
@@ -126,12 +137,13 @@ foreach ($t in @(
 if ($missing) { exit 1 }
 
 $extOut = wix extension list --global 2>&1
-if ($LASTEXITCODE -ne 0 -or ($extOut -notmatch "WixToolset\.UI")) {
+# Pinned to 4.0.6: wix 4 picks the newest cached version, and 5.x won't load.
+if ($LASTEXITCODE -ne 0 -or ($extOut -notmatch "WixToolset\.UI\.wixext 4\.0\.6")) {
     Write-Host "  Installing WixToolset.UI.wixext..." -ForegroundColor Yellow
     wix extension add "WixToolset.UI.wixext/4.0.6" --global
     if ($LASTEXITCODE -ne 0) { exit 1 }
 }
-if ($extOut -notmatch "WixToolset\.Util") {
+if ($extOut -notmatch "WixToolset\.Util\.wixext 4\.0\.6") {
     Write-Host "  Installing WixToolset.Util.wixext..." -ForegroundColor Yellow
     wix extension add "WixToolset.Util.wixext/4.0.6" --global
     if ($LASTEXITCODE -ne 0) { exit 1 }
@@ -153,6 +165,12 @@ if (-not (Test-Path $wintunDll)) {
 } else {
     Write-Host "[0/4] Wintun -- already present, skipping" -ForegroundColor DarkGray
 }
+# wintun 0.14.1 amd64, signed by WireGuard LLC. It's built into the service, so
+# the same check whether it was just downloaded or was already here.
+$wintunSha256 = "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce"
+if ((Get-FileHash -LiteralPath $wintunDll -Algorithm SHA256).Hash.ToLower() -ne $wintunSha256) {
+    throw "wintun.dll does not match the pinned hash: $wintunDll"
+}
 
 # ---------------------------------------------------------------------------
 # Step 1 -- Frontend (React + TypeScript)
@@ -160,9 +178,9 @@ if (-not (Test-Path $wintunDll)) {
 if ($SkipUI) {
     Write-Host "[1/4] Frontend -- skipped (-SkipUI)" -ForegroundColor DarkGray
 } else {
-    Write-Host "[1/4] Frontend -- npm install" -ForegroundColor Green
+    Write-Host "[1/4] Frontend -- npm ci" -ForegroundColor Green
     Push-Location "$Root\frontend"
-    npm install --prefer-offline --no-audit --no-fund
+    npm ci --prefer-offline --no-audit --no-fund
     if ($LASTEXITCODE -ne 0) { Pop-Location; exit 1 }
 
     Write-Host "[1/4] Frontend -- npm run build" -ForegroundColor Green
@@ -179,7 +197,8 @@ Push-Location $Root
 # -s skips the frontend build inside wails; step 1 already handled it
 Remove-Item "$BinDir\ProIdentity.exe" -Force -ErrorAction SilentlyContinue
 Remove-Item "$BinDir\ProIdentity Access.exe" -Force -ErrorAction SilentlyContinue
-wails build -platform windows/amd64 -s -ldflags "-X wg-client/internal/update.Version=$Version"
+# -trimpath keeps this computer's folder names out of the binaries.
+wails build -platform windows/amd64 -s -trimpath -ldflags "-X wg-client/internal/update.Version=$Version"
 if ($LASTEXITCODE -ne 0) { Pop-Location; exit 1 }
 Pop-Location
 
@@ -195,7 +214,9 @@ Write-Host "[3/4] Daemon -- go build (windows/amd64)" -ForegroundColor Green
 Push-Location $Root
 $env:GOOS   = "windows"
 $env:GOARCH = "amd64"
-go build -ldflags="-s -w -X wg-client/internal/update.Version=$Version" -o "build\bin\ProIdentity Daemon.exe" .\cmd\daemon
+$ldflags = "-s -w -X wg-client/internal/update.Version=$Version"
+if ($SkipSign) { $ldflags += " -X wg-client/internal/update.UnsignedBuild=true" }
+go build -trimpath -ldflags="$ldflags" -o "build\bin\ProIdentity Daemon.exe" .\cmd\daemon
 $rc = $LASTEXITCODE
 Remove-Item Env:\GOOS, Env:\GOARCH -ErrorAction SilentlyContinue
 Pop-Location
@@ -225,8 +246,8 @@ $OpenVPNDir = "$Root\build\third_party\openvpn-windows"
 
 Push-Location "$Root\installer"
 wix build "Product.wxs" `
-    -ext WixToolset.UI.wixext `
-    -ext WixToolset.Util.wixext `
+    -ext WixToolset.UI.wixext/4.0.6 `
+    -ext WixToolset.Util.wixext/4.0.6 `
     -d Version=$Version `
     -d OpenVPNDir=$OpenVPNDir `
     -arch x64 `

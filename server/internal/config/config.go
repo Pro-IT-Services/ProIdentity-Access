@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -101,12 +102,42 @@ func Load(path string) (*Config, error) {
 		return nil, fmt.Errorf("auth.jwt_secret must be set")
 	}
 	if os.Getenv("PROIDENTITY_ALLOW_INSECURE_DEFAULTS") != "1" {
-		if cfg.Auth.JWTSecret == "change-this-to-a-random-secret-in-production" || len(cfg.Auth.JWTSecret) < 32 {
+		if isPlaceholderSecret(cfg.Auth.JWTSecret) || len(cfg.Auth.JWTSecret) < 32 {
 			return nil, fmt.Errorf("auth.jwt_secret must be at least 32 characters and not use the default placeholder")
+		}
+		// The DSN is checked as text: the password sits in the middle of it.
+		if isPlaceholderSecret(cfg.Database.DSN) {
+			return nil, fmt.Errorf("database.dsn still uses a placeholder password from the example configuration")
 		}
 	}
 	return &cfg, nil
 }
+
+// placeholderSecrets are the values shipped in config.example.yaml and
+// docker/.env.example. They are public, so running with one means no secret.
+var placeholderSecrets = []string{
+	"change-this-to-a-random-secret-in-production",
+	"replace-with-random-secret-at-least-32-characters",
+	"set-with-PROIDENTITY_JWT_SECRET",
+	"change-this-db-password",
+	"replace-with-random-db-password",
+	"replace-with-random-root-password",
+	"replace-with-random-admin-password",
+}
+
+// isPlaceholderSecret reports whether s is, or contains, a published placeholder.
+func isPlaceholderSecret(s string) bool {
+	for _, p := range placeholderSecrets {
+		if strings.Contains(s, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsPlaceholderSecret is isPlaceholderSecret for secrets read elsewhere (the
+// first admin's password comes from the environment).
+func IsPlaceholderSecret(s string) bool { return isPlaceholderSecret(s) }
 
 // parseDurationDefault parses a Go duration string, falling back to def when
 // empty. A non-empty but invalid or non-positive value is an error.

@@ -2,7 +2,7 @@
   "$schema": "https://wails.io/schemas/config.v2.json",
   "name": "ProIdentity Access",
   "outputfilename": "ProIdentity Access",
-  "frontend:install": "npm install",
+  "frontend:install": "npm ci",
   "frontend:build": "npm run build",
   "frontend:dev:watcher": "npm run dev",
   "frontend:dev:serverUrl": "auto",
@@ -13,7 +13,7 @@
   },
   "info": {
     "productName": "ProIdentity Access",
-    "productVersion": "0.7.25",
+    "productVersion": "0.7.37",
     "productIdentifier": "com.proitservices.proidentity.access",
     "copyright": "Copyright 2026 Pro-IT-Services",
     "comments": "Managed WireGuard VPN access client"

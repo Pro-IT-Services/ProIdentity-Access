@@ -108,7 +108,11 @@ func (a *App) connectWGProfile(key string) error {
 	}
 	a.teardownWGProfile(id, false) // a stale local tunnel; the claim below renews
 
-	name, config, err := mc.ClaimWireGuardProfile(id)
+	var name, config string
+	err = a.reachServer(mc, func() (err error) {
+		name, config, err = mc.ClaimWireGuardProfile(id)
+		return err
+	})
 	if err != nil {
 		var inUse *managed.WGProfileInUseError
 		if errors.As(err, &inUse) {
@@ -316,8 +320,9 @@ func (a *App) wgpTunnelID(key string) string {
 }
 
 // withPersistentKeepalive adds a 25 s keepalive to each [Peer] that has
-// none. The service drops a one-time tunnel that goes minutes without a
-// handshake, which an idle connection without keepalive would.
+// none. A one-time tunnel that receives nothing for minutes is dropped (by
+// the app, or the service when the app isn't running), which would happen to
+// an idle connection without keepalive.
 func withPersistentKeepalive(config string) string {
 	lines := strings.Split(config, "\n")
 	out := make([]string, 0, len(lines)+2)

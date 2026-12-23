@@ -6,12 +6,21 @@ DAEMON_PLIST=/Library/LaunchDaemons/com.proitservices.proidentity.access.daemon.
 AGENT_PLIST=/Library/LaunchAgents/com.proitservices.proidentity.access-ui.plist
 LOG_DIR=/Library/Logs/ProIdentity
 
-# Ensure log directory exists
+# The daemon writes the OpenVPN logs as root, so their folder has to be a real one
+# that belongs to root: not a link, and not one somebody else made.
+if [ -L "$LOG_DIR" ] || { [ -e "$LOG_DIR" ] && [ "$(stat -f %u "$LOG_DIR")" != "0" ]; }; then
+    mv "$LOG_DIR" "$LOG_DIR.untrusted-$(date +%s)" || true
+fi
 mkdir -p "$LOG_DIR"
+chown root:wheel "$LOG_DIR"
+chmod 755 "$LOG_DIR"
 
 # Make daemon and uninstaller executable
 chmod 755 "$DAEMON"
 chmod +x "/Applications/ProIdentity Access Uninstaller.app/Contents/MacOS/ProIdentity Uninstaller" 2>/dev/null || true
+
+# Copies that macOS put next to an older app because their identifiers differed.
+rm -rf "/Applications/ProIdentity Access"*.localized
 
 # Write the LaunchDaemon plist (daemon --install uses its own path)
 "$DAEMON" --install

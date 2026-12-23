@@ -10,10 +10,10 @@
 # installer/THIRD-PARTY-NOTICES.txt. Bump a version together with its hash.
 set -euo pipefail
 
-OPENVPN_VERSION=2.7.7
-OPENVPN_SHA256=3ab8f48fd6c26d49ba2333a092433949afdb5c85c0e6a1ff265784fbc04a2463
-OPENSSL_VERSION=3.5.8
-OPENSSL_SHA256=a8f84a39918ec6415ce765d9b429d313ba97b8143169c172e734b9514464f5b2
+OPENVPN_VERSION=2.7.10
+OPENVPN_SHA256=0584613ade97a5ab67bf3e7b99feaaf6a70d50f8a2600a66cc32ed2458d64d63
+OPENSSL_VERSION=3.5.10
+OPENSSL_SHA256=809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03
 LZ4_VERSION=1.10.0
 LZ4_SHA256=537512904744b35e232912055ccf8ec66d768639ff3abe5788d90d792ec5f48b
 LZO_VERSION=2.10
@@ -22,11 +22,21 @@ LZO_SHA256=c0f892943208266f9b6543b3ae308fab6284c5c90e627931446fb49b4221a072
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="$REPO_ROOT/build/third_party/openvpn-macos"
 WORK="$REPO_ROOT/build/third_party/openvpn-macos-work"
-PREFIX="$WORK/prefix"
+# Where OpenSSL looks for its settings and modules is built in. It has to be a
+# folder only root can write to, not one on the build computer: openvpn runs as
+# root and would load code named there. The libraries are only staged in WORK.
+INSTALL_DIR=/Library/ProIdentity/openvpn
+STAGE="$WORK/stage"
+PREFIX="$STAGE$INSTALL_DIR"
 MIN_MACOS=12.0
 JOBS=$(sysctl -n hw.ncpu)
 
-if [[ -x "$OUT/openvpn" && "${1:-}" != "--force" ]]; then
+# Fails if the binary has a path in someone's home folder built in.
+no_home_paths() {
+    ! LC_ALL=C grep -aq "/Users/" "$1"
+}
+
+if [[ -x "$OUT/openvpn" && "${1:-}" != "--force" ]] && no_home_paths "$OUT/openvpn"; then
     echo "  OpenVPN for macOS already built ($OUT)"
     exit 0
 fi
@@ -56,8 +66,9 @@ esac
 
 echo "  OpenSSL $OPENSSL_VERSION"
 (cd "openssl-$OPENSSL_VERSION" &&
-    ./Configure "$SSL_TARGET" no-shared no-tests no-docs no-apps --prefix="$PREFIX" --libdir=lib >/dev/null &&
-    make -j"$JOBS" >/dev/null && make install_sw >/dev/null)
+    ./Configure "$SSL_TARGET" no-shared no-module no-tests no-docs no-apps \
+        --prefix="$INSTALL_DIR" --openssldir="$INSTALL_DIR/ssl" --libdir=lib >/dev/null &&
+    make -j"$JOBS" >/dev/null && make install_sw DESTDIR="$STAGE" >/dev/null)
 
 echo "  LZ4 $LZ4_VERSION"
 (cd "lz4-$LZ4_VERSION/lib" &&
@@ -75,7 +86,7 @@ echo "  OpenVPN $OPENVPN_VERSION"
     ./configure \
         --disable-shared --enable-static \
         --disable-plugins --disable-plugin-auth-pam --disable-plugin-down-root \
-        --disable-pkcs11 --disable-debug \
+        --disable-pkcs11 --disable-debug --disable-dns-updown-by-default \
         CPPFLAGS="-I$PREFIX/include" LDFLAGS="-L$PREFIX/lib" \
         OPENSSL_CFLAGS="-I$PREFIX/include" \
         OPENSSL_LIBS="$PREFIX/lib/libssl.a $PREFIX/lib/libcrypto.a" \
@@ -83,16 +94,31 @@ echo "  OpenVPN $OPENVPN_VERSION"
         LZO_CFLAGS="-I$PREFIX/include" LZO_LIBS="$PREFIX/lib/liblzo2.a" >/dev/null &&
     make -j"$JOBS" >/dev/null)
 
-cp "openvpn-$OPENVPN_VERSION/src/openvpn/openvpn" "$OUT/openvpn"
-cp "openvpn-$OPENVPN_VERSION/COPYING" "$OUT/COPYING"
-cp "openvpn-$OPENVPN_VERSION/COPYRIGHT.GPL" "$OUT/COPYRIGHT.GPL"
-strip -x "$OUT/openvpn"
+# It goes to OUT only after the checks: the next build takes what's there.
+BIN="$WORK/openvpn"
+cp "openvpn-$OPENVPN_VERSION/src/openvpn/openvpn" "$BIN"
+strip -x "$BIN"
 
 # Only system libraries may remain.
-if otool -L "$OUT/openvpn" | tail -n +2 | grep -vE "^\s+/(usr/lib|System/Library)/"; then
+if otool -L "$BIN" | tail -n +2 | grep -vE "^\s+/(usr/lib|System/Library)/"; then
     echo "openvpn links against non-system libraries" >&2
     exit 1
 fi
-"$OUT/openvpn" --version | head -2
+if ! no_home_paths "$BIN"; then
+    echo "openvpn has paths from the build computer built in:" >&2
+    strings -a "$BIN" | grep "/Users/" | sort -u >&2
+    exit 1
+fi
+# The service sets the DNS servers (internal/daemon/openvpn_dns.go) and the package has
+# no dns-updown script, so openvpn mustn't look for one.
+"$BIN" --version > "$WORK/version.txt" || true
+if ! grep -q "enable_dns_updown_by_default=no" "$WORK/version.txt"; then
+    echo "openvpn would run a dns-updown script by default" >&2
+    exit 1
+fi
+head -2 "$WORK/version.txt"
+cp "openvpn-$OPENVPN_VERSION/COPYING" "$OUT/COPYING"
+cp "openvpn-$OPENVPN_VERSION/COPYRIGHT.GPL" "$OUT/COPYRIGHT.GPL"
+cp "$BIN" "$OUT/openvpn"
 rm -rf "$WORK"
 echo "  Built $OUT/openvpn"

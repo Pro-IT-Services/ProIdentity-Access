@@ -4,6 +4,7 @@ import { Sheet } from './ui/Sheet'
 import { Button } from './ui/Button'
 import { Input } from './ui/Input'
 import { managedCreatePushAuth, managedPollPushAuth } from '../wailsbridge'
+import { errorText } from '../lib/errorText'
 import { t } from '../i18n'
 
 interface Props {
@@ -67,7 +68,7 @@ export function TotpPromptSheet({ open, serverName, pushAuthEnabled, externalPus
               try {
                 await onPushRef.current?.(resp.request_id)
               } catch (e: any) {
-                setError(String(e?.message ?? e))
+                setError(errorText(e))
               } finally { setLoading(false) }
             } else if (status === 'denied' || status === 'expired') {
               stopPolling()
@@ -76,7 +77,8 @@ export function TotpPromptSheet({ open, serverName, pushAuthEnabled, externalPus
           } catch { /* keep polling */ }
         }, 2000)
       } catch (e: any) {
-        if (!cancelled) setError(e?.message ?? t('totp.pushCreateFailed'))
+        console.warn('push request failed', e)
+        if (!cancelled) setError(t('totp.pushCreateFailed'))
       }
     }
     startPush()
@@ -89,7 +91,7 @@ export function TotpPromptSheet({ open, serverName, pushAuthEnabled, externalPus
     try {
       await onSubmit(code)
     } catch (e: any) {
-      const msg = String(e?.message ?? e)
+      const msg = errorText(e)
       setError(msg.includes('totp') || msg.includes('2FA') ? t('totp.invalidCode') : msg)
       setCode('')
     } finally { setLoading(false) }

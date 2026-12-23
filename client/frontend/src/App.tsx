@@ -17,42 +17,45 @@ import { LoginSheet } from './components/LoginSheet'
 import { SettingsSheet } from './components/SettingsSheet'
 import { UpdatePrompt } from './components/UpdatePrompt'
 import { TotpPromptSheet } from './components/TotpPromptSheet'
-import { TrayMiniDashboard } from './components/tray/TrayMiniDashboard'
+import { DashboardView } from './components/dashboard/DashboardView'
+import { useDashboardStore } from './stores/useDashboardStore'
+import { useLocalNetworkStore, isLocalServer } from './stores/useLocalNetworkStore'
+import { LocalNetworkDialog, LocalNetworkChecking } from './components/LocalNetworkDialog'
 import { Sheet } from './components/ui/Sheet'
 import SetupWizard from './components/SetupWizard'
+import AccountSetupWizard from './components/AccountSetupWizard'
+import { useAccountSetupStore } from './stores/useAccountSetupStore'
 import ErrorBoundary from './components/ErrorBoundary'
 import { ToastContainer, toast } from './components/ui/Toast'
 import { t } from './i18n'
+import { errorText } from './lib/errorText'
+import { isMac } from './lib/platform'
 import {
   getUpdateState,
+  isSetupRequiredError,
   managedConnectServerPush,
   managedCreatePushAuth,
   managedDisconnectByTunnelID,
   managedDisconnectOpenVPN,
+  managedLocalNetwork,
   managedPollPushAuth,
-  placeTrayWindow,
 } from './wailsbridge'
-import type { ServerInfo, StatsInfo, TunnelInfo } from './types'
+import type { LocalNetworkResult, ServerInfo, StatsInfo, TunnelInfo } from './types'
 import type { OpenVPNStatus, UpdateState, ServerReachability } from './wailsbridge'
-import {
-  ScreenGetAll,
-  WindowCenter,
-  WindowHide,
-  WindowSetAlwaysOnTop,
-  WindowSetMaxSize,
-  WindowSetMinSize,
-  WindowSetPosition,
-  WindowSetSize,
-  WindowShow,
-  WindowUnminimise,
-} from '../wailsjs/runtime/runtime'
+import { WindowSetAlwaysOnTop, WindowShow, WindowUnminimise } from '../wailsjs/runtime/runtime'
 
 const LAST_SERVER_KEY = 'proidentity:lastServerId'
-// Longer than the slowest connect the app itself allows (a session request, then
-// up to 25 s trying the server's addresses, see connectCandidatesTimeout in
-// app.go). Giving up sooner would report "not connected" while the tunnel is
+// Longer than the slowest connect the app itself allows: a session request, up
+// to 40 s to tell whether a dead tunnel is in the way and one more request
+// (reachServer in app_sleep.go), then up to 25 s trying the server's addresses
+// (connectCandidatesTimeout in app.go). Giving up sooner would report "not connected" while the tunnel is
 // still coming up behind the message.
-const CONNECT_TIMEOUT_MS = 45_000
+const CONNECT_TIMEOUT_MS = 100_000
+// Dashboards: refresh every few minutes while shown, rarely otherwise (to
+// notice one being assigned), and on window focus at most this often.
+const DASH_REFRESH_VISIBLE_MS = 3 * 60_000
+const DASH_REFRESH_HIDDEN_MS = 15 * 60_000
+const DASH_FOCUS_MIN_GAP_MS = 20_000
 
 /** Rejects with a "Connect: timed out" error if p takes longer than ms. */
 function withConnectTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
@@ -112,6 +115,7 @@ export default function App() {
   const { tunnels, refresh, updateStats, updateTunnel, selectedId, setSelected, connect, disconnect } = useTunnelStore()
   const { servers, loadSettings, loadServers, connectServer, settings, logout } = useManagedStore()
   const { setupDone, checkSetup } = useSetupStore()
+  const accountSetupOpen = useAccountSetupStore(s => s.open)
   const pushSample = useTrafficHistory(s => s.pushSample)
   const resetHistory = useTrafficHistory(s => s.reset)
   const ovpnSessions = useOpenVPNStore(s => s.sessions)
@@ -124,7 +128,8 @@ export default function App() {
   const [showSettings, setShowSettings]   = useState(false)
   const [setupChecked, setSetupChecked]   = useState(false)
   const [wizardFromSettings, setWizardFromSettings] = useState(false)
-  const [trayPopoverOpen, setTrayPopoverOpen] = useState(false)
+  const [showDashboard, setShowDashboard] = useState(false)
+  const hasDashboards = useDashboardStore(s => s.dashboards.length > 0)
 
   // TOTP prompt for connect-time 2FA. Stores the server pending verification.
   const [totpForServer, setTotpForServer] = useState<ServerInfo | null>(null)
@@ -140,6 +145,9 @@ export default function App() {
   // the orb, regardless of how long the daemon takes to ack.
   const [pendingServerId, setPendingServerId] = useState<string | null>(null)
 
+  // Connect pressed on a server whose own network the device is on.
+  const [localAsk, setLocalAsk] = useState<ServerInfo | null>(null)
+
   // Last successfully-connected managed server — survives reload via localStorage.
   const [lastServerId, setLastServerIdState] = useState<string | null>(() => {
     try { return localStorage.getItem(LAST_SERVER_KEY) } catch { return null }
@@ -150,10 +158,8 @@ export default function App() {
   }, [])
 
   useEffect(() => {
-    const isMac = /Macintosh|MacIntel|MacPPC|Mac68K/.test(navigator.userAgent)
     document.documentElement.style.setProperty('--titlebar-height', isMac ? '80px' : '16px')
-    document.documentElement.style.setProperty('--tray-safe-top', isMac ? '44px' : '0px')
-    document.documentElement.style.setProperty('--tray-safe-left', '16px')
+    document.documentElement.style.setProperty('--window-drag', isMac ? 'drag' : 'no-drag')
   }, [])
 
   useEffect(() => { checkSetup().finally(() => setSetupChecked(true)) }, [])
@@ -173,6 +179,73 @@ export default function App() {
     loadServers()
     const t = setInterval(loadServers, 10_000)
     return () => clearInterval(t)
+  }, [settings.logged_in])
+
+  // Dashboards: fetched at sign-in (the entry shows only when there is one),
+  // when opened, on window focus, and every few minutes while shown.
+  useEffect(() => {
+    if (!settings.logged_in || !settings.username) {
+      useDashboardStore.getState().reset()
+      setShowDashboard(false)
+      return
+    }
+    const username = settings.username
+    const refreshDash = () => { void useDashboardStore.getState().refresh(username) }
+    refreshDash()
+    let last = Date.now()
+    const onFocus = () => {
+      if (document.visibilityState === 'hidden' || Date.now() - last < DASH_FOCUS_MIN_GAP_MS) return
+      last = Date.now()
+      refreshDash()
+    }
+    window.addEventListener('focus', onFocus)
+    document.addEventListener('visibilitychange', onFocus)
+    const timer = setInterval(() => {
+      if (document.visibilityState === 'hidden') return
+      last = Date.now()
+      refreshDash()
+    }, showDashboard ? DASH_REFRESH_VISIBLE_MS : DASH_REFRESH_HIDDEN_MS)
+    return () => {
+      window.removeEventListener('focus', onFocus)
+      document.removeEventListener('visibilitychange', onFocus)
+      clearInterval(timer)
+    }
+  }, [settings.logged_in, settings.username, showDashboard])
+
+  // Disable VPN on local network: the app checks at sign-in/start, every few
+  // minutes and after a tunnel goes down, and pushes the verdicts; a window
+  // focus asks for a check too (the app skips it if the last is recent).
+  useEffect(() => {
+    if (!settings.logged_in) {
+      useLocalNetworkStore.getState().reset()
+      return
+    }
+    const st = useLocalNetworkStore.getState()
+    void st.load()
+    const onFocus = () => {
+      if (document.visibilityState === 'hidden') return
+      managedLocalNetwork(true).then(st.apply).catch(() => {})
+    }
+    window.addEventListener('focus', onFocus)
+    document.addEventListener('visibilitychange', onFocus)
+    return () => {
+      window.removeEventListener('focus', onFocus)
+      document.removeEventListener('visibilitychange', onFocus)
+    }
+  }, [settings.logged_in, settings.username])
+
+  // The last dashboard was taken away: back to the status view.
+  useEffect(() => {
+    if (!hasDashboards && showDashboard) setShowDashboard(false)
+  }, [hasDashboards, showDashboard])
+
+  // The installed version and update state come from the service; show them as
+  // soon as someone is signed in, not only after the first check.
+  useEffect(() => {
+    if (!settings.logged_in) return
+    getUpdateState()
+      .then(st => { if (!useUpdateStore.getState().status) useUpdateStore.setState({ status: st }) })
+      .catch(() => {})
   }, [settings.logged_in])
 
   // Client updates: the ProIdentity service checks every few minutes on its
@@ -199,41 +272,6 @@ export default function App() {
       })
       .catch(() => {})
   }, [])
-
-  const openTrayPopover = useCallback(() => {
-    const isMac = /Macintosh|MacIntel|MacPPC|Mac68K/.test(navigator.userAgent)
-    const width = 430
-    const height = isMac ? 540 : 580
-    setTrayPopoverOpen(true)
-    if (settings.logged_in) {
-      loadServers().catch(() => {})
-    }
-    WindowSetMinSize(width, height)
-    WindowSetMaxSize(width, height)
-    WindowSetSize(width, height)
-
-    // Fallback (non-Windows): the Wails runtime, always on the primary screen.
-    // macOS keeps the popover top-right under the menu bar, next to the tray icon.
-    const placeWithRuntime = () => ScreenGetAll()
-      .then(screens => {
-        const screen = screens.find(s => s.isPrimary) ?? screens.find(s => s.isCurrent) ?? screens[0]
-        if (!screen) { WindowCenter(); return }
-        const x = Math.max(16, screen.width - width - 16)
-        const y = isMac ? 32 : Math.max(16, screen.height - height - 72)
-        WindowSetPosition(x, y)
-      })
-      .catch(() => WindowCenter())
-
-    // Windows: native placement in the primary monitor's work area (excludes the
-    // taskbar, handles DPI and multiple screens). Position first, then show.
-    placeTrayWindow(width, height)
-      .then(placed => (placed ? undefined : placeWithRuntime()))
-      .finally(() => {
-        WindowSetAlwaysOnTop(true)
-        WindowShow()
-        WindowUnminimise()
-      })
-  }, [loadServers, settings.logged_in])
 
   useEffect(() => {
     const rt = (window as any).runtime
@@ -297,7 +335,26 @@ export default function App() {
       loadServers()
       refresh()
     })
+    // The computer slept past the server's session timeout: the tunnel was dead
+    // and has been removed, so a new connect works right away.
+    rt.EventsOn('session.slept', () => {
+      toast(t('app.sessionSlept'), 'warning', 10_000)
+      loadServers()
+      refresh()
+    })
+    // The same without a sleep: nothing came through the tunnel any more.
+    rt.EventsOn('session.lost', () => {
+      toast(t('app.sessionLost'), 'warning', 10_000)
+      loadServers()
+      refresh()
+    })
+    // The server wants the account set up first (own password, 2FA): show the
+    // setup wizard instead of failing. The session stays.
+    rt.EventsOn('auth.setup_required', () => {
+      useAccountSetupStore.getState().openWizard()
+    })
     rt.EventsOn('auth.expired', () => {
+      useAccountSetupStore.getState().close()
       toast(t('app.sessionExpired'), 'warning', 8_000)
       useTunnelStore.setState({ tunnels: [], selectedId: null, stats: {}, loading: false })
       // Keep server_url + username + vpn_name so the login sheet is prefilled and
@@ -312,6 +369,7 @@ export default function App() {
       setShowLogin(true)
     })
     rt.EventsOn('installation_revoked', () => {
+      useAccountSetupStore.getState().close()
       toast(t('app.installationRevoked'), 'revoked', 0)
       useTunnelStore.setState({ tunnels: [], selectedId: null, stats: {}, loading: false })
       useManagedStore.setState({
@@ -323,9 +381,10 @@ export default function App() {
       try { localStorage.removeItem(LAST_SERVER_KEY) } catch { /* ignore */ }
       setLastServerIdState(null)
     })
-    rt.EventsOn('tray:popover', openTrayPopover)
-    rt.EventsOn('tray:show-main', () => setTrayPopoverOpen(false))
-  }, [openTrayPopover])
+    rt.EventsOn('localnetwork.changed', (...args: unknown[]) => {
+      useLocalNetworkStore.getState().apply(args[0] as LocalNetworkResult)
+    })
+  }, [])
 
   // Garbage-collect throughput history for tunnels that have been removed.
   useEffect(() => {
@@ -427,7 +486,13 @@ export default function App() {
       await withConnectTimeout(connectServer(srv), CONNECT_TIMEOUT_MS)
       rememberLastServer(srv.id)
     } catch (e: any) {
-      const msg = String(e?.message ?? e)
+      const msg = errorText(e)
+      if (isSetupRequiredError(e)) {
+        // The store has opened the account setup wizard.
+        setPendingServerId(null)
+        setPushApprovingServer(null)
+        return
+      }
       if (msg.includes('require_push_auth')) {
         if (pushConnectRef.current) pushConnectRef.current.cancelled = true
         const run = { serverId: srv.id, cancelled: false }
@@ -494,11 +559,24 @@ export default function App() {
     }
   }, [connectServer, loadServers, rememberLastServer])
 
+  // Connect pressed on a managed server: on that server's own network the VPN
+  // isn't needed, so ask first (Cancel is the default). The verdict is made
+  // fresh before acting (short busy state, at most ~3 s).
+  const connectManagedChecked = useCallback(async (srv: ServerInfo) => {
+    const local = await useLocalNetworkStore.getState().ensureFresh()
+    if (isLocalServer(local, srv.id)) {
+      setPendingServerId(null)
+      setLocalAsk(srv)
+      return
+    }
+    await connectManaged(srv)
+  }, [connectManaged])
+
   // Primary action — routes based on synthetic vs real, managed vs imported.
   const handleConnect = useCallback(async () => {
     const t = focusedTunnel
     if (!t) {
-      if (preferredManagedServer) await connectManaged(preferredManagedServer)
+      if (preferredManagedServer) await connectManagedChecked(preferredManagedServer)
       return
     }
     if (isOpenVPNTunnel(t)) return // started from the connections sheet
@@ -506,7 +584,7 @@ export default function App() {
       const serverId = t.id.replace('__synth_', '')
       const srv = servers.find(s => s.server.id === serverId)?.server ?? preferredManagedServer
       if (!srv) return
-      await connectManaged(srv)
+      await connectManagedChecked(srv)
     } else {
       try {
         await withConnectTimeout(connect(t.id), CONNECT_TIMEOUT_MS)
@@ -514,7 +592,7 @@ export default function App() {
         console.warn('connect failed', e)
       }
     }
-  }, [focusedTunnel, servers, preferredManagedServer, connectManaged, connect])
+  }, [focusedTunnel, servers, preferredManagedServer, connectManagedChecked, connect])
 
   // Disconnect any live connection by id (WireGuard tunnel or `ovpn:` session).
   const disconnectById = useCallback(async (id: string) => {
@@ -532,7 +610,7 @@ export default function App() {
         await disconnect(id)
       }
     } catch (e: any) {
-      toast(String(e?.message ?? e), 'warning', 6000)
+      toast(errorText(e), 'warning', 6000)
     }
   }, [disconnect, loadServers])
 
@@ -556,34 +634,33 @@ export default function App() {
     useSetupStore.setState({ setupDone: false, step: 'mode', mode: null, error: null })
   }, [])
 
-  const restoreMainWindow = useCallback(() => {
-    setTrayPopoverOpen(false)
-    WindowSetAlwaysOnTop(false)
-    WindowSetMaxSize(0, 0)
-    WindowSetMinSize(800, 580)
-    WindowSetSize(960, 660)
-    WindowCenter()
-  }, [])
-
-  const closeTrayPopover = useCallback(() => {
-    setTrayPopoverOpen(false)
-    WindowSetAlwaysOnTop(false)
-    WindowHide()
-  }, [])
-
   // When the update prompt appears (the service found an update), bring the
   // full window forward even if the app sits in the tray or behind other
   // windows. Briefly "always on top" gets past Windows' focus-steal guard.
   const updatePromptOpen = useUpdateStore(s => s.shouldPrompt())
   useEffect(() => {
     if (!updatePromptOpen) return
-    restoreMainWindow()
     WindowShow()
     WindowUnminimise()
     WindowSetAlwaysOnTop(true)
     const t = setTimeout(() => WindowSetAlwaysOnTop(false), 1500)
     return () => clearTimeout(t)
-  }, [updatePromptOpen, restoreMainWindow])
+  }, [updatePromptOpen])
+
+  const localNetworkDialog = (
+    <>
+      <LocalNetworkDialog
+        serverName={localAsk ? (localAsk.name || settings.vpn_name || '') : null}
+        onCancel={() => setLocalAsk(null)}
+        onConnectAnyway={() => {
+          const srv = localAsk
+          setLocalAsk(null)
+          if (srv) void connectManaged(srv)
+        }}
+      />
+      <LocalNetworkChecking />
+    </>
+  )
 
   if (!setupChecked) return null
   if (!setupDone) {
@@ -593,32 +670,11 @@ export default function App() {
     return <SetupWizard onClose={handleWizardClose} />
   }
 
-  const focusedStats = focusedTunnel && !isSynth(focusedTunnel)
-    ? useTunnelStore.getState().stats[focusedTunnel.id]
-    : undefined
-  const focusedHistory = focusedTunnel && !isSynth(focusedTunnel)
-    ? (useTrafficHistory.getState().history[focusedTunnel.id] ?? [])
-    : []
-
-  if (trayPopoverOpen) {
-    const authState =
-      pushApprovingServer ? 'approving'
-      : totpForServer ? (pushAuthAvailable ? 'approving' : 'required')
-      : settings.logged_in ? 'push'
-      : 'disabled'
+  // Account setup required by the organisation: nothing else works until done.
+  if (accountSetupOpen) {
     return (
       <ErrorBoundary>
-        <TrayMiniDashboard
-          tunnel={focusedTunnel}
-          stats={focusedStats}
-          history={focusedHistory}
-          settings={settings}
-          authState={authState}
-          onConnect={handleConnect}
-          onDisconnect={handleDisconnect}
-          onOpenApp={restoreMainWindow}
-          onClose={closeTrayPopover}
-        />
+        <AccountSetupWizard />
         <ToastContainer />
       </ErrorBoundary>
     )
@@ -635,19 +691,25 @@ export default function App() {
         onOpenConnections={() => setShowConns(true)}
         onOpenConfig={() => setShowConfig(true)}
         configEnabled={!!focusedTunnel && !isSynth(focusedTunnel) && !isOpenVPNTunnel(focusedTunnel) && !focusedTunnel.id.startsWith('wgp:')}
+        onToggleDashboard={settings.logged_in && hasDashboards ? () => setShowDashboard(v => !v) : undefined}
+        dashboardActive={showDashboard}
       />
 
       <ServerStatusBanner className="mx-4 mt-3 flex-shrink-0" />
 
       <main className="relative flex-1 overflow-hidden flex">
         <ErrorBoundary>
-          <MissionControl
-            tunnel={focusedTunnel}
-            onOpenConnections={() => setShowConns(true)}
-            onImport={settings.allow_personal_import !== false ? () => setShowImport(true) : undefined}
-            onConnect={handleConnect}
-            onDisconnect={handleDisconnect}
-          />
+          {showDashboard && hasDashboards ? (
+            <DashboardView onConnectManaged={connectManaged} onClose={() => setShowDashboard(false)} />
+          ) : (
+            <MissionControl
+              tunnel={focusedTunnel}
+              onOpenConnections={() => setShowConns(true)}
+              onImport={settings.allow_personal_import !== false ? () => setShowImport(true) : undefined}
+              onConnect={handleConnect}
+              onDisconnect={handleDisconnect}
+            />
+          )}
           <ActiveConnections focusedId={focusedTunnel?.id} onDisconnect={disconnectById} />
         </ErrorBoundary>
       </main>
@@ -664,7 +726,7 @@ export default function App() {
           <ConnectionsList
             onConnected={() => setShowConns(false)}
             onConnectIntent={handleConnectIntent}
-            onConnectManaged={connectManaged}
+            onConnectManaged={connectManagedChecked}
             onSignIn={() => { setShowConns(false); setShowLogin(true) }}
             onImportWireGuard={settings.allow_personal_import !== false ? () => { setShowConns(false); setShowImport(true) } : undefined}
           />
@@ -739,6 +801,7 @@ export default function App() {
         }}
       />
 
+      {localNetworkDialog}
       <UpdatePrompt />
       <ToastContainer />
     </div>

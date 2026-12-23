@@ -2,6 +2,7 @@ package session
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"log"
 	"strconv"
@@ -9,19 +10,45 @@ import (
 	"sync"
 	"time"
 
+	"github.com/go-sql-driver/mysql"
 	"github.com/google/uuid"
 	"github.com/jmoiron/sqlx"
 	"proidentity/internal/firewall"
+	"proidentity/internal/ippool"
 	"proidentity/internal/model"
 	portutil "proidentity/internal/ports"
 	"proidentity/internal/wireguard"
 )
 
+// ErrTooManySessions means the user already holds the maximum number of live sessions.
+var ErrTooManySessions = errors.New("too many active VPN sessions: disconnect one of your other devices first")
+
+// ErrSessionNotFound means the session doesn't exist, or no longer does.
+var ErrSessionNotFound = errors.New("session not found")
+
+// maxSessionsPerUser caps live sessions per user. Each one holds an address from
+// the server's pool, so one account could otherwise exhaust it for everybody.
+const maxSessionsPerUser = 10
+
+// peerControl is what sessions need from a WireGuard interface (faked in tests).
+type peerControl interface {
+	AddPeer(clientPubKey, assignedIP, presharedKey string) error
+	RemovePeer(clientPubKey string) error
+	SyncAllPeers(peers []wireguard.PeerEntry) error
+	PeerHandshakeAge(clientPubKey string) (time.Duration, error)
+}
+
+// clientRules is what sessions need from the firewall (faked in tests).
+type clientRules interface {
+	SyncClientRules(iface, clientIP string, rules []firewall.Rule) error
+	RemoveClient(iface, clientIP string) error
+}
+
 // Manager handles the full session lifecycle: create, keepalive, teardown.
 type Manager struct {
 	db       *sqlx.DB
-	registry *wireguard.Registry
-	fw       *firewall.Manager
+	server   func(serverID string) (*model.WGServer, peerControl, error) // a running server
+	fw       clientRules
 	settings func(key string) string // live settings lookup
 
 	// Per-session WireGuard preshared keys, by session ID. Kept only in
@@ -34,6 +61,17 @@ type Manager struct {
 	// being created can't install rules from grants a concurrent revocation
 	// has already removed (the revocation's resync runs after it).
 	fwMu sync.Mutex
+
+	// peerMu makes "read the sessions, then replace the peers" a single step,
+	// so a slower call can't bring back a peer that a later one left out.
+	peerMu sync.Mutex
+
+	// admitMu makes "count the user's sessions, then add one" a single step.
+	admitMu sync.Mutex
+
+	// OnEvent, when set before serving starts, is told about sessions starting
+	// ("connected") and ending ("disconnected").
+	OnEvent func(eventType, reason, userID, serverName, deviceName, sourceIP string)
 }
 
 type SessionMetadata struct {
@@ -44,15 +82,35 @@ type SessionMetadata struct {
 }
 
 func NewManager(db *sqlx.DB, registry *wireguard.Registry, fw *firewall.Manager, settings func(string) string) *Manager {
-	return &Manager{db: db, registry: registry, fw: fw, settings: settings, psks: map[string]string{}}
+	server := func(serverID string) (*model.WGServer, peerControl, error) {
+		inst, err := registry.Get(serverID)
+		if err != nil {
+			return nil, nil, err
+		}
+		return &inst.Server, inst.Manager, nil
+	}
+	return &Manager{db: db, server: server, fw: fw, settings: settings, psks: map[string]string{}}
 }
 
 // CreateSession allocates an IP on the given server, adds a WG peer, installs firewall rules,
 // and returns the full WireGuard client config string.
 func (m *Manager) CreateSession(userID, serverID, clientPubKey string, meta SessionMetadata) (*model.Session, string, []EndpointCandidate, error) {
-	inst, err := m.registry.Get(serverID)
+	server, peers, err := m.server(serverID)
 	if err != nil {
 		return nil, "", nil, fmt.Errorf("server not available: %w", err)
+	}
+
+	// A new session from a device replaces its earlier one on that server.
+	if meta.DeviceID != "" {
+		var earlier []model.Session
+		if err := m.db.Select(&earlier, "SELECT * FROM sessions WHERE user_id=? AND server_id=? AND device_id=?", userID, serverID, meta.DeviceID); err == nil {
+			for _, s := range earlier {
+				s := s
+				if err := m.deleteSession(&s, "replaced", true); err != nil {
+					log.Printf("warn: replace session %s: %v", s.ID, err)
+				}
+			}
+		}
 	}
 
 	sessionID := uuid.New().String()
@@ -61,11 +119,20 @@ func (m *Manager) CreateSession(userID, serverID, clientPubKey string, meta Sess
 	if err != nil {
 		return nil, "", nil, err
 	}
+
+	// Held from the check to the row that counts against it, and no longer: what
+	// comes after runs wg and iptables, which must not hold up everyone's connect.
+	m.admitMu.Lock()
+	if err := m.checkSessionLimit(userID); err != nil {
+		m.admitMu.Unlock()
+		return nil, "", nil, err
+	}
 	m.setPSK(sessionID, psk)
 
 	// Allocate IP from the server's pool
 	assignedIP, err := AllocateIP(m.db, serverID, sessionID)
 	if err != nil {
+		m.admitMu.Unlock()
 		m.dropPSK(sessionID)
 		return nil, "", nil, fmt.Errorf("allocate ip: %w", err)
 	}
@@ -94,27 +161,33 @@ func (m *Manager) CreateSession(userID, serverID, clientPubKey string, meta Sess
 		sess.ID, sess.UserID, sess.ServerID, sess.ClientPublicKey, sess.AssignedIP,
 		sess.SourceIP, sess.DeviceID, sess.DeviceName, sess.UserAgent,
 	)
+	m.admitMu.Unlock()
 	if err != nil {
 		m.dropPSK(sessionID)
-		_ = ReleaseIP(m.db, serverID, assignedIP)
+		// An address that another session turns out to have stays taken.
+		// Freed, it would be the next one handed out, and refused, every time.
+		var dbErr *mysql.MySQLError
+		if !errors.As(err, &dbErr) || dbErr.Number != duplicateEntry {
+			m.releaseIP(sess)
+		}
 		return nil, "", nil, fmt.Errorf("insert session: %w", err)
 	}
 
 	// Add WireGuard peer then do a full config sync
-	if err := inst.Manager.AddPeer(clientPubKey, assignedIP, psk); err != nil {
+	if err := peers.AddPeer(clientPubKey, assignedIP, psk); err != nil {
 		_ = m.deleteSession(sess, "", false)
 		return nil, "", nil, fmt.Errorf("wg add peer: %w", err)
 	}
 	m.syncServerPeers(serverID)
 
-	resources, err := m.applyRules(inst.Server.InterfaceName, assignedIP, serverID, userID)
+	resources, err := m.applyRules(server.InterfaceName, sess)
 	if err != nil {
 		_ = m.deleteSession(sess, "", false)
 		return nil, "", nil, err
 	}
 
 	// Build WireGuard config from server info
-	srv := inst.Server
+	srv := *server
 	serverPubKey := srv.PublicKey
 	endpoints, err := m.resolvedEndpoints(srv)
 	if err != nil {
@@ -157,11 +230,24 @@ func (m *Manager) Keepalive(sessionID string) error {
 	if err != nil {
 		return err
 	}
-	n, _ := res.RowsAffected()
-	if n == 0 {
-		return fmt.Errorf("session not found")
+	if n, err := res.RowsAffected(); err != nil || n > 0 {
+		return err
+	}
+	// The database counts changed rows only, and a second keepalive in the same
+	// second changes nothing. The apps remove the VPN when told it has ended,
+	// so look whether it really has.
+	if live, err := m.sessionExists(sessionID); err != nil {
+		return err
+	} else if !live {
+		return ErrSessionNotFound
 	}
 	return nil
+}
+
+func (m *Manager) sessionExists(sessionID string) (bool, error) {
+	var n int
+	err := m.db.Get(&n, "SELECT COUNT(*) FROM sessions WHERE id=?", sessionID)
+	return n > 0, err
 }
 
 // Terminate explicitly tears down a session.
@@ -204,6 +290,33 @@ func (m *Manager) TerminateUserServerSessions(userID, serverID string) error {
 	return nil
 }
 
+// checkSessionLimit refuses another session for a user at the limit.
+func (m *Manager) checkSessionLimit(userID string) error {
+	var live int
+	if err := m.db.Get(&live, "SELECT COUNT(*) FROM sessions WHERE user_id=?", userID); err != nil {
+		return fmt.Errorf("count sessions: %w", err)
+	}
+	if live >= maxSessionsPerUser {
+		return ErrTooManySessions
+	}
+	return nil
+}
+
+// TerminateDeviceSessions ends every session of a device (it was revoked).
+func (m *Manager) TerminateDeviceSessions(deviceID string) error {
+	var sessions []model.Session
+	if err := m.db.Select(&sessions, "SELECT * FROM sessions WHERE device_id=?", deviceID); err != nil {
+		return err
+	}
+	for _, s := range sessions {
+		s := s
+		if err := m.deleteSession(&s, "device_revoked", true); err != nil {
+			log.Printf("warn: terminate session %s: %v", s.ID, err)
+		}
+	}
+	return nil
+}
+
 func (m *Manager) setPSK(sessionID, psk string) {
 	m.pskMu.Lock()
 	m.psks[sessionID] = psk
@@ -238,6 +351,25 @@ func (m *Manager) TerminateAll() {
 	}
 }
 
+// ClearPrevious ends the sessions a previous run left behind and frees their
+// addresses, also those of a session that was being ended when it stopped. Call
+// it once at the start, before anyone can connect.
+func (m *Manager) ClearPrevious() {
+	m.TerminateAll()
+	if err := ippool.FreeUnheld(m.db); err != nil {
+		log.Printf("warn: free addresses: %v", err)
+	}
+}
+
+// SessionTimeout is how many seconds a session lives without a keepalive.
+func (m *Manager) SessionTimeout() int {
+	seconds, _ := strconv.Atoi(m.settings("session_timeout"))
+	if seconds <= 0 {
+		return 90
+	}
+	return seconds
+}
+
 // StartWatchdog runs background goroutines for session expiry and dead-peer cleanup.
 func (m *Manager) StartWatchdog() {
 	// Expire sessions that stopped sending keepalives
@@ -260,16 +392,11 @@ func (m *Manager) StartWatchdog() {
 }
 
 func (m *Manager) expireStale() {
-	timeoutSec, _ := strconv.Atoi(m.settings("session_timeout"))
-	if timeoutSec <= 0 {
-		timeoutSec = 90
-	}
-
 	var stale []model.Session
 	err := m.db.Select(&stale, `
 		SELECT * FROM sessions
 		WHERE last_keepalive < DATE_SUB(NOW(), INTERVAL ? SECOND)`,
-		timeoutSec,
+		m.SessionTimeout(),
 	)
 	if err != nil || len(stale) == 0 {
 		return
@@ -304,12 +431,12 @@ func (m *Manager) cleanDeadPeers() {
 			continue
 		}
 
-		inst, err := m.registry.Get(*s.ServerID)
+		_, peers, err := m.server(*s.ServerID)
 		if err != nil {
 			continue
 		}
 
-		age, err := inst.Manager.PeerHandshakeAge(s.ClientPublicKey)
+		age, err := peers.PeerHandshakeAge(s.ClientPublicKey)
 		if err != nil {
 			// Peer is not present on the WireGuard interface at all — clean up
 			log.Printf("peer %s not on interface, cleaning session %s", s.ClientPublicKey[:8], s.ID)
@@ -331,67 +458,76 @@ func (m *Manager) cleanDeadPeers() {
 	}
 }
 
+// duplicateEntry is MariaDB's error number for breaking a unique index.
+const duplicateEntry = 1062
+
+// deleteSession ends a session. Several callers can want that at the same moment
+// (the person, an admin, the watchdog, a new session that replaces it), so the
+// row goes first, and only the caller that removed it cleans up. Cleaning up
+// twice would take the address from whoever has got it since.
+//
+// The address is freed last, when nothing of the old session uses it any more.
+// If the server stops before that, the next start frees it (ClearPrevious).
 func (m *Manager) deleteSession(sess *model.Session, reason string, emitEvent bool) error {
-	serverID := ""
-	if sess.ServerID != nil {
-		serverID = *sess.ServerID
+	res, err := m.db.Exec("DELETE FROM sessions WHERE id=?", sess.ID)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		return err // already ended by someone else
 	}
 
-	// Remove WG peer from the appropriate server
-	if serverID != "" {
-		if inst, err := m.registry.Get(serverID); err == nil {
-			if err := inst.Manager.RemovePeer(sess.ClientPublicKey); err != nil {
+	// The session's preshared key is gone for good: its config can't be reused.
+	m.dropPSK(sess.ID)
+
+	iface := ""
+	if sess.ServerID != nil {
+		if server, peers, err := m.server(*sess.ServerID); err == nil {
+			iface = server.InterfaceName
+			if err := peers.RemovePeer(sess.ClientPublicKey); err != nil {
 				log.Printf("warn: remove peer %s: %v", sess.ClientPublicKey, err)
 			}
 		}
+		// Full config sync after removal. It also brings back the peer of a
+		// newer session that uses the same key.
+		m.syncServerPeers(*sess.ServerID)
 	}
 
 	// Remove every firewall rule installed for this client address, whatever
 	// grant it came from. Recomputing them from the user's current grants
 	// would miss rules for grants revoked while the session was live.
-	iface := ""
-	if serverID != "" {
-		if inst, err := m.registry.Get(serverID); err == nil {
-			iface = inst.Server.InterfaceName
-		}
-	}
 	m.fwMu.Lock()
 	if err := m.fw.RemoveClient(iface, sess.AssignedIP); err != nil {
 		log.Printf("warn: remove fw rules %s: %v", sess.AssignedIP, err)
 	}
 	m.fwMu.Unlock()
 
-	// Release IP back to the server pool
-	if sess.ServerID != nil {
-		_ = ReleaseIP(m.db, *sess.ServerID, sess.AssignedIP)
-	}
-
-	// The session's preshared key is gone for good: its config can't be reused.
-	m.dropPSK(sess.ID)
-
-	// Delete DB record
-	_, err := m.db.Exec("DELETE FROM sessions WHERE id=?", sess.ID)
-	if err != nil {
-		return err
-	}
+	m.releaseIP(sess)
 	if emitEvent {
 		m.recordConnectionEvent("disconnected", reason, sess)
 	}
-
-	// Full config sync after removal
-	if serverID != "" {
-		m.syncServerPeers(serverID)
-	}
 	return nil
+}
+
+// releaseIP gives a session's address back to its server's pool.
+func (m *Manager) releaseIP(sess *model.Session) {
+	if sess.ServerID == nil {
+		return
+	}
+	if err := ReleaseIP(m.db, *sess.ServerID, sess.AssignedIP, sess.ID); err != nil {
+		log.Printf("warn: free address %s: %v (stays taken until the next start)", sess.AssignedIP, err)
+	}
 }
 
 // syncServerPeers rebuilds the complete peer list for a server from the DB
 // and does an atomic replace on the WireGuard interface.
 func (m *Manager) syncServerPeers(serverID string) {
-	inst, err := m.registry.Get(serverID)
+	_, control, err := m.server(serverID)
 	if err != nil {
 		return
 	}
+	m.peerMu.Lock()
+	defer m.peerMu.Unlock()
 	var sessions []model.Session
 	if err := m.db.Select(&sessions, "SELECT * FROM sessions WHERE server_id=?", serverID); err != nil {
 		log.Printf("warn: sync peers query server %s: %v", serverID, err)
@@ -411,22 +547,30 @@ func (m *Manager) syncServerPeers(serverID string) {
 			PresharedKey: psk,
 		})
 	}
-	if err := inst.Manager.SyncAllPeers(peers); err != nil {
+	if err := control.SyncAllPeers(peers); err != nil {
 		log.Printf("warn: sync peers server %s: %v", serverID, err)
 	}
 }
 
 // applyRules installs the firewall rules for one session from the user's
 // current grants, replacing whatever that client address had before.
-func (m *Manager) applyRules(iface, assignedIP, serverID, userID string) ([]firewall.Rule, error) {
+func (m *Manager) applyRules(iface string, sess *model.Session) ([]firewall.Rule, error) {
 	m.fwMu.Lock()
 	defer m.fwMu.Unlock()
-	resources, err := m.userResources(serverID, userID)
-	if err != nil {
-		return nil, fmt.Errorf("get resources for server %s: %w", serverID, err)
+	// Once the session has ended, its address may already belong to someone
+	// else. While its row is there it can't: deleteSession needs fwMu between
+	// removing the row and freeing the address.
+	if live, err := m.sessionExists(sess.ID); err != nil {
+		return nil, fmt.Errorf("look up session: %w", err)
+	} else if !live {
+		return nil, ErrSessionNotFound
 	}
-	if err := m.fw.SyncClientRules(iface, assignedIP, resources); err != nil {
-		return nil, fmt.Errorf("firewall rules for %s: %w", assignedIP, err)
+	resources, err := m.userResources(*sess.ServerID, sess.UserID)
+	if err != nil {
+		return nil, fmt.Errorf("get resources for server %s: %w", *sess.ServerID, err)
+	}
+	if err := m.fw.SyncClientRules(iface, sess.AssignedIP, resources); err != nil {
+		return nil, fmt.Errorf("firewall rules for %s: %w", sess.AssignedIP, err)
 	}
 	return resources, nil
 }
@@ -488,11 +632,11 @@ func (m *Manager) ResyncAll() {
 			}
 			continue
 		}
-		inst, err := m.registry.Get(*s.ServerID)
+		server, _, err := m.server(*s.ServerID)
 		if err != nil {
 			continue
 		}
-		if _, err := m.applyRules(inst.Server.InterfaceName, s.AssignedIP, *s.ServerID, s.UserID); err != nil {
+		if _, err := m.applyRules(server.InterfaceName, &s); err != nil && !errors.Is(err, ErrSessionNotFound) {
 			log.Printf("warn: resync rules session %s: %v", s.ID, err)
 		}
 	}
@@ -599,6 +743,15 @@ func (m *Manager) recordConnectionEvent(eventType, reason string, sess *model.Se
 		sess.SourceIP, sess.DeviceID, sess.DeviceName, sess.UserAgent,
 	); err != nil {
 		log.Printf("warn: record vpn %s event session %s: %v", eventType, sess.ID, err)
+	}
+	if m.OnEvent != nil {
+		deref := func(p *string) string {
+			if p == nil {
+				return ""
+			}
+			return *p
+		}
+		m.OnEvent(eventType, reason, sess.UserID, serverName.String, deref(sess.DeviceName), deref(sess.SourceIP))
 	}
 }
 

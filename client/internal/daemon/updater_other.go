@@ -12,7 +12,11 @@ const updatesSupported = false
 
 func prepareUpdateDir(string) error { return errors.New("updates are not supported on this platform") }
 
-func runInstaller(string, string, string, []ipc.Principal, func(error)) error {
+func holdPackage(string, string) (*heldPackage, error) {
+	return nil, errors.New("updates are not supported on this platform")
+}
+
+func runInstaller(*heldPackage, string, string, []ipc.Principal, func(error)) error {
 	return errors.New("updates are not supported on this platform")
 }
 

@@ -3,6 +3,8 @@ package wireguard
 import (
 	"fmt"
 	"log"
+	"net"
+	"slices"
 	"strings"
 	"sync"
 
@@ -19,10 +21,19 @@ type ServerInstance struct {
 	Manager *Manager
 }
 
+// serverRules is what servers need from the firewall (faked in tests).
+type serverRules interface {
+	EnsureSubnet(subnet string) error
+	RemoveSubnet(subnet string) error
+	EnsureInterface(iface string) error
+	RemoveInterface(iface string) error
+	RemoveClient(iface, clientIP string) error
+}
+
 // Registry manages multiple WireGuard server instances.
 type Registry struct {
 	db *sqlx.DB
-	fw *firewall.Manager
+	fw serverRules
 
 	mu      sync.RWMutex
 	servers map[string]*ServerInstance // server_id → instance
@@ -133,6 +144,11 @@ func (r *Registry) Create(name, endpoint string, port int, iface, subnet, dns st
 		TeardownInterface(iface)
 		return nil, fmt.Errorf("configure interface: %w", err)
 	}
+	if err := r.filterInterface(&srv, mgr); err != nil {
+		mgr.Close()
+		TeardownInterface(iface)
+		return nil, err
+	}
 
 	// Ensure firewall for this subnet
 	if err := r.fw.EnsureSubnet(subnet); err != nil {
@@ -149,6 +165,7 @@ func (r *Registry) Create(name, endpoint string, port int, iface, subnet, dns st
 	if err != nil {
 		mgr.Close()
 		TeardownInterface(iface)
+		r.unfilterInterface(iface)
 		return nil, fmt.Errorf("insert server: %w", err)
 	}
 
@@ -189,6 +206,10 @@ func (r *Registry) CreateExternal(name, endpoint string, port int, iface, pubKey
 	if err != nil {
 		return nil, fmt.Errorf("wgctrl: %w", err)
 	}
+	if err := r.filterInterface(&srv, mgr); err != nil {
+		mgr.Close()
+		return nil, err
+	}
 
 	if err := r.fw.EnsureSubnet(subnet); err != nil {
 		log.Printf("warn: firewall subnet %s: %v", subnet, err)
@@ -202,6 +223,7 @@ func (r *Registry) CreateExternal(name, endpoint string, port int, iface, pubKey
 	)
 	if err != nil {
 		mgr.Close()
+		r.unfilterInterface(iface)
 		return nil, fmt.Errorf("insert external server: %w", err)
 	}
 
@@ -232,7 +254,17 @@ func (r *Registry) Delete(serverID string) error {
 	}
 	r.mu.Unlock()
 
+	peersGone := false
 	if ok {
+		// The interface of an external server stays, so its peers have to go:
+		// otherwise the clients' tunnels would outlive the server.
+		if inst.Server.External {
+			if err := inst.Manager.SyncAllPeers(nil); err != nil {
+				log.Printf("warn: clear peers on %s: %v", inst.Server.InterfaceName, err)
+			} else {
+				peersGone = true
+			}
+		}
 		inst.Manager.Close()
 	}
 	// Always attempt to teardown using DB metadata — handles the orphaned-server case.
@@ -243,21 +275,31 @@ func (r *Registry) Delete(serverID string) error {
 		r.fw.RemoveSubnet(srv.Subnet)
 	}
 
-	// Remove the live sessions' ACCEPT rules before their rows go: once the
-	// rows are gone nothing knows those addresses, and the rules would keep
-	// granting access to the next server that reuses the interface or subnet.
+	// Remove the live sessions' ACCEPT rules, which would keep granting access
+	// to the next server that reuses the interface or subnet. The rows go
+	// first: an admin change at the same moment gives rules only to sessions
+	// that still exist, so it can't put them back.
 	var ips []string
 	if err := r.db.Select(&ips, "SELECT assigned_ip FROM sessions WHERE server_id=?", serverID); err != nil {
 		log.Printf("warn: list sessions of server %s: %v", serverID, err)
 	}
+	// Cascade: orphan sessions reference a non-existent server otherwise.
+	r.db.Exec("DELETE FROM sessions WHERE server_id=?", serverID)
 	for _, ip := range ips {
 		if err := r.fw.RemoveClient(srv.InterfaceName, ip); err != nil {
 			log.Printf("warn: remove fw rules %s: %v", ip, err)
 		}
 	}
+	if hasRow {
+		// Clients that may still be connected must stay filtered, or they would
+		// reach everything.
+		if exists, err := interfaceExists(srv.InterfaceName); peersGone || err == nil && !exists {
+			r.unfilterInterface(srv.InterfaceName)
+		} else {
+			log.Printf("warn: %s may still have clients of the deleted server: it stays blocked in the firewall", srv.InterfaceName)
+		}
+	}
 
-	// Cascade: orphan sessions reference a non-existent server otherwise.
-	r.db.Exec("DELETE FROM sessions WHERE server_id=?", serverID)
 	r.db.Exec("DELETE FROM ip_pool WHERE server_id=?", serverID)
 	r.db.Exec("DELETE FROM wg_server_endpoints WHERE server_id=?", serverID)
 	_, err := r.db.Exec("DELETE FROM wg_servers WHERE id=?", serverID)
@@ -352,11 +394,46 @@ func (r *Registry) AllFromDB() ([]model.WGServer, error) {
 	return servers, err
 }
 
+// filterInterface has the firewall filter a server's clients. Without the filter
+// the server must not run: its clients would reach everything.
+func (r *Registry) filterInterface(srv *model.WGServer, mgr *Manager) error {
+	if !strings.HasPrefix(srv.InterfaceName, "wg") {
+		log.Printf("WARNING: server %q uses interface %s. Its clients reach only what they were given, as on any other server, but new servers need an interface named wg*. Recreate it on one.", srv.Name, srv.InterfaceName)
+		// The filter drops what isn't allowed. On an interface that isn't a VPN,
+		// such as the network card, it would cut the host off. One that isn't
+		// there yet is fine: an external one can come up after us.
+		exists, err := interfaceExists(srv.InterfaceName)
+		if err != nil {
+			return fmt.Errorf("look for interface %s: %w", srv.InterfaceName, err)
+		}
+		if exists {
+			if _, err := mgr.ServerPublicKey(); err != nil {
+				return fmt.Errorf("%s is not a WireGuard interface: %w", srv.InterfaceName, err)
+			}
+		}
+	}
+	if err := r.fw.EnsureInterface(srv.InterfaceName); err != nil {
+		return fmt.Errorf("filter %s: %w", srv.InterfaceName, err)
+	}
+	return nil
+}
+
+func (r *Registry) unfilterInterface(iface string) {
+	if err := r.fw.RemoveInterface(iface); err != nil {
+		log.Printf("warn: remove fw rules for %s: %v", iface, err)
+	}
+}
+
+func interfaceExists(name string) (bool, error) {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return false, err
+	}
+	return slices.ContainsFunc(ifaces, func(i net.Interface) bool { return i.Name == name }), nil
+}
+
 // startServer brings up a single server (called at Start time).
 func (r *Registry) startServer(srv *model.WGServer) error {
-	if !strings.HasPrefix(srv.InterfaceName, "wg") {
-		log.Printf("WARNING: server %q uses interface %s: the VPN firewall only filters interfaces named wg*, so its clients' traffic is NOT filtered. Recreate it on a wg* interface.", srv.Name, srv.InterfaceName)
-	}
 	if !srv.External {
 		if err := SetupInterface(srv.InterfaceName, srv.Subnet, srv.Port, srv.PrivateKey); err != nil {
 			return fmt.Errorf("setup interface: %w", err)
@@ -366,6 +443,10 @@ func (r *Registry) startServer(srv *model.WGServer) error {
 	mgr, err := NewManager(srv.InterfaceName)
 	if err != nil {
 		return fmt.Errorf("wgctrl: %w", err)
+	}
+	if err := r.filterInterface(srv, mgr); err != nil {
+		mgr.Close()
+		return err
 	}
 
 	if !srv.External && srv.PrivateKey != "" {

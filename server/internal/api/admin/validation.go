@@ -13,8 +13,8 @@ import (
 )
 
 var (
-	// The firewall hooks VPN traffic by the "wg+" interface wildcard, so a
-	// server on any other name would forward and accept traffic unfiltered.
+	// The firewall's catch-all rules go by the "wg+" interface wildcard. A server on
+	// another name would be filtered only once it's known to the firewall.
 	ifaceRe = regexp.MustCompile(`^wg[A-Za-z0-9_.-]{0,13}$`)
 	labelRe = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$`)
 )
@@ -169,8 +169,29 @@ func validateSettingValue(key, value string) (string, error) {
 		return validateOrigin(value)
 	case "push_auth_enabled":
 		return validateBoolSetting(key, value)
-	case "allow_personal_import":
+	case "allow_personal_import", "require_2fa":
 		return validateBoolSetting(key, value)
+	case "device_binding":
+		switch strings.ToLower(strings.TrimSpace(value)) {
+		case "on", "off":
+			return strings.ToLower(strings.TrimSpace(value)), nil
+		}
+		return "", fmt.Errorf("device_binding must be on or off")
+	case "retention_traffic_days", "retention_denials_days", "retention_unclaimed_device_days":
+		return validateRetentionDays(key, value, 7)
+	case "retention_audit_days", "retention_connection_events_days":
+		return validateRetentionDays(key, value, 30)
+	case "notifications_enabled":
+		return validateBoolSetting(key, value)
+	case "notifications_admin_url":
+		value = strings.TrimSpace(value)
+		if value == "" {
+			return "", nil
+		}
+		if u, err := url.Parse(value); err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || len(value) > 500 {
+			return "", fmt.Errorf("notifications_admin_url must be an https address")
+		}
+		return value, nil
 	case "push_auth_api_key":
 		if strings.TrimSpace(value) == "" || value == configuredSecretMarker {
 			return "", nil
@@ -190,6 +211,16 @@ func validateBoolSetting(key, value string) (string, error) {
 	default:
 		return "", fmt.Errorf("%s must be true or false", key)
 	}
+}
+
+// validateRetentionDays: empty is the default, 0 keeps forever, and anything else
+// is at least min, so a mistake can't wipe nearly everything within the hour.
+func validateRetentionDays(key, value string, min int) (string, error) {
+	value = strings.TrimSpace(value)
+	if value == "" || value == "0" {
+		return value, nil
+	}
+	return validateIntSetting(key, value, min, 36500)
 }
 
 func validateIntSetting(key, value string, min, max int) (string, error) {

@@ -3,9 +3,11 @@ package api
 import (
 	"embed"
 	"io/fs"
+	"log"
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -17,6 +19,7 @@ import (
 	"proidentity/internal/audit"
 	"proidentity/internal/auth"
 	"proidentity/internal/config"
+	"proidentity/internal/notify"
 	"proidentity/internal/requestip"
 	"proidentity/internal/session"
 	"proidentity/internal/wireguard"
@@ -27,6 +30,7 @@ var uiFS embed.FS
 
 // Server is the HTTP API server.
 type Server struct {
+	notify *notify.Service
 	cfg      *config.Config
 	db       *sqlx.DB
 	sessions *session.Manager
@@ -38,6 +42,18 @@ type Server struct {
 
 func NewServer(cfg *config.Config, db *sqlx.DB, sessions *session.Manager, registry *wireguard.Registry, wa *webauthn.WebAuthn) *Server {
 	s := &Server{cfg: cfg, db: db, sessions: sessions, registry: registry, wa: wa, audit: audit.New(db)}
+	if db != nil {
+		s.notify = notify.New(db, s.setting, func() notify.Sender {
+			// A nil *Client must not become a non-nil Sender.
+			if c := s.notificationClient(); c != nil {
+				return c
+			}
+			return nil
+		})
+	}
+	if sessions != nil {
+		sessions.OnEvent = s.vpnEvent
+	}
 	s.router = s.buildRouter()
 	return s
 }
@@ -78,11 +94,15 @@ func (s *Server) buildRouter() *chi.Mux {
 			r.Use(s.auditMiddleware)
 
 			r.Get("/auth/me", s.handleMe)
+			r.Post("/auth/logout", s.handleLogout)
 			r.Get("/auth/permissions", s.handlePermCatalog)
 			r.Post("/auth/change-password", s.handleChangePassword)
 			r.Post("/auth/totp/setup", s.handleTOTPSetup)
 			r.Post("/auth/totp/confirm", s.handleTOTPConfirm)
-			r.Post("/auth/totp/disable", s.handleTOTPDisable)
+			r.With(rateLimit(10, time.Minute)).Post("/auth/totp/disable", s.handleTOTPDisable)
+			r.Get("/auth/setup", s.handleSetupStatus)
+			r.With(rateLimit(5, time.Minute)).Post("/auth/proidentity/enroll", s.handleProIdentityEnroll)
+			r.With(rateLimit(10, time.Minute)).Post("/auth/proidentity/confirm", s.handleProIdentityConfirm)
 			r.Post("/auth/passkey/register/begin", s.handlePasskeyRegisterBegin)
 			r.Post("/auth/passkey/register/finish", s.handlePasskeyRegisterFinish)
 			r.Get("/auth/passkeys", s.handleListPasskeys)
@@ -90,18 +110,22 @@ func (s *Server) buildRouter() *chi.Mux {
 
 			// Servers available to the current user
 			r.Get("/servers", s.handleListUserServers)
+			r.Get("/local-network", s.handleLocalNetwork)
 
-			// User config storage (encrypted WireGuard configs)
-			r.Get("/user/config-key", s.handleGetConfigKey)
+			// Dashboards assigned to the current user (empty: the apps show none)
+			r.Get("/dashboards", s.handleMyDashboards)
+
+			// User config storage (encrypted WireGuard configs). The key and the
+			// content together are the profile, so both go to own devices only.
+			r.With(s.requireOwnDevice).Get("/user/config-key", s.handleGetConfigKey)
 			r.Get("/user/configs", s.handleListUserConfigs)
-			r.Post("/user/configs", s.handleUploadUserConfig)
-			r.Get("/user/configs/{id}", s.handleDownloadUserConfig)
+			r.With(rateLimit(30, time.Minute)).Post("/user/configs", s.handleUploadUserConfig)
+			r.With(s.requireOwnDevice).Get("/user/configs/{id}", s.handleDownloadUserConfig)
 			r.Delete("/user/configs/{id}", s.handleDeleteUserConfig)
 
 			// Push auth (ProIdentity Cloud)
 			r.Post("/auth/push", s.handlePushAuthCreate)
 			r.Get("/auth/push/{id}", s.handlePushAuthPoll)
-			r.Post("/auth/push/verify-totp", s.handlePushVerifyTOTP)
 
 			// Sessions
 			r.With(rateLimit(60, time.Minute)).Post("/sessions", s.handleCreateSession)
@@ -114,11 +138,11 @@ func (s *Server) buildRouter() *chi.Mux {
 
 			// OpenVPN profiles assigned to the current user
 			r.Get("/openvpn/profiles", s.handleListOpenVPNProfiles)
-			r.Get("/openvpn/profiles/{id}/config", s.handleDownloadOpenVPNProfile)
+			r.With(s.requireOwnDevice).Get("/openvpn/profiles/{id}/config", s.handleDownloadOpenVPNProfile)
 
 			// WireGuard profiles assigned to the current user (one device at a time)
 			r.Get("/wireguard/profiles", s.handleListWGProfiles)
-			r.Post("/wireguard/profiles/{id}/claim", s.handleClaimWGProfile)
+			r.With(s.requireOwnDevice).Post("/wireguard/profiles/{id}/claim", s.handleClaimWGProfile)
 			r.Post("/wireguard/profiles/{id}/heartbeat", s.handleHeartbeatWGProfile)
 			r.Post("/wireguard/profiles/{id}/release", s.handleReleaseWGProfile)
 
@@ -129,10 +153,17 @@ func (s *Server) buildRouter() *chi.Mux {
 			// Users + their reach + direct server access
 			uh := &admin.UserHandler{
 				DB:          s.db,
+				Notify:      s.notify,
+				Confirm:     s.confirmAdmin,
+				PushAccount: func(id string) { s.syncPushUsers(id) },
 				EndSessions: func(userID string) { _ = s.sessions.TerminateUserSessions(userID) },
 				EndServerSessions: func(userID, serverID string) {
 					_ = s.sessions.TerminateUserServerSessions(userID, serverID)
 				},
+			}
+			ih := &admin.InstallationHandler{
+				DB:             s.db,
+				EndDeviceSessions: func(deviceID string) { _ = s.sessions.TerminateDeviceSessions(deviceID) },
 			}
 			r.With(RequirePerm(auth.PermUsersManage), s.resyncSessions).Group(func(r chi.Router) {
 				r.Get("/admin/users", uh.List)
@@ -140,6 +171,8 @@ func (s *Server) buildRouter() *chi.Mux {
 				r.Get("/admin/users/{id}", uh.Get)
 				r.Put("/admin/users/{id}", uh.Update)
 				r.Delete("/admin/users/{id}", uh.Delete)
+				r.Get("/admin/users/{id}/passkeys", uh.ListPasskeys)
+				r.Delete("/admin/users/{id}/passkeys/{pid}", uh.RemovePasskey)
 				r.Get("/admin/users/{id}/groups", uh.ListGroups)
 				r.Post("/admin/users/{id}/groups", uh.AddGroup)
 				r.Delete("/admin/users/{id}/groups/{gid}", uh.RemoveGroup)
@@ -150,8 +183,8 @@ func (s *Server) buildRouter() *chi.Mux {
 				r.Get("/admin/users/{id}/servers/{sid}/bundles", uh.ListBundles)
 				r.Post("/admin/users/{id}/servers/{sid}/bundles", uh.AddBundle)
 				r.Delete("/admin/users/{id}/servers/{sid}/bundles/{bid}", uh.RemoveBundle)
-				r.Get("/admin/installations", (&admin.InstallationHandler{DB: s.db}).List)
-				r.Delete("/admin/installations/{id}", (&admin.InstallationHandler{DB: s.db}).Delete)
+				r.Get("/admin/installations", ih.List)
+				r.Delete("/admin/installations/{id}", ih.Delete)
 				r.Get("/admin/user-configs", s.handleAdminListUserConfigs)
 				r.Delete("/admin/user-configs/{id}", s.handleAdminDeleteUserConfig)
 			})
@@ -210,6 +243,8 @@ func (s *Server) buildRouter() *chi.Mux {
 				r.Get("/admin/servers/{id}/bundles", svh.ListBundles)
 				r.Post("/admin/servers/{id}/bundles", svh.AddBundle)
 				r.Delete("/admin/servers/{id}/bundles/{bid}", svh.RemoveBundle)
+				r.Get("/admin/servers/{id}/local-network", svh.GetLocalNetwork)
+				r.Put("/admin/servers/{id}/local-network", svh.SetLocalNetwork)
 			})
 
 			// OpenVPN profiles + per-user assignments
@@ -242,6 +277,24 @@ func (s *Server) buildRouter() *chi.Mux {
 				r.Delete("/admin/wireguard/profiles/{id}/assignments/{userId}", s.handleAdminUnassignWG)
 			})
 
+			// Dashboards for the apps, and tiles of resources and bundles
+			r.With(RequirePerm(auth.PermDashboardsManage)).Group(func(r chi.Router) {
+				dh := &admin.DashboardHandler{DB: s.db, Confirm: s.confirmAdmin}
+				r.Get("/admin/dashboards", dh.List)
+				r.Post("/admin/dashboards", dh.Create)
+				r.Get("/admin/dashboards/options", dh.Options)
+				r.With(RequirePerm(auth.PermUsersManage)).Get("/admin/dashboards/preview", dh.Preview)
+				r.Put("/admin/dashboards/{id}", dh.Update)
+				r.Delete("/admin/dashboards/{id}", dh.Delete)
+				r.Put("/admin/dashboards/{id}/assignments", dh.SetAssignments)
+				r.Get("/admin/dashboard-items", dh.ListItems)
+				r.Post("/admin/dashboard-items", dh.CreateItem)
+				r.Put("/admin/dashboard-items/order", dh.Reorder)
+				r.Put("/admin/dashboard-items/{id}", dh.UpdateItem)
+				r.Delete("/admin/dashboard-items/{id}", dh.DeleteItem)
+				r.With(rateLimit(30, time.Minute)).Post("/admin/dashboard-images", dh.UploadImage)
+			})
+
 			// Sessions (live + terminate)
 			r.With(RequirePerm(auth.PermSessionsManage)).Group(func(r chi.Router) {
 				sh := &admin.SessionHandler{DB: s.db}
@@ -272,9 +325,27 @@ func (s *Server) buildRouter() *chi.Mux {
 			r.With(RequirePerm(auth.PermTopologyRead)).Get("/admin/topology",
 				(&admin.TopologyHandler{DB: s.db}).Get)
 
+			// Alerts to admins: full admins only (see notifications_admin.go).
+			r.With(RequireAdmin).Group(func(r chi.Router) {
+				r.Get("/admin/notifications", s.handleAdminNotifications)
+				r.Put("/admin/notifications/recipients", s.handleAdminSetRecipients)
+				r.Put("/admin/notifications/monitoring", s.handleAdminSetMonitoring)
+				r.Put("/admin/users/{id}/monitoring", s.handleAdminSetMonitoring)
+				r.With(rateLimit(5, time.Minute)).Post("/admin/notifications/test", s.handleAdminTestNotification)
+			})
+
+			// How an admin confirms a protected change. Open to any signed-in
+			// account: it only ever asks about, and asks, the caller.
+			r.Get("/admin/confirm", s.handleConfirmMethods)
+			r.With(rateLimit(10, time.Minute)).Post("/admin/confirm/push", s.handleConfirmPush)
+
 			// System settings
 			r.With(RequirePerm(auth.PermSystemSettings)).Group(func(r chi.Router) {
-				sth := &admin.SettingsHandler{DB: s.db}
+				sth := &admin.SettingsHandler{DB: s.db, Notify: s.notify, Confirm: s.confirmAdmin, PushTurnedOn: func() { s.syncPushUsers() }}
+				r.With(RequireAdmin).Get("/admin/push-sync", s.handlePushSyncStatus)
+				// Contacts ProIdentity for many people: full admins only, like the push settings.
+				r.With(RequireAdmin, rateLimit(5, time.Minute)).Post("/admin/push-sync", s.handlePushSync)
+				r.With(rateLimit(10, time.Minute)).Post("/admin/settings/proidentity/test", s.handleTestProIdentity)
 				r.Get("/admin/settings", sth.List)
 				r.Put("/admin/settings", sth.Update)
 			})
@@ -322,8 +393,17 @@ func (s *Server) resyncSessions(next http.Handler) http.Handler {
 	})
 }
 
+var untrustedProxyWarning sync.Once
+
 func realIPMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Behind a proxy the server isn't told to trust, every client looks like
+		// the proxy: they all share one rate limit and appear so in the logs.
+		if r.Header.Get("X-Forwarded-For") != "" && !requestip.TrustedForwarder(requestip.PeerHost(r.RemoteAddr)) {
+			untrustedProxyWarning.Do(func() {
+				log.Printf("WARNING: proxy headers received from %s, which is not trusted, so they are ignored. If this is your reverse proxy, set PROIDENTITY_TRUSTED_PROXIES (or PROIDENTITY_TRUST_LOOPBACK_PROXY=1 for one on this machine).", requestip.PeerHost(r.RemoteAddr))
+			})
+		}
 		if ip := requestip.ClientIP(r); ip != "" {
 			r.RemoteAddr = ip
 		}

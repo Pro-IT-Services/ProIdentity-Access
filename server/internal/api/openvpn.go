@@ -2,7 +2,9 @@ package api
 
 import (
 	"crypto/rand"
+	"database/sql"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -10,7 +12,9 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"proidentity/internal/audit"
 	"proidentity/internal/devcrypto"
+	ovpn "proidentity/internal/openvpn"
 )
 
 const (
@@ -33,24 +37,39 @@ func (s *Server) openvpnProfileKey() ([]byte, error) {
 	}
 
 	var stored string
-	if err := s.db.Get(&stored, "SELECT `value` FROM settings WHERE `key`=?", profileKeySetting); err == nil && stored != "" {
-		if b, e := base64.StdEncoding.DecodeString(stored); e == nil && len(b) == 32 {
-			return b, nil
-		}
+	err := s.db.Get(&stored, "SELECT `value` FROM settings WHERE `key`=?", profileKeySetting)
+	switch {
+	case err == nil && stored != "":
+		return decodeProfileKey(stored)
+	case err != nil && !errors.Is(err, sql.ErrNoRows):
+		// Never make a new key because of a database hiccup: that would replace
+		// the one every stored profile is encrypted with.
+		return nil, fmt.Errorf("read profile key: %w", err)
 	}
 
 	key := make([]byte, 32)
 	if _, err := rand.Read(key); err != nil {
 		return nil, err
 	}
-	enc := base64.StdEncoding.EncodeToString(key)
+	// Only fills in a missing key, and whoever gets there first wins.
 	if _, err := s.db.Exec(
-		"INSERT INTO settings (`key`,`value`) VALUES (?, ?) ON DUPLICATE KEY UPDATE `value`=VALUES(`value`)",
-		profileKeySetting, enc,
+		"INSERT INTO settings (`key`,`value`) VALUES (?, ?) ON DUPLICATE KEY UPDATE `value`=IF(`value`='', VALUES(`value`), `value`)",
+		profileKeySetting, base64.StdEncoding.EncodeToString(key),
 	); err != nil {
 		return nil, err
 	}
-	return key, nil
+	if err := s.db.Get(&stored, "SELECT `value` FROM settings WHERE `key`=?", profileKeySetting); err != nil {
+		return nil, fmt.Errorf("read profile key: %w", err)
+	}
+	return decodeProfileKey(stored)
+}
+
+func decodeProfileKey(stored string) ([]byte, error) {
+	b, err := base64.StdEncoding.DecodeString(stored)
+	if err != nil || len(b) != 32 {
+		return nil, errors.New("the stored OpenVPN profile key is not valid; restore it from a backup")
+	}
+	return b, nil
 }
 
 // encryptProfile encrypts a raw .ovpn config, binding it to the profile id (AAD).
@@ -136,6 +155,21 @@ func (s *Server) handleDownloadOpenVPNProfile(w http.ResponseWriter, r *http.Req
 		jsonError(w, http.StatusInternalServerError, "profile decrypt failed")
 		return
 	}
+	// Stored before this option was refused: say so instead of handing it out.
+	if errors.Is(ovpn.Check(config), ovpn.ErrMachineCertificate) {
+		jsonError(w, http.StatusUnprocessableEntity, "this profile uses the computer's own certificates, which isn't allowed any more; ask your administrator to update it")
+		return
+	}
+	// Written here, as reads aren't logged by themselves.
+	s.audit.Log(audit.Entry{
+		ActorUserID: claims.UserID, ActorUsername: claims.Username,
+		Method: r.Method, Path: r.URL.Path,
+		Action:     "openvpn.config.download",
+		TargetType: "openvpn_profile", TargetID: row.ID, TargetLabel: row.Name,
+		StatusCode: http.StatusOK, Success: true,
+		IP: remoteAddr(r), UserAgent: r.UserAgent(),
+		Detail: map[string]string{"device": s.deviceName(r.Header.Get("X-Device-ID"))},
+	})
 
 	jsonOK(w, map[string]any{
 		"id":              row.ID,

@@ -5,11 +5,20 @@ import CryptoKit
 class ManagedClient {
     static let shared = ManagedClient()
     private let session: URLSession
+    /// For calls the server forwards to another service (ProIdentity
+    /// enrolment), which may take up to 20 seconds on the server alone.
+    private let slowSession: URLSession
 
     init() {
         let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 15
+        // Fail fast on a dead server instead of waiting in silence.
+        config.timeoutIntervalForRequest = 10
+        config.timeoutIntervalForResource = 20
         self.session = URLSession(configuration: config)
+        let slow = URLSessionConfiguration.default
+        slow.timeoutIntervalForRequest = 40
+        slow.timeoutIntervalForResource = 45
+        self.slowSession = URLSession(configuration: slow)
     }
 
     // MARK: - Request builder
@@ -40,8 +49,11 @@ class ManagedClient {
         return req
     }
 
-    private func perform(_ req: URLRequest, aesKey: SymmetricKey? = nil) async throws -> Any {
-        let (data, response) = try await session.data(for: req)
+    /// `relayedErrors`: a 502 from this call carries our server's own message
+    /// about the service behind it (show it), not a proxy failure.
+    private func perform(_ req: URLRequest, aesKey: SymmetricKey? = nil, slow: Bool = false,
+                         relayedErrors: Bool = false) async throws -> Any {
+        let (data, response) = try await (slow ? slowSession : session).data(for: req)
         guard let http = response as? HTTPURLResponse else { throw APIError.invalidResponse }
         let authenticatedRequest = req.value(forHTTPHeaderField: "Authorization")?.isEmpty == false
         let aad = AppSettings.shared.deviceID.data(using: .utf8) ?? Data()
@@ -55,26 +67,21 @@ class ManagedClient {
         }
         let body = decrypted ?? data
 
-        // Check for device revocation
-        if http.statusCode == 401,
-           let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
-           let error = (json["error"] as? String)?.lowercased() {
-            if error.contains("device revoked") || error.contains("unknown device") {
-                throw APIError.deviceRevoked
-            }
-            if authenticatedRequest {
-                throw APIError.authInvalid
-            }
-        }
-        // Only 401 means the sign-in is gone. A 403 is "not allowed" (e.g. no
-        // access to that server) and must not sign the user out.
-        if authenticatedRequest && http.statusCode == 401 {
-            throw APIError.authInvalid
-        }
         guard (200..<300).contains(http.statusCode) else {
-            throw APIError.serverError(Self.errorMessage(body, status: http.statusCode))
+            let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any]
+            // The account must be set up (own password, 2FA) before anything
+            // else works: open the setup wizard, keep the session.
+            if http.statusCode == 403, authenticatedRequest, json?["code"] as? String == "setup_required" {
+                throw APIError.setupRequired(AccountSetup(json?["setup"] as? [String: Any]))
+            }
+            throw Self.classifyError(status: http.statusCode, message: json?["error"] as? String,
+                                     authenticated: authenticatedRequest, relayed: relayedErrors)
         }
 
+        // A success that isn't ours: a captive portal's login page, for example.
+        if decrypted == nil, (try? JSONSerialization.jsonObject(with: data)) == nil {
+            throw APIError.unavailable(status: http.statusCode)
+        }
         if let key = aesKey {
             if let decrypted { return try JSONSerialization.jsonObject(with: decrypted) }
             // Surface the decryption error itself.
@@ -82,6 +89,42 @@ class ManagedClient {
             return try JSONSerialization.jsonObject(with: plain.data(using: .utf8)!)
         }
         return try JSONSerialization.jsonObject(with: data)
+    }
+
+    /// The 401 messages that mean the login itself is no longer valid
+    /// (Authenticate on the server). Every other 401 is about the request, such
+    /// as a wrong 2FA code, and must not sign the user out.
+    private static let sessionRejected: Set<String> = ["missing token", "invalid token", "user disabled", "decryption failed"]
+
+    /// What an error response means for the app. `message` is the "error" field
+    /// of our server's JSON; it is nil when something else answered, so a proxy's
+    /// 401 or 403 page can't end a session or wipe the device.
+    static func classifyError(status: Int, message: String?, authenticated: Bool, relayed: Bool = false) -> APIError {
+        let lower = message?.lowercased() ?? ""
+        if status == 401, lower == "device revoked" || lower == "unknown device" {
+            return .deviceRevoked
+        }
+        if status == 401, authenticated, sessionRejected.contains(lower) {
+            return .authInvalid
+        }
+        guard let message, !message.isEmpty, status < 500 || (relayed && status == 502) else {
+            return .unavailable(status: status)
+        }
+        return .requestFailed(status: status, message: message.prefix(1).uppercased() + message.dropFirst())
+    }
+
+    /// Whether `error` means the server couldn't be used right now. It says
+    /// nothing about the session or this device: keep both and try again later.
+    static func isUnavailable(_ error: Error) -> Bool {
+        if let urlError = error as? URLError { return urlError.code != .cancelled }
+        if case APIError.unavailable(_) = error { return true }
+        return false
+    }
+
+    /// The HTTP status behind an outage, 0 when nothing answered.
+    static func unavailableStatus(_ error: Error) -> Int {
+        if case APIError.unavailable(let status) = error { return status }
+        return 0
     }
 
     // MARK: - Endpoints
@@ -93,6 +136,7 @@ class ManagedClient {
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("ProIdentity-Access", forHTTPHeaderField: "User-Agent")
         req.httpBody = try JSONSerialization.data(withJSONObject: [
             "device_name": deviceName,
             "client_public_key": publicKey
@@ -136,6 +180,30 @@ class ManagedClient {
         let req = try makeRequest("/servers", token: AppSettings.shared.token,
                                    deviceID: AppSettings.shared.deviceID, aesKey: aesKey)
         return try await perform(req, aesKey: aesKey) as? [[String: Any]] ?? []
+    }
+
+    /// GET /dashboards: the decrypted reply as JSON data, for `DashboardReply`
+    /// and for the offline copy.
+    func listDashboards(aesKey: SymmetricKey) async throws -> Data {
+        let req = try makeRequest("/dashboards", token: AppSettings.shared.token,
+                                   deviceID: AppSettings.shared.deviceID, aesKey: aesKey)
+        let json = try await perform(req, aesKey: aesKey)
+        guard json is [String: Any], JSONSerialization.isValidJSONObject(json) else {
+            throw APIError.invalidResponse
+        }
+        return try JSONSerialization.data(withJSONObject: json)
+    }
+
+    /// GET /local-network: the decrypted reply as JSON data, for `LocalNetworkReply`.
+    /// Older servers answer 404.
+    func localNetwork(aesKey: SymmetricKey) async throws -> Data {
+        let req = try makeRequest("/local-network", token: AppSettings.shared.token,
+                                   deviceID: AppSettings.shared.deviceID, aesKey: aesKey)
+        let json = try await perform(req, aesKey: aesKey)
+        guard json is [String: Any], JSONSerialization.isValidJSONObject(json) else {
+            throw APIError.invalidResponse
+        }
+        return try JSONSerialization.data(withJSONObject: json)
     }
 
     func createSession(serverID: String, clientPublicKey: String, totpCode: String, pushAuthID: String = "", aesKey: SymmetricKey) async throws -> [String: Any] {
@@ -203,6 +271,56 @@ class ManagedClient {
         _ = try await perform(req, aesKey: aesKey)
     }
 
+    // MARK: - Account setup (servers that require 2FA)
+
+    /// GET /auth/setup: what this account still has to do.
+    func setupStatus(aesKey: SymmetricKey) async throws -> [String: Any] {
+        let req = try makeRequest("/auth/setup", token: AppSettings.shared.token,
+                                   deviceID: AppSettings.shared.deviceID, aesKey: aesKey)
+        return try await perform(req, aesKey: aesKey) as? [String: Any] ?? [:]
+    }
+
+    /// Replies {"ok": true, "token": "..."}: the old token stops working.
+    func changePassword(current: String, new: String, aesKey: SymmetricKey) async throws -> [String: Any] {
+        let req = try makeRequest("/auth/change-password", method: "POST",
+                                   body: ["current_password": current, "new_password": new],
+                                   token: AppSettings.shared.token,
+                                   deviceID: AppSettings.shared.deviceID, aesKey: aesKey)
+        return try await perform(req, aesKey: aesKey) as? [String: Any] ?? [:]
+    }
+
+    /// Replies {"secret": "BASE32", "uri": "otpauth://..."}.
+    func totpSetup(aesKey: SymmetricKey) async throws -> [String: Any] {
+        let req = try makeRequest("/auth/totp/setup", method: "POST", body: [String: Any](),
+                                   token: AppSettings.shared.token,
+                                   deviceID: AppSettings.shared.deviceID, aesKey: aesKey)
+        return try await perform(req, aesKey: aesKey) as? [String: Any] ?? [:]
+    }
+
+    /// Replies {"ok": true, "token": "..."}.
+    func totpConfirm(code: String, aesKey: SymmetricKey) async throws -> [String: Any] {
+        let req = try makeRequest("/auth/totp/confirm", method: "POST", body: ["code": code],
+                                   token: AppSettings.shared.token,
+                                   deviceID: AppSettings.shared.deviceID, aesKey: aesKey)
+        return try await perform(req, aesKey: aesKey) as? [String: Any] ?? [:]
+    }
+
+    /// Replies {"email", "account_created", "otpauth_url", "qr_data_url"}.
+    func proIdentityEnroll(aesKey: SymmetricKey) async throws -> [String: Any] {
+        let req = try makeRequest("/auth/proidentity/enroll", method: "POST", body: [String: Any](),
+                                   token: AppSettings.shared.token,
+                                   deviceID: AppSettings.shared.deviceID, aesKey: aesKey)
+        return try await perform(req, aesKey: aesKey, slow: true, relayedErrors: true) as? [String: Any] ?? [:]
+    }
+
+    /// Replies {"ok": true, "token": "..."}.
+    func proIdentityConfirm(code: String, aesKey: SymmetricKey) async throws -> [String: Any] {
+        let req = try makeRequest("/auth/proidentity/confirm", method: "POST", body: ["code": code],
+                                   token: AppSettings.shared.token,
+                                   deviceID: AppSettings.shared.deviceID, aesKey: aesKey)
+        return try await perform(req, aesKey: aesKey, slow: true, relayedErrors: true) as? [String: Any] ?? [:]
+    }
+
     // Helper: build AES key from stored credentials
     func aesKey() throws -> SymmetricKey {
         try DeviceCrypto.shared.deriveSharedKey(
@@ -228,15 +346,56 @@ class ManagedClient {
     }
 }
 
+/// What an account still has to do before the server lets it do anything
+/// else (`setup` in the sign-in reply and in a 403 "setup_required").
+struct AccountSetup: Equatable {
+    var password: Bool
+    var twoFactor: Bool
+    /// "totp" (any authenticator app) or "proidentity" (the ProIdentity app).
+    var method: String
+    var email: String
+
+    init(password: Bool = false, twoFactor: Bool = false, method: String = "totp", email: String = "") {
+        self.password = password
+        self.twoFactor = twoFactor
+        self.method = method
+        self.email = email
+    }
+
+    init(_ json: [String: Any]?) {
+        let method = json?["method"] as? String ?? ""
+        self.init(
+            password: json?["password"] as? Bool ?? false,
+            twoFactor: json?["two_factor"] as? Bool ?? false,
+            method: method.isEmpty ? "totp" : method,
+            email: json?["email"] as? String ?? ""
+        )
+    }
+
+    var isProIdentity: Bool { method == "proidentity" }
+    var pending: Bool { password || twoFactor }
+}
+
 enum APIError: LocalizedError {
     case invalidURL, invalidResponse, deviceRevoked, authInvalid, serverError(String)
+    /// The account must finish setting up (own password, 2FA) first.
+    case setupRequired(AccountSetup)
+    /// The server answered and refused this request.
+    case requestFailed(status: Int, message: String)
+    /// A proxy or captive portal answered instead of the server, or it reported
+    /// a failure of its own (5xx).
+    case unavailable(status: Int)
     var errorDescription: String? {
         switch self {
         case .invalidURL: return String(localized: "Invalid URL")
         case .invalidResponse: return String(localized: "Invalid response")
         case .deviceRevoked: return String(localized: "Device revoked")
         case .authInvalid: return String(localized: "Login expired or revoked")
+        case .setupRequired: return String(localized: "Finish setting up your account first.")
         case .serverError(let m): return m
+        case .requestFailed(_, let m): return m
+        case .unavailable(let status):
+            return String(localized: "The server has a problem right now (HTTP \(status)). Try again in a moment.")
         }
     }
 }

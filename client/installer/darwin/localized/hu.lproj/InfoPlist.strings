@@ -1,0 +1,1 @@
+NSLocalNetworkUsageDescription = "A ProIdentity Access így ismeri fel a szervezete hálózatát, ahol nincs szükség VPN-re, és így éri el az ott lévő szervereket.";

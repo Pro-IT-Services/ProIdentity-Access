@@ -17,12 +17,26 @@ final class ConnectionsModel {
     private(set) var connectedSince: Date?
     /// Whether the user may import their own profiles (always in standalone).
     private(set) var canImport = AppSettings.shared.mode != "managed" || AppSettings.shared.allowPersonalImport
+    /// Set while the management server can't be reached.
+    private(set) var serverOutage: ServerOutage?
     /// Short, dismissible message for the last failure.
     var message: String?
+    /// Short, dismissible good news (the server is back).
+    var notice: String?
     var authPrompt: AuthPrompt?
+    /// Connect was pressed on a server whose network this device is on:
+    /// "You're on the <name> network", Cancel or Connect anyway.
+    var localNetworkWarning: Connection?
+    /// Connections whose Connect waits for a fresh local network check.
+    private(set) var checkingLocal: Set<String> = []
+
+    /// Which servers' networks this device is on (set by AppModel).
+    @ObservationIgnored weak var localNetwork: LocalNetworkModel?
 
     /// Called on an auth failure: `true` = device revoked, `false` = session expired.
     @ObservationIgnored var onAuthFailure: ((Bool) -> Void)?
+    /// The server requires the account to be set up first (403 "setup_required").
+    @ObservationIgnored var onSetupRequired: ((AccountSetup) -> Void)?
 
     @ObservationIgnored private var sessions: [String: String] = ConnectionsModel.loadSessions() {
         didSet { UserDefaults.standard.set(sessions, forKey: Self.sessionsKey) }
@@ -33,6 +47,11 @@ final class ConnectionsModel {
     @ObservationIgnored private var pushTask: Task<Void, Never>?
     @ObservationIgnored private var restored = false
     @ObservationIgnored private var policyCheckedAt: Date?
+    @ObservationIgnored private var serverCheckFails = 0
+    /// Servers being connected. A second connect would create a second session for one connection.
+    @ObservationIgnored private var connecting: Set<String> = []
+    /// Disconnect pressed while connecting: taken down as soon as the connect finishes.
+    @ObservationIgnored private var cancelledConnects: Set<String> = []
 
     private static let sessionsKey = "managed_sessions"
 
@@ -48,7 +67,9 @@ final class ConnectionsModel {
             return Connection(
                 id: key, kind: .managed, refID: s.id, name: s.name,
                 detail: s.location.isEmpty ? s.subnet : s.location,
-                tunnelID: tunnelID, status: status(key: key, tunnelID: tunnelID)
+                tunnelID: tunnelID, status: status(key: key, tunnelID: tunnelID),
+                isLocal: localNetwork?.isLocal(s.id) ?? false,
+                isChecking: checkingLocal.contains(key)
             )
         }
         let tunnelRows = imported.map { t -> Connection in
@@ -66,6 +87,14 @@ final class ConnectionsModel {
     var active: Connection? {
         let all = connections
         return all.first { $0.status == .connected } ?? all.first { $0.status == .connecting }
+    }
+
+    /// Whether any tunnel of this app is up, connecting or going down. The
+    /// local network isn't checked then: the results would describe the tunnel.
+    var anyTunnelActive: Bool {
+        !busy.isEmpty || !connecting.isEmpty
+            || tunnelStates.values.contains { $0 == .connected || $0 == .connecting }
+            || VPNManager.shared.anyTunnelActive
     }
 
     /// What the big button acts on: the active one, else the last used, else the first.
@@ -129,15 +158,7 @@ final class ConnectionsModel {
     }
 
     private func startLoops() {
-        pollTask?.cancel()
-        pollTask = Task { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(10))
-                guard let self, !Task.isCancelled else { return }
-                await self.checkAuth()
-                await self.refresh(silently: true)
-            }
-        }
+        startPollLoop()
         statsTask?.cancel()
         statsTask = Task { [weak self] in
             while !Task.isCancelled {
@@ -147,6 +168,20 @@ final class ConnectionsModel {
             }
         }
     }
+
+    private func startPollLoop() {
+        pollTask?.cancel()
+        pollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                let next = await self.checkServer()
+                try? await Task.sleep(for: next)
+            }
+        }
+    }
+
+    /// "Retry now" on the outage notice. The result shows in `serverOutage`.
+    func checkServerNow() { startPollLoop() }
 
     private func updateStats() async {
         guard let a = active, a.status == .connected, let tid = a.tunnelID else {
@@ -195,17 +230,73 @@ final class ConnectionsModel {
         canImport = allowed
     }
 
-    private func checkAuth() async {
-        guard isManaged, isSignedIn, let key = try? ManagedClient.shared.aesKey() else { return }
+    /// One round of the background check; returns how long to wait until the next.
+    /// The first failure is confirmed quickly so a real outage shows within
+    /// seconds, while a single lost request doesn't flash a warning. Only an
+    /// explicit answer from the server ends a session: an outage never signs
+    /// anyone out.
+    private func checkServer() async -> Duration {
+        guard isManaged, isSignedIn, let key = try? ManagedClient.shared.aesKey() else {
+            serverOutage = nil
+            await refresh(silently: true)
+            return .seconds(10)
+        }
         do {
             try await ManagedClient.shared.checkAuth(aesKey: key)
         } catch {
-            // Transient network errors are ignored; only auth failures end the session.
-            _ = handleAuthFailure(error)
+            if Task.isCancelled { return .seconds(10) }
+            if handleAuthFailure(error) { return .seconds(10) }
+            if ManagedClient.isUnavailable(error) {
+                serverCheckFails += 1
+                guard serverCheckFails >= 2 else { return .seconds(3) }
+                serverDown(httpStatus: ManagedClient.unavailableStatus(error))
+                return .seconds(5)
+            }
+            // The server answered, just not with what we asked for.
+        }
+        serverCheckFails = 0
+        serverUp()
+        await refresh(silently: true)
+        return .seconds(10)
+    }
+
+    private func serverDown(httpStatus: Int) {
+        if serverOutage == nil {
+            let host = URL(string: AppSettings.shared.serverURL)?.host() ?? AppSettings.shared.serverURL
+            serverOutage = ServerOutage(host: host, since: Date(), httpStatus: httpStatus)
+            message = nil // the warning says it, and stays up to date
+            notice = nil
+        } else {
+            serverOutage?.httpStatus = httpStatus
         }
     }
 
+    private func serverUp() {
+        guard let outage = serverOutage else { return }
+        serverOutage = nil
+        policyCheckedAt = nil
+        notice = String(localized: "Connection to \(outage.host) is back.")
+    }
+
     // MARK: - Connect / disconnect
+
+    /// Connect as pressed by the user: on a server whose own network this
+    /// device is on, asks first (`localNetworkWarning`) instead. The check is
+    /// made fresh if it's older than 30 seconds, waiting at most ~3 seconds.
+    func requestConnect(_ c: Connection) async {
+        guard c.kind == .managed, !c.isActive, let localNetwork else {
+            await connect(c)
+            return
+        }
+        guard checkingLocal.insert(c.id).inserted else { return }
+        await localNetwork.ensureFresh()
+        checkingLocal.remove(c.id)
+        if localNetwork.isLocal(c.refID) {
+            localNetworkWarning = c
+            return
+        }
+        await connect(c)
+    }
 
     func connect(_ c: Connection) async {
         message = nil
@@ -230,6 +321,13 @@ final class ConnectionsModel {
     func disconnect(_ c: Connection) async {
         switch c.kind {
         case .managed:
+            // Still coming up. Forgetting the config now would leave the tunnel
+            // starting with nothing that knows about it: up on the device, while
+            // the app says "not connected". Take it down when it's up instead.
+            if connecting.contains(c.id) {
+                cancelledConnects.insert(c.id)
+                return
+            }
             busy.insert(c.id)
             defer { busy.remove(c.id) }
             await endServerSession(c.refID)
@@ -240,13 +338,19 @@ final class ConnectionsModel {
 
     private func connectServer(id: String, name: String, totp: String = "", pushAuthID: String = "") async {
         let key = Connection.key(server: id)
+        guard connecting.insert(key).inserted else { return }
         busy.insert(key)
-        defer { busy.remove(key) }
+        defer {
+            busy.remove(key)
+            connecting.remove(key)
+            cancelledConnects.remove(key)
+        }
         do {
             try await startServerSession(serverID: id, serverName: name, totp: totp, pushAuthID: pushAuthID)
             AppSettings.shared.lastConnection = key
             pushTask?.cancel()
             authPrompt = nil
+            if cancelledConnects.contains(key) { await endServerSession(id) }
         } catch ConnectError.requirePushAuth {
             if authPrompt == nil {
                 authPrompt = AuthPrompt(serverID: id, serverName: name, method: .push)
@@ -267,7 +371,13 @@ final class ConnectionsModel {
             if handleAuthFailure(error) { return }
             if authPrompt != nil {
                 authPrompt?.submitting = false
-                authPrompt?.error = UserMessage.from(error)
+                if case APIError.requestFailed(let status, _) = error, status == 401, !totp.isEmpty {
+                    // A code was sent and rejected.
+                    authPrompt?.code = ""
+                    authPrompt?.error = String(localized: "That code didn't work. Check your authenticator and try again.")
+                } else {
+                    authPrompt?.error = UserMessage.from(error)
+                }
             } else {
                 fail(key, error)
             }
@@ -427,8 +537,14 @@ final class ConnectionsModel {
                 do {
                     try await ManagedClient.shared.keepalive(sessionID: sid, aesKey: key)
                 } catch {
-                    // A dropped network is fine; retry on the next tick.
+                    // A dropped network is fine; retry on the next tick. Only the
+                    // server saying the session is gone ends the tunnel.
                     if self.handleAuthFailure(error) { return }
+                    if case APIError.requestFailed(let status, _) = error, status == 404 {
+                        await self.endServerSession(serverID)
+                        self.message = String(localized: "The server ended this VPN session. Connect again.")
+                        return
+                    }
                 }
             }
         }
@@ -455,6 +571,7 @@ final class ConnectionsModel {
     func endManagedSessions(notifyServer: Bool) async {
         pushTask?.cancel()
         authPrompt = nil
+        localNetworkWarning = nil
         keepaliveTasks.values.forEach { $0.cancel() }
         keepaliveTasks.removeAll()
         if notifyServer, let key = try? ManagedClient.shared.aesKey() {
@@ -465,6 +582,7 @@ final class ConnectionsModel {
         sessions.removeAll()
         await VPNManager.shared.removeManagedTunnels()
         servers = []
+        serverOutage = nil
         failedKey = nil
         if AppSettings.shared.lastConnection.hasPrefix("server:") { AppSettings.shared.lastConnection = "" }
     }
@@ -477,12 +595,16 @@ final class ConnectionsModel {
         keepaliveTasks.removeAll()
         sessions.removeAll()
         servers = []
+        serverOutage = nil
         imported = []
         tunnelStates = [:]
         busy = []
         failedKey = nil
         message = nil
+        notice = nil
         authPrompt = nil
+        localNetworkWarning = nil
+        checkingLocal = []
         stats = nil
         connectedSince = nil
         loadedOnce = false
@@ -497,6 +619,10 @@ final class ConnectionsModel {
             return true
         case APIError.authInvalid:
             onAuthFailure?(false)
+            return true
+        case APIError.setupRequired(let needs):
+            // Not a sign-out: the session stays, the setup wizard opens.
+            onSetupRequired?(needs)
             return true
         default:
             return false

@@ -12,6 +12,8 @@ import { Chip } from '@/components/Chip'
 import { Empty } from '@/components/Empty'
 import { ConfirmDelete } from '@/components/ConfirmDelete'
 import { DangerZone, DangerAction } from '@/components/DangerZone'
+import { ItemsEditor } from '@/components/dashboard/ItemsEditor'
+import { useHasPerm } from '../../stores/useAuthStore'
 
 type Mode = { kind: 'closed' } | { kind: 'create' } | { kind: 'edit'; id: string }
 
@@ -234,11 +236,16 @@ function ResourceDrawer({
   onDelete: () => void
 }) {
   const [confirm, setConfirm] = useState(false)
+  const canEditTiles = useHasPerm('dashboards.manage')
   const cidr = resource.type === 'network' && resource.mask != null ? `${resource.ip_address}/${resource.mask}` : resource.ip_address
   const inBundles = bundles.filter(b => bundleMembership[b.id]?.includes(resource.id))
   const otherBundles = bundles.filter(b => !bundleMembership[b.id]?.includes(resource.id))
 
-  const addToBundle = async (bid: string) => { await api.addResourceGroupMember(bid, resource.id); onChanged() }
+  const [error, setError] = useState('')
+  const addToBundle = async (bid: string) => {
+    setError('')
+    try { await api.addResourceGroupMember(bid, resource.id); onChanged() } catch (e: any) { setError(e.message ?? 'Failed') }
+  }
   const removeFromBundle = async (bid: string) => { await api.removeResourceGroupMember(bid, resource.id); onChanged() }
 
   return (
@@ -272,10 +279,17 @@ function ResourceDrawer({
                   />
                 )}
               </div>
+              {error && <p className="text-sm text-destructive mt-2">{error}</p>}
               <p className="text-[11px] text-muted-foreground mt-2">
                 Resources are reachable to a role only after being included in a bundle that the role has access to.
               </p>
             </Section>
+
+            {canEditTiles && (
+              <Section title="Dashboard tiles" hint="Shown on the dashboards of everyone who reaches it">
+                <ItemsEditor ownerType="resource" ownerId={resource.id} />
+              </Section>
+            )}
 
             <Section title="Edit">
               <Button variant="ghost" onClick={onEdit}><Pencil className="w-4 h-4" /> Edit details</Button>

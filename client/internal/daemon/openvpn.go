@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -28,19 +27,39 @@ import (
 // WireGuard TunnelManager.
 type OpenVPNManager struct {
 	mu        sync.Mutex
-	sessions  map[string]*ovpnSession
+	sessions  map[ovpnKey]*ovpnSession
 	broadcast func(ipc.Event)
 
 	// known remembers each profile's networks from its last connection, so an
 	// overlapping profile is refused before it even starts next time.
-	known map[string]netSet
+	known map[ovpnKey]netSet
 	// conflict reports a live connection already using any of n (set by the
 	// TunnelManager, which also sees WireGuard tunnels).
 	conflict func(except, ownerID string, n netSet) (string, bool)
+	// runBase holds each session's private folder.
+	runBase string
+	// ensureRunBase creates runBase so that only this service can use it.
+	ensureRunBase func(string) error
+	// setDNS and clearDNS apply the DNS servers of a connection. nil on Windows,
+	// where openvpn does it itself.
+	setDNS   func(id string, order int, c dnsConfig) error
+	clearDNS func(id string)
 }
 
+// ovpnKey identifies a session. Profile ids come from the client, so two users
+// can use the same one: neither may replace or read the other's session.
+type ovpnKey struct{ ownerID, id string }
+
 func NewOpenVPNManager(broadcast func(ipc.Event)) *OpenVPNManager {
-	return &OpenVPNManager{sessions: make(map[string]*ovpnSession), broadcast: broadcast, known: map[string]netSet{}}
+	return &OpenVPNManager{
+		sessions:      make(map[ovpnKey]*ovpnSession),
+		broadcast:     broadcast,
+		known:         map[ovpnKey]netSet{},
+		runBase:       openvpnRunBase(),
+		ensureRunBase: ensurePrivateDir,
+		setDNS:        openvpnSetDNS,
+		clearDNS:      openvpnClearDNS,
+	}
 }
 
 type ovpnSession struct {
@@ -55,17 +74,20 @@ type ovpnSession struct {
 	errMsg  string
 	errCode string
 
-	cmd    *exec.Cmd
+	cmd     *exec.Cmd
 	mgmt    *mgmtChannel
 	cfgPath string
+	runDir  string        // private folder of this session: profile, password, socket
+	reaped  chan struct{} // closed when the process has ended and its files are gone
+	mgmtEnd *mgmtEndpoint
+	dns     *sessionDNS
 
 	username      string
 	password      string
 	keyPassphrase string
 	stopped       bool
 
-	mgmtPassword string // per-session management password
-	mgmtPwPath   string
+	mgmtPassword string         // per-session management password
 	profileNets  netSet         // networks written in the profile
 	networks     netSet         // profile + pushed by the server
 	remote       string         // server address being used
@@ -98,14 +120,10 @@ func (m *OpenVPNManager) ConnectOpenVPN(ownerID string, p ipc.OpenVPNConnectPara
 	if strings.TrimSpace(p.Config) == "" {
 		return nil, fmt.Errorf("empty openvpn config")
 	}
-	// Replace any existing session with the same id for this owner.
-	m.mu.Lock()
-	if existing, ok := m.sessions[paramsID(p)]; ok && existing.ownerID == ownerID {
-		m.mu.Unlock()
-		m.stop(existing)
-		m.mu.Lock()
+	if err := checkOpenVPNConfig(p.Config); err != nil {
+		return nil, err
 	}
-	m.mu.Unlock()
+	key := ovpnKey{ownerID, paramsID(p)}
 
 	devType := "tun"
 	if strings.ToLower(p.DevType) == "tap" {
@@ -116,99 +134,132 @@ func (m *OpenVPNManager) ConnectOpenVPN(ownerID string, p ipc.OpenVPNConnectPara
 	// For a TAP profile with a user-chosen address, pin it via ifconfig so the
 	// adapter comes up statically (cross-platform; avoids OS-specific tooling).
 	if devType == "tap" && strings.TrimSpace(p.CustomIP) != "" {
-		cfg = strings.TrimRight(cfg, "\n") + "\nifconfig " + strings.TrimSpace(p.CustomIP) + " 255.255.255.0\n"
+		customIP := strings.TrimSpace(p.CustomIP)
+		if err := checkCustomIP(customIP); err != nil {
+			return nil, err
+		}
+		cfg = strings.TrimRight(cfg, "\n") + "\nifconfig " + customIP + " 255.255.255.0\n"
+	}
+
+	// Replace any existing session with the same id for this owner.
+	m.mu.Lock()
+	existing := m.sessions[key]
+	m.mu.Unlock()
+	if existing != nil {
+		m.stop(existing)
 	}
 
 	// Refuse right away if this profile's networks (from the profile, or learnt
 	// on a previous connection) are already used by another live VPN.
 	profileNets := profileNetworks(cfg)
 	m.mu.Lock()
-	want := profileNets.merge(m.known[paramsID(p)])
+	want := profileNets.merge(m.known[key])
 	m.mu.Unlock()
-	if msg, bad := m.checkConflict(paramsID(p), ownerID, want); bad {
+	if msg, bad := m.checkConflict(key.id, ownerID, want); bad {
 		return nil, errors.New(msg)
-	}
-
-	cfgPath, err := writeTempConfig(paramsID(p), cfg)
-	if err != nil {
-		return nil, err
-	}
-
-	port, err := freeLocalPort()
-	if err != nil {
-		_ = os.Remove(cfgPath)
-		return nil, fmt.Errorf("allocate management port: %w", err)
 	}
 
 	bin, ok := openvpnBinaryPath()
 	if !ok {
-		_ = os.Remove(cfgPath)
 		return nil, fmt.Errorf("the OpenVPN component is missing from this installation; reinstall ProIdentity Access")
 	}
-	mgmtPassword, mgmtPwPath, err := writeManagementPassword(cfgPath)
+
+	runDir, cfgPath, err := m.writeSessionConfig(cfg)
 	if err != nil {
-		_ = os.Remove(cfgPath)
+		return nil, fmt.Errorf("prepare openvpn session: %w", err)
+	}
+	mgmtPassword, mgmtPwPath, err := writeManagementPassword(runDir)
+	if err != nil {
+		_ = os.RemoveAll(runDir)
 		return nil, fmt.Errorf("management password: %w", err)
 	}
-	args := []string{
-		"--config", cfgPath,
-		// The management port is on localhost; a per-session password (file
-		// readable only by this service) keeps other local users out of it.
-		"--management", "127.0.0.1", strconv.Itoa(port), mgmtPwPath,
-		"--management-hold",
-		"--management-query-passwords",
-		"--auth-nocache",
-		"--verb", "3",
-	}
-	extra, err := prepareOpenVPNAdapter(bin, devType, m.activeOfType(devType, paramsID(p)))
+	end, err := newMgmtEndpoint(runDir)
 	if err != nil {
-		_ = os.Remove(cfgPath)
+		_ = os.RemoveAll(runDir)
+		return nil, fmt.Errorf("management channel: %w", err)
+	}
+	args := openvpnArgs(cfgPath, end, mgmtPwPath)
+	extra, err := prepareOpenVPNAdapter(bin, devType, m.activeOfType(devType, key))
+	if err != nil {
+		end.close()
+		_ = os.RemoveAll(runDir)
 		return nil, err
 	}
 	args = append(args, extra...)
 	cmd := exec.Command(bin, args...)
-	cmd.Dir = filepath.Dir(cfgPath)
+	cmd.Dir = runDir
+	cmd.Env = openvpnEnv(runtime.GOOS, os.Environ())
 	logR, logW := io.Pipe()
 	cmd.Stdout = logW
 	cmd.Stderr = logW
 
 	sess := &ovpnSession{
-		id: paramsID(p), ownerID: ownerID, name: p.Name, devType: devType,
-		status: ipc.StatusConnecting, cmd: cmd, cfgPath: cfgPath,
+		reaped: make(chan struct{}),
+		id:     paramsID(p), ownerID: ownerID, name: p.Name, devType: devType,
+		status: ipc.StatusConnecting, cmd: cmd, cfgPath: cfgPath, runDir: runDir, mgmtEnd: end,
 		username: p.Username, password: p.Password, keyPassphrase: p.KeyPassphrase,
-		logPipe: logW, mgmtPassword: mgmtPassword, mgmtPwPath: mgmtPwPath,
+		logPipe: logW, mgmtPassword: mgmtPassword,
 		profileNets: profileNets, networks: profileNets,
+	}
+	if m.setDNS != nil {
+		sess.dns = &sessionDNS{id: filepath.Base(runDir), order: nextDNSOrder(),
+			profile: readProfileDNS(cfg), set: m.setDNS, clear: m.clearDNS}
 	}
 
 	if err := cmd.Start(); err != nil {
-		_ = os.Remove(cfgPath)
-		_ = os.Remove(mgmtPwPath)
+		end.close()
+		_ = os.RemoveAll(runDir)
 		return nil, fmt.Errorf("start openvpn (%s): %w", bin, err)
 	}
 
 	m.mu.Lock()
-	m.sessions[sess.id] = sess
+	// A connect that overlapped this one, from another window: only one stays
+	// reachable by Disconnect, so the other mustn't keep running unseen.
+	overlapped := m.sessions[key]
+	m.sessions[key] = sess
 	m.mu.Unlock()
+	if overlapped != nil {
+		go m.stop(overlapped)
+	}
 	m.emit(sess)
 
 	go m.watchOutput(sess, logR)
 	go m.reap(sess)
-	go m.drive(sess, port)
+	go m.drive(sess, end, cmd.Process.Pid)
 	go m.watchConnectTimeout(sess)
 
 	st := sess.snapshot()
 	return &st, nil
 }
 
-// activeOfType counts running sessions of devType other than id (each needs
-// its own network adapter on Windows).
-func (m *OpenVPNManager) activeOfType(devType, id string) int {
+// openvpnArgs is how a session's openvpn is started, except for its adapter.
+func openvpnArgs(cfgPath string, end *mgmtEndpoint, passwordFile string) []string {
+	return []string{
+		"--config", cfgPath,
+		// openvpn connects back to a listener this service already holds, so no
+		// port is ever free for another process to take, and the service only
+		// talks to the process it started (see mgmtEndpoint). The per-session
+		// password (in the service-only folder) is a second lock.
+		"--management", end.host, end.port, passwordFile,
+		"--management-client",
+		"--management-hold",
+		"--management-query-passwords",
+		"--auth-nocache",
+		"--verb", "3",
+		// A profile's "mute" could hide the lines this service reads.
+		"--mute", "0",
+	}
+}
+
+// activeOfType counts running sessions of devType other than this one (each
+// needs its own network adapter on Windows).
+func (m *OpenVPNManager) activeOfType(devType string, self ovpnKey) int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	n := 0
-	for sid, s := range m.sessions {
+	for key, s := range m.sessions {
 		s.mu.Lock()
-		if sid != id && s.devType == devType && !s.stopped {
+		if key != self && s.devType == devType && !s.stopped {
 			n++
 		}
 		s.mu.Unlock()
@@ -219,9 +270,9 @@ func (m *OpenVPNManager) activeOfType(devType, id string) int {
 // DisconnectOpenVPN stops a session the caller owns.
 func (m *OpenVPNManager) DisconnectOpenVPN(ownerID, id string) error {
 	m.mu.Lock()
-	sess := m.sessions[id]
+	sess := m.sessions[ovpnKey{ownerID, id}]
 	m.mu.Unlock()
-	if sess == nil || sess.ownerID != ownerID {
+	if sess == nil {
 		return fmt.Errorf("session not found")
 	}
 	m.stop(sess)
@@ -252,6 +303,18 @@ func (m *OpenVPNManager) StopAll() {
 	for _, s := range all {
 		m.stop(s)
 	}
+	// The files hold keys. After an uninstall no later start would clear them.
+	deadline := time.After(5 * time.Second)
+	for _, s := range all {
+		if s.reaped == nil {
+			continue
+		}
+		select {
+		case <-s.reaped:
+		case <-deadline:
+			return
+		}
+	}
 }
 
 func (m *OpenVPNManager) stop(sess *ovpnSession) {
@@ -277,6 +340,7 @@ func (m *OpenVPNManager) stop(sess *ovpnSession) {
 
 // reap waits for the process to exit and finalizes the session.
 func (m *OpenVPNManager) reap(sess *ovpnSession) {
+	defer close(sess.reaped)
 	_ = sess.cmd.Wait()
 	if sess.logPipe != nil {
 		_ = sess.logPipe.Close()
@@ -286,28 +350,31 @@ func (m *OpenVPNManager) reap(sess *ovpnSession) {
 	if sess.status != ipc.StatusError {
 		sess.status = ipc.StatusDisconnected
 	}
-	cfgPath := sess.cfgPath
-	pwPath := sess.mgmtPwPath
+	runDir := sess.runDir
 	sess.mu.Unlock()
-	if pwPath != "" {
-		_ = os.Remove(pwPath)
+	sess.dns.end()
+	if sess.mgmtEnd != nil {
+		sess.mgmtEnd.close()
 	}
-
-	if cfgPath != "" {
-		_ = os.Remove(cfgPath) // remove the profile (embedded keys) from disk
+	if runDir != "" {
+		_ = os.RemoveAll(runDir) // the profile (embedded keys) and the password
 	}
 	m.emit(sess)
 
+	key := ovpnKey{sess.ownerID, sess.id}
 	m.mu.Lock()
-	if cur, ok := m.sessions[sess.id]; ok && cur == sess {
-		delete(m.sessions, sess.id)
+	if cur, ok := m.sessions[key]; ok && cur == sess {
+		delete(m.sessions, key)
 	}
 	m.mu.Unlock()
 }
 
-// drive connects to the management interface and runs the control loop.
-func (m *OpenVPNManager) drive(sess *ovpnSession, port int) {
-	conn, err := dialManagement(port, 5*time.Second)
+// drive waits for openvpn on the management channel and runs the control loop.
+func (m *OpenVPNManager) drive(sess *ovpnSession, end *mgmtEndpoint, pid int) {
+	conn, err := end.accept(pid, mgmtAcceptTimeout)
+	if errors.Is(err, errMgmtEndpointClosed) {
+		return
+	}
 	if err != nil {
 		sess.setError("management connect failed: " + err.Error())
 		m.emit(sess)
@@ -324,8 +391,14 @@ func (m *OpenVPNManager) drive(sess *ovpnSession, port int) {
 	// "ENTER PASSWORD:"), enable notifications, release the start hold.
 	ch.send(sess.mgmtPassword)
 	ch.send("state on")
+	if sess.dns != nil {
+		ch.send("log on") // for the options the server pushes
+	}
 	ch.send("bytecount 5")
 	ch.send("hold release")
+	// Again, in case the first one was lost: without it no STATE notifications
+	// arrive. Repeating it is harmless.
+	ch.send("state on")
 
 	sc := bufio.NewScanner(conn)
 	sc.Buffer(make([]byte, 0, 64*1024), 1<<20)
@@ -374,9 +447,17 @@ func (m *OpenVPNManager) handleMgmtLine(sess *ovpnSession, ch *mgmtChannel, line
 		if name := quoted(line); name != "" {
 			ch.send("needok " + name + " ok")
 		}
+	case strings.HasPrefix(line, ">HOLD:"):
+		// Also when it starts over after losing the connection. The number at the
+		// end is how many seconds openvpn would wait before trying again.
+		wait, _ := strconv.Atoi(line[strings.LastIndexByte(line, ':')+1:])
+		time.AfterFunc(time.Duration(wait)*time.Second, func() { ch.send("hold release") })
 	case strings.HasPrefix(line, ">FATAL:"):
 		sess.setError("OpenVPN stopped: " + strings.TrimPrefix(line, ">FATAL:"))
 		m.emit(sess)
+
+	case strings.HasPrefix(line, ">LOG:"):
+		sess.dns.logLine(line)
 
 	case strings.HasPrefix(line, ">STATE:"):
 		m.handleState(sess, strings.TrimPrefix(line, ">STATE:"))
@@ -403,19 +484,23 @@ func (m *OpenVPNManager) handleState(sess *ovpnSession, payload string) {
 		return
 	}
 	state := f[1]
+	switch state {
+	case "CONNECTED":
+		sess.dns.up()
+	case "RECONNECTING", "EXITING":
+		sess.dns.down()
+	}
 	changed := false
 	sess.mu.Lock()
 	switch state {
 	case "CONNECTED":
-		sess.status = ipc.StatusConnected
-		sess.errMsg = "" // clear an earlier "still trying" notice
-		if sess.connectedAt.IsZero() {
-			sess.connectedAt = time.Now()
+		sess.mu.Unlock()
+		ip := ""
+		if len(f) >= 4 {
+			ip = f[3]
 		}
-		if len(f) >= 4 && f[3] != "" {
-			sess.ip = f[3]
-		}
-		changed = true
+		m.markConnected(sess, ip)
+		return
 	case "RECONNECTING", "WAIT", "AUTH", "GET_CONFIG", "ASSIGN_IP", "RESOLVE", "TCP_CONNECT":
 		if sess.status != ipc.StatusConnected {
 			sess.status = ipc.StatusConnecting
@@ -433,16 +518,41 @@ func (m *OpenVPNManager) handleState(sess *ovpnSession, payload string) {
 	}
 }
 
-// writeManagementPassword stores a random management password next to the
-// profile (same service-only temp folder, mode 0600).
-func writeManagementPassword(cfgPath string) (string, string, error) {
+// markConnected records that the tunnel is up. It is reached from the STATE
+// notification and, as a fallback, from openvpn's "Initialization Sequence
+// Completed" log line, whichever comes first.
+func (m *OpenVPNManager) markConnected(sess *ovpnSession, ip string) {
+	sess.mu.Lock()
+	if sess.stopped || sess.status == ipc.StatusError {
+		sess.mu.Unlock()
+		return
+	}
+	changed := sess.status != ipc.StatusConnected || (ip != "" && ip != sess.ip)
+	sess.status = ipc.StatusConnected
+	sess.errMsg = "" // clear an earlier "still trying" notice
+	sess.hint = ""
+	if sess.connectedAt.IsZero() {
+		sess.connectedAt = time.Now()
+	}
+	if ip != "" {
+		sess.ip = ip
+	}
+	sess.mu.Unlock()
+	if changed {
+		m.emit(sess)
+	}
+}
+
+// writeManagementPassword stores a random management password in the session's
+// service-only folder.
+func writeManagementPassword(runDir string) (string, string, error) {
 	buf := make([]byte, 24)
 	if _, err := rand.Read(buf); err != nil {
 		return "", "", err
 	}
 	pw := hex.EncodeToString(buf)
-	path := strings.TrimSuffix(cfgPath, filepath.Ext(cfgPath)) + ".mgmt"
-	if err := os.WriteFile(path, []byte(pw+"\n"), 0o600); err != nil {
+	path := filepath.Join(runDir, "session.mgmt")
+	if err := writeNewFile(path, []byte(pw+"\n")); err != nil {
 		return "", "", err
 	}
 	return pw, path, nil
@@ -471,19 +581,21 @@ type liveNet struct {
 	nets              netSet
 }
 
-// liveNetworks lists connecting/connected sessions other than except.
-func (m *OpenVPNManager) liveNetworks(except string) []liveNet {
+// liveNetworks lists connecting/connected sessions other than exceptOwner's
+// except.
+func (m *OpenVPNManager) liveNetworks(except, exceptOwner string) []liveNet {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	var out []liveNet
-	for id, s := range m.sessions {
-		if id == except {
+	self := ovpnKey{exceptOwner, except}
+	for key, s := range m.sessions {
+		if key == self {
 			continue
 		}
 		s.mu.Lock()
 		live := !s.stopped && (s.status == ipc.StatusConnecting || s.status == ipc.StatusConnected)
 		if live && !s.networks.empty() {
-			out = append(out, liveNet{id: id, name: s.name, ownerID: s.ownerID, nets: s.networks})
+			out = append(out, liveNet{id: key.id, name: s.name, ownerID: s.ownerID, nets: s.networks})
 		}
 		s.mu.Unlock()
 	}
@@ -552,26 +664,16 @@ func mgmtEscape(v string) string {
 	return `"` + v + `"`
 }
 
-func dialManagement(port int, timeout time.Duration) (net.Conn, error) {
-	deadline := time.Now().Add(timeout)
-	addr := "127.0.0.1:" + strconv.Itoa(port)
-	for time.Now().Before(deadline) {
-		conn, err := net.DialTimeout("tcp", addr, 500*time.Millisecond)
-		if err == nil {
-			return conn, nil
-		}
-		time.Sleep(150 * time.Millisecond)
+// openvpnEnv is the environment openvpn gets, nil for this service's own. On
+// macOS OpenSSL's settings file is switched off: we ship none, and packages up to
+// 0.7.36 looked for it in the home folder of whoever built them, where it could
+// have code loaded into this root process. On Windows it's in the protected
+// install folder, part of the official build.
+func openvpnEnv(goos string, own []string) []string {
+	if goos != "darwin" {
+		return nil
 	}
-	return nil, fmt.Errorf("timed out dialing %s", addr)
-}
-
-func freeLocalPort() (int, error) {
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return 0, err
-	}
-	defer l.Close()
-	return l.Addr().(*net.TCPAddr).Port, nil
+	return append(own[:len(own):len(own)], "OPENSSL_CONF=/dev/null")
 }
 
 // openvpnBinaryPath finds the OpenVPN runtime shipped with this installation:
@@ -600,23 +702,65 @@ func openvpnBinaryPath() (string, bool) {
 	return "", false
 }
 
-// writeTempConfig writes the profile to a per-session file with tight perms.
-func writeTempConfig(id, cfg string) (string, error) {
-	dir := filepath.Join(os.TempDir(), "proidentity-ovpn")
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return "", err
+// removeStaleSessions deletes session folders left by a crash: they hold
+// profiles with embedded keys. No session survives a restart of this service.
+func (m *OpenVPNManager) removeStaleSessions() {
+	entries, err := os.ReadDir(m.runBase)
+	if err != nil {
+		return
 	}
-	safe := strings.Map(func(r rune) rune {
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
-			return r
+	for _, e := range entries {
+		if e.IsDir() && strings.HasPrefix(e.Name(), "ovpn-") {
+			_ = os.RemoveAll(filepath.Join(m.runBase, e.Name()))
 		}
-		return '_'
-	}, id)
-	path := filepath.Join(dir, safe+".ovpn")
-	if err := os.WriteFile(path, []byte(cfg), 0600); err != nil {
-		return "", err
 	}
-	return path, nil
+}
+
+// writeSessionConfig creates a new folder for one session under the service-only
+// base, and writes the profile there. A fresh random name each time means no
+// other process can have prepared the path, and no two sessions share files.
+func (m *OpenVPNManager) writeSessionConfig(cfg string) (runDir, cfgPath string, err error) {
+	if err := m.ensureRunBase(m.runBase); err != nil {
+		return "", "", err
+	}
+	runDir, err = os.MkdirTemp(m.runBase, "ovpn-")
+	if err != nil {
+		return "", "", err
+	}
+	cfgPath = filepath.Join(runDir, "profile.ovpn")
+	if err := writeNewFile(cfgPath, []byte(cfg)); err != nil {
+		os.RemoveAll(runDir)
+		return "", "", err
+	}
+	return runDir, cfgPath, nil
+}
+
+// writeNewFile fails rather than write through anything already at path.
+func writeNewFile(path string, data []byte) error {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(data)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	return err
+}
+
+// openvpnRunBase is where sessions keep their files while connected.
+func openvpnRunBase() string {
+	switch runtime.GOOS {
+	case "windows":
+		base := os.Getenv("ProgramData")
+		if base == "" {
+			base = `C:\ProgramData`
+		}
+		return filepath.Join(base, "ProIdentity", "run")
+	case "darwin":
+		return "/Library/ProIdentity/run"
+	}
+	return "/run/proidentity"
 }
 
 func mustEvent(typ string, payload any) ipc.Event {
