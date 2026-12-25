@@ -126,8 +126,8 @@ func (s *Server) mayAdd2FA(w http.ResponseWriter, userID, password string) bool 
 		jsonError(w, http.StatusBadRequest, "enter your password to turn 2FA on")
 		return false
 	}
-	key := passwordCheckKey(userID)
-	if lockedUntil, ok := reserveLoginAttempt(key); !ok {
+	attempt, lockedUntil, ok := reserveLoginAttempt(passwordCheckKey(userID))
+	if !ok {
 		w.Header().Set("Retry-After", retryAfter(lockedUntil))
 		jsonError(w, http.StatusTooManyRequests, "too many failed attempts")
 		return false
@@ -136,7 +136,7 @@ func (s *Server) mayAdd2FA(w http.ResponseWriter, userID, password string) bool 
 		jsonError(w, http.StatusUnauthorized, "invalid password")
 		return false
 	}
-	releaseLoginAttempt(key)
+	releaseLoginAttempt(attempt)
 	return true
 }
 
@@ -215,7 +215,10 @@ func (s *Server) handleProIdentityEnroll(w http.ResponseWriter, r *http.Request)
 
 	// Creates the ProIdentity account when it's missing; settled accounts
 	// aren't contacted again.
-	s.syncOnePushUser(claims.UserID)
+	if err := s.syncOnePushUser(claims.UserID, false); err != nil {
+		setupTrouble(w, claims.UserID, err, "the setup couldn't be started")
+		return
+	}
 	var st struct {
 		Status *string `db:"push_auth_sync_status"`
 		Detail *string `db:"push_auth_sync_error"`
@@ -242,9 +245,7 @@ func (s *Server) handleProIdentityEnroll(w http.ResponseWriter, r *http.Request)
 	}
 	en, err := pc.Enroll(ctx, u.Email, issuer, u.Email)
 	if err != nil {
-		log.Printf("proidentity enrolment for user %s: %v", claims.UserID, err)
-		message, _, _ := pushFailure(err)
-		jsonError(w, http.StatusBadGateway, message)
+		setupTrouble(w, claims.UserID, err, "the setup couldn't be started")
 		return
 	}
 	jsonOK(w, map[string]any{
@@ -253,6 +254,18 @@ func (s *Server) handleProIdentityEnroll(w http.ResponseWriter, r *http.Request)
 		"otpauth_url":     en.OTPAuthURL,
 		"qr_data_url":     en.QRDataURL,
 	})
+}
+
+// setupTrouble answers a setup step that ProIdentity gave no answer to. The apps
+// up to 0.7.37 show this server's own message only with a 502 here, so it is that
+// instead of the 503 used elsewhere.
+func setupTrouble(w http.ResponseWriter, userID string, err error, so string) {
+	t := askTrouble(err, so)
+	log.Printf("proidentity setup of user %s: %s: %s", userID, t.reason, describe(err))
+	if t.status == http.StatusServiceUnavailable {
+		t.status = http.StatusBadGateway
+	}
+	t.write(w)
 }
 
 // POST /api/v1/auth/proidentity/confirm
@@ -289,26 +302,24 @@ func (s *Server) handleProIdentityConfirm(w http.ResponseWriter, r *http.Request
 		return
 	}
 	key := secondFactorKey(claims.UserID)
-	if lockedUntil, ok := reserveLoginAttempt(key); !ok {
+	attempt, lockedUntil, ok := reserveLoginAttempt(key)
+	if !ok {
 		w.Header().Set("Retry-After", retryAfter(lockedUntil))
 		jsonError(w, http.StatusTooManyRequests, "too many failed attempts")
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
-	defer cancel()
-	ok, err := pc.VerifyTOTP(ctx, u.Email, strings.TrimSpace(req.Code))
+	right, err := verifyLinkedCode(pc, u.Email, req.Code)
 	if err != nil {
-		releaseLoginAttempt(key)
-		message, _, _ := pushFailure(err)
-		jsonError(w, http.StatusBadGateway, message)
+		giveBackAttempt(attempt)
+		setupTrouble(w, claims.UserID, err, codeNotChecked)
 		return
 	}
-	if !ok {
+	if !right {
 		s.secondStepFailed(r, claims.UserID, key, "wrong code while linking the ProIdentity app")
 		jsonError(w, http.StatusBadRequest, "invalid code")
 		return
 	}
-	releaseLoginAttempt(key)
+	releaseLoginAttempt(attempt)
 	token, ok := s.changeOwnCredentials(w, claims, "enable 2FA failed",
 		"totp_enabled=1, totp_method=?, totp_secret=NULL, totp_pending_secret=NULL, setup_complete=1", totpMethodProIdentity)
 	if !ok {
@@ -329,29 +340,40 @@ type codeOwner struct {
 // checkCode checks a 2FA code against the person's authenticator: our own
 // secret, or the one linked in their ProIdentity app. Codes are single-use here
 // (see totpPurposes), and ProIdentity refuses any code used before in its window.
-func (s *Server) checkCode(u codeOwner, purpose, code string) bool {
-	code = strings.TrimSpace(code)
+//
+// An error means that ProIdentity couldn't say whether the code is right: answer
+// with notChecked. It is never a reason to let anyone in.
+func (s *Server) checkCode(u codeOwner, purpose, code string) (right bool, err error) {
 	if u.Method != totpMethodProIdentity {
-		return checkTOTP(u.ID, purpose, u.Secret, code)
+		return checkTOTP(u.ID, purpose, u.Secret, code), nil
 	}
-	pc := s.pushAuthClient()
-	if pc == nil || code == "" || u.Email == "" {
-		return false
+	if pc := s.pushAuthClient(); pc != nil {
+		right, err = verifyLinkedCode(pc, u.Email, code)
+	} else {
+		err = errNotSetUp
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	ok, err := pc.VerifyTOTP(ctx, u.Email, code)
 	if err != nil {
-		if apiErr, isAPI := pushauth.AsAPIError(err); !isAPI || apiErr.Status >= 500 {
-			log.Printf("proidentity code check for user %s: %v", u.ID, err)
-		}
-		return false
+		log.Printf("proidentity code check for user %s (%s): %s", u.ID, purpose, describe(err))
 	}
-	return ok
+	return right, err
+}
+
+// verifyLinkedCode asks ProIdentity whether a code is right. Whatever can't be a
+// code is wrong without asking: only 10 checks a minute are allowed, for everyone
+// here together. It doesn't depend on the caller staying connected, or hanging up
+// would be a way to have a guess checked and given back.
+func verifyLinkedCode(pc *pushauth.Client, email, code string) (bool, error) {
+	code = strings.TrimSpace(code)
+	if len(code) != 6 || strings.Trim(code, "0123456789") != "" {
+		return false, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), answerLimit)
+	defer cancel()
+	return pc.VerifyTOTP(ctx, email, code)
 }
 
 func retryAfter(until time.Time) string {
-	secs := int(time.Until(until).Seconds())
+	secs := int((time.Until(until) + time.Second - 1) / time.Second) // rounded up
 	if secs < 1 {
 		secs = 1
 	}

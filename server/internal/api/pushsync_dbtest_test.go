@@ -3,6 +3,11 @@
 package api
 
 import (
+	"sync"
+	"net/http"
+	"io"
+	"fmt"
+	"bytes"
 	"strings"
 	"testing"
 	"time"
@@ -181,5 +186,59 @@ func TestUnclearLookupSendsNoRequest(t *testing.T) {
 	h.db.Get(&id, "SELECT id FROM users WHERE username='unclear'")
 	if got := h.syncStatus(id); got != pushSyncError {
 		t.Fatalf("status = %q", got)
+	}
+}
+
+// The background check may wait minutes for its turn. Whoever was blocked or got
+// another address meanwhile must not be given an account by the old data.
+func TestChangesDuringTheBackgroundCheckCount(t *testing.T) {
+	h, cloud, admin := pushSyncSetup(t)
+	cloud.members["syncadmin@example.test"] = true
+	leaver, mover, member := h.user("leaver", false, "pw"), h.user("mover", false, "pw"), h.user("member", false, "pw")
+	cloud.members["member@example.test"] = true
+	// Each change happens while ProIdentity is asked about this person.
+	change := map[string]string{
+		"leaver@example.test": "UPDATE users SET is_active=0 WHERE id='" + leaver + "'",
+		"mover@example.test":  "UPDATE users SET email='new@example.test' WHERE id='" + mover + "'",
+		"member@example.test": "UPDATE users SET email='other@example.test' WHERE id='" + member + "'",
+	}
+	var mu sync.Mutex
+	cloud.answer(func(w http.ResponseWriter, r *http.Request) bool {
+		if !strings.HasSuffix(r.URL.Path, "/enrollments") {
+			return false
+		}
+		body, _ := io.ReadAll(r.Body)
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		mu.Lock()
+		defer mu.Unlock()
+		for email, sql := range change {
+			if strings.Contains(string(body), email) {
+				h.db.MustExec(sql)
+				delete(change, email)
+			}
+		}
+		return false
+	})
+	turnPushOn(h, admin)
+	if len(change) != 0 {
+		t.Fatalf("never asked about %v", change)
+	}
+	created := map[string]bool{}
+	for _, req := range cloud.created {
+		created[fmt.Sprint(req["user_email"])] = true
+	}
+	if created["leaver@example.test"] || created["mover@example.test"] {
+		t.Errorf("an account was made from old data: %v", created)
+	}
+	if got := h.syncStatus(leaver); got != "" {
+		t.Errorf("blocked meanwhile: %q", got)
+	}
+	// The new address is asked about in the same run.
+	if got := h.syncStatus(mover); got != pushSyncCreated || !created["new@example.test"] {
+		t.Errorf("new address: %q, %v", got, created)
+	}
+	// What was found out about the old address isn't kept for the new one.
+	if got := h.syncStatus(member); got != "" {
+		t.Errorf("another address meanwhile: %q", got)
 	}
 }

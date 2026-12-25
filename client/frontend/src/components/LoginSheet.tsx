@@ -6,6 +6,7 @@ import { Sheet } from './ui/Sheet'
 import { Button } from './ui/Button'
 import { Input } from './ui/Input'
 import { errorText } from '../lib/errorText'
+import { waitForAnswer } from '../lib/pushApproval'
 import { t } from '../i18n'
 
 interface Props {
@@ -28,14 +29,14 @@ export function LoginSheet({ open, onClose, onLoggedIn }: Props) {
   const [mode, setMode] = useState<'totp' | 'push'>('totp')
   const [pushLoading, setPushLoading] = useState(false)
   const [pushError, setPushError] = useState('')
-  const pollRef = useRef<ReturnType<typeof setInterval> | null>(null)
+  const pollRef = useRef<{ cancelled: boolean } | null>(null)
   const usernameRef = useRef(username)
   const passwordRef = useRef(password)
   usernameRef.current = username
   passwordRef.current = password
 
   const stopPolling = () => {
-    if (pollRef.current) { clearInterval(pollRef.current); pollRef.current = null }
+    if (pollRef.current) { pollRef.current.cancelled = true; pollRef.current = null }
   }
 
   useEffect(() => {
@@ -61,23 +62,19 @@ export function LoginSheet({ open, onClose, onLoggedIn }: Props) {
         onLoggedIn?.()
         onClose()
       })
-      .catch(e => { if (!cancelled) setPushError(errorText(e)) })
+      // Approved, but not signed in: the reason, next to the code field.
+      .catch(e => { if (!cancelled) { setPushError(errorText(e)); setMode('totp') } })
       .finally(() => { if (!cancelled) setPushLoading(false) })
     return () => { cancelled = true }
   }, [pushStatus, pushRequestId])
 
-  const startPolling = (reqId: string) => {
+  const startPolling = async (reqId: string) => {
     stopPolling()
+    const run = { cancelled: false }
+    pollRef.current = run
     setPushStatus('pending')
-    pollRef.current = setInterval(async () => {
-      try {
-        const status = await managedPollPushAuth(reqId)
-        if (status === 'approved' || status === 'denied' || status === 'expired') {
-          stopPolling()
-          setPushStatus(status)
-        }
-      } catch { /* keep polling */ }
-    }, 2000)
+    const status = await waitForAnswer(() => managedPollPushAuth(reqId), () => run.cancelled)
+    if (status) setPushStatus(status)
   }
 
   const handleInitialLogin = async (e?: React.FormEvent) => {
@@ -94,6 +91,7 @@ export function LoginSheet({ open, onClose, onLoggedIn }: Props) {
           startPolling(r.pushRequestId)
         } else if (r.pushMessage) {
           // No request was sent: say why, next to the code field.
+          setPushEnabled(true) // to try again
           setPushError(r.pushMessage)
         }
         return
@@ -123,14 +121,21 @@ export function LoginSheet({ open, onClose, onLoggedIn }: Props) {
     clearError(); setPushError('')
     try {
       const r = await login(username.trim(), password, '')
+      if (!r.requireTOTP) {
+        onLoggedIn?.()
+        onClose()
+        return
+      }
       if (r.pushRequestId) {
         setPushRequestId(r.pushRequestId)
+        setMode('push')
         startPolling(r.pushRequestId)
-      } else if (r.pushMessage) {
-        setMode('totp')
-        setPushError(r.pushMessage)
+        return
       }
+      setPushError(r.pushMessage || t('totp.pushCreateFailed'))
     } catch { /* error in store */ }
+    // No request was sent, so there is nothing to wait for.
+    setMode('totp')
   }
 
   const displayError = error || pushError
@@ -227,7 +232,8 @@ export function LoginSheet({ open, onClose, onLoggedIn }: Props) {
             </div>
             {pushEnabled && (
               <button
-                onClick={() => { setPushError(''); setTotp(''); setMode('push'); retryPush() }}
+                onClick={() => { setTotp(''); retryPush() }}
+                disabled={loading}
                 className="w-full inline-flex items-center justify-center gap-1.5 text-xs text-muted-foreground hover:text-foreground transition-colors cursor-pointer"
               >
                 <Smartphone className="w-3.5 h-3.5" /> {t('push.usePush')}

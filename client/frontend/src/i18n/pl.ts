@@ -165,6 +165,7 @@ export const pl: Translation = {
   'push.checkPhone': 'Sprawdź powiadomienie push na telefonie.',
   'push.deniedBody': 'Żądanie zostało odrzucone.',
   'push.expiredBody': 'Żądanie wygasło.',
+  'push.notSent': 'Żądanie nie zostało wysłane',
   'push.enterCode': 'Wprowadź kod ręcznie',
   'push.usePush': 'Użyj powiadomienia push',
   'totp.label': 'Kod dwuskładnikowy',

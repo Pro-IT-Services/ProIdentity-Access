@@ -13,6 +13,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"log"
 	"net/http"
 	"strings"
@@ -32,7 +33,7 @@ const (
 	pushSyncError      = "error"
 )
 
-// ProIdentity allows 10 enrolment lookups a minute from one address.
+// Spreads the lookups out. The limit itself is kept in the pushauth package.
 var pushSyncPace = 7 * time.Second
 
 var (
@@ -99,70 +100,108 @@ func (s *Server) runPushSync() {
 			time.Sleep(pushSyncPace)
 		}
 		first = false
-		s.syncOnePushUser(id)
+		err := s.syncOnePushUser(id, true)
+		if errors.Is(err, errPushSyncChanged) {
+			pushSyncMu.Lock()
+			pushSyncQueued[id] = true
+			pushSyncMu.Unlock()
+			continue
+		}
+		if wait, limited := pushauth.RateLimited(err); limited {
+			// Nothing is wrong with this person's account: they go again later.
+			pushSyncMu.Lock()
+			pushSyncQueued[id] = true
+			pushSyncMu.Unlock()
+			log.Printf("push sync: ProIdentity has too many requests, waiting %s", wait.Round(time.Second))
+			time.Sleep(wait)
+		}
 	}
 }
 
-// syncOnePushUser settles one person's account and records how it went.
-func (s *Server) syncOnePushUser(userID string) {
+// errPushSyncChanged: the person or the settings changed while ProIdentity was
+// asked, so the answer is worth nothing. Ask again.
+var errPushSyncChanged = errors.New("changed while ProIdentity was asked")
+
+// syncOnePushUser settles one person's account and records how it went. An error
+// means that ProIdentity gave no answer about the person. It is kept too, except
+// for "too many requests", which says nothing about them. background: nobody
+// waits for it.
+func (s *Server) syncOnePushUser(userID string, background bool) error {
 	pc := s.pushAuthClient()
 	if pc == nil || !s.pushAuthEnabled() {
-		return
+		return nil
 	}
 	var u struct {
 		pushUser
 		Active bool    `db:"is_active"`
 		Status *string `db:"push_auth_sync_status"`
 	}
-	if err := s.db.Get(&u, "SELECT email, username, first_name, last_name, is_active, push_auth_sync_status FROM users WHERE id=?", userID); err != nil || !u.Active {
-		return
+	const read = "SELECT email, username, first_name, last_name, is_active, push_auth_sync_status FROM users WHERE id=?"
+	if err := s.db.Get(&u, read, userID); err != nil || !u.Active {
+		return nil
 	}
 	if u.Status != nil && (*u.Status == pushSyncMember || *u.Status == pushSyncCreated) {
-		return
+		return nil
 	}
 	if strings.TrimSpace(u.Email) == "" {
-		s.markPushSync(userID, pushSyncNoEmail, "the account has no email address")
-		return
+		s.markPushSync(userID, u.Email, pushSyncNoEmail, "the account has no email address")
+		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
+	failed := func(err error) error {
+		if _, limited := pushauth.RateLimited(err); !limited {
+			s.markPushSync(userID, u.Email, pushSyncError, errString(err))
+		}
+		return err
+	}
 
-	member, err := pc.IsMember(ctx, u.Email)
+	// No time limit here, as the turn for this call may take a while to come. Each
+	// call has one of its own.
+	member, err := pc.IsMember(context.Background(), u.Email, background)
 	if err != nil {
 		apiErr, _ := pushauth.AsAPIError(err)
 		if apiErr != nil && apiErr.Code == "user_not_allowed" {
-			s.markPushSync(userID, pushSyncNotAllowed, "the API key's access list doesn't include this person")
-			return
+			s.markPushSync(userID, u.Email, pushSyncNotAllowed, "the API key's access list doesn't include this person")
+			return nil
 		}
-		s.markPushSync(userID, pushSyncError, err.Error())
-		return
+		return failed(err)
 	}
 	if member {
-		s.markPushSync(userID, pushSyncMember, "")
-		return
+		s.markPushSync(userID, u.Email, pushSyncMember, "")
+		return nil
+	}
+
+	// The call may have waited minutes for its turn. Nobody who was blocked or got
+	// another address meanwhile may be given an account by what was read before.
+	before := u
+	if err := s.db.Get(&u, read, userID); err != nil || !u.Active || !s.pushAuthEnabled() {
+		return nil
+	}
+	if u.pushUser != before.pushUser || s.pushAuthClient() != pc {
+		return errPushSyncChanged
 	}
 
 	// Not a member: this request creates the account and sends nothing. If it
 	// comes back as a real request after all, the person was added meanwhile.
-	ar, err := pc.CreateAuthRequest(u.Email, pushDisplayName(u.FirstName, u.LastName, u.Username),
+	ar, err := pc.CreateAuthRequest(context.Background(), u.Email, pushDisplayName(u.FirstName, u.LastName, u.Username),
 		"ProIdentity Access", "Account setup", "")
 	switch {
 	case pushauth.NeedsSetup(err):
-		s.markPushSync(userID, pushSyncCreated, "")
+		s.markPushSync(userID, u.Email, pushSyncCreated, "")
 		log.Printf("push sync: created the ProIdentity account of user %s", userID)
 	case err == nil && ar != nil:
-		s.markPushSync(userID, pushSyncMember, "")
+		s.markPushSync(userID, u.Email, pushSyncMember, "")
 	default:
 		apiErr, _ := pushauth.AsAPIError(err)
 		switch {
 		case apiErr != nil && (apiErr.Status == http.StatusNotFound || apiErr.Code == "email_domain_not_trusted" || apiErr.Code == "autocreate_not_configured"):
-			s.markPushSync(userID, pushSyncNotMember, notMemberReason(apiErr.Code))
+			s.markPushSync(userID, u.Email, pushSyncNotMember, notMemberReason(apiErr.Code))
 		case apiErr != nil && apiErr.Code == "user_not_allowed":
-			s.markPushSync(userID, pushSyncNotAllowed, "the API key's access list doesn't include this person")
+			s.markPushSync(userID, u.Email, pushSyncNotAllowed, "the API key's access list doesn't include this person")
 		default:
-			s.markPushSync(userID, pushSyncError, errString(err))
+			return failed(err)
 		}
 	}
+	return nil
 }
 
 func notMemberReason(code string) string {
@@ -182,7 +221,9 @@ func errString(err error) string {
 	return err.Error()
 }
 
-func (s *Server) markPushSync(userID, status, detail string) {
+// markPushSync records what was found out about the person at this address. If
+// they have another one by now, it says nothing about them.
+func (s *Server) markPushSync(userID, email, status, detail string) {
 	var errText any
 	if detail != "" {
 		if len(detail) > 500 {
@@ -190,20 +231,20 @@ func (s *Server) markPushSync(userID, status, detail string) {
 		}
 		errText = detail
 	}
-	if _, err := s.db.Exec(`UPDATE users SET push_auth_synced_at=?, push_auth_sync_status=?, push_auth_sync_error=? WHERE id=?`,
-		time.Now().UTC(), status, errText, userID); err != nil {
+	if _, err := s.db.Exec(`UPDATE users SET push_auth_synced_at=?, push_auth_sync_status=?, push_auth_sync_error=? WHERE id=? AND email=?`,
+		time.Now().UTC(), status, errText, userID, email); err != nil {
 		log.Printf("push sync: %v", err)
 	}
 }
 
 // notePushAccount records what a real sign-in or connection showed about the
 // person's account, so it isn't looked up again.
-func (s *Server) notePushAccount(userID string, err error) {
+func (s *Server) notePushAccount(userID, email string, err error) {
 	switch {
 	case err == nil:
-		s.markPushSync(userID, pushSyncMember, "")
+		s.markPushSync(userID, email, pushSyncMember, "")
 	case pushauth.NeedsSetup(err):
-		s.markPushSync(userID, pushSyncCreated, "")
+		s.markPushSync(userID, email, pushSyncCreated, "")
 	}
 }
 

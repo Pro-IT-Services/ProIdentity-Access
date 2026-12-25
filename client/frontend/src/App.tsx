@@ -29,6 +29,7 @@ import ErrorBoundary from './components/ErrorBoundary'
 import { ToastContainer, toast } from './components/ui/Toast'
 import { t } from './i18n'
 import { errorText } from './lib/errorText'
+import { askPhone, signInEnded, type PushState } from './lib/pushApproval'
 import { isMac } from './lib/platform'
 import {
   getUpdateState,
@@ -40,7 +41,7 @@ import {
   managedLocalNetwork,
   managedPollPushAuth,
 } from './wailsbridge'
-import type { LocalNetworkResult, ServerInfo, StatsInfo, TunnelInfo } from './types'
+import type { LocalNetworkResult, ServerInfo, ServerStatus, StatsInfo, TunnelInfo } from './types'
 import type { OpenVPNStatus, UpdateState, ServerReachability } from './wailsbridge'
 import { WindowSetAlwaysOnTop, WindowShow, WindowUnminimise } from '../wailsjs/runtime/runtime'
 
@@ -66,8 +67,6 @@ function withConnectTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
     ),
   ])
 }
-
-const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
 
 /**
  * Build a TunnelInfo-shaped placeholder from a managed server. Used so the
@@ -135,10 +134,9 @@ export default function App() {
   const [totpForServer, setTotpForServer] = useState<ServerInfo | null>(null)
   const [pushApprovingServer, setPushApprovingServer] = useState<ServerInfo | null>(null)
   const [pushAuthAvailable, setPushAuthAvailable] = useState(false)
-  // Live status of a connect-time push approval driven by the poll loop below,
-  // so the main-window sheet can show "waiting / denied / expired".
-  const [pushStatus, setPushStatus] = useState<string>('pending')
-  const [pushDriven, setPushDriven] = useState(false)
+  // Where the approval asked for by connectManaged below stands, for the sheet to
+  // show. null: the sheet asks for approvals itself, or the user enters a code.
+  const [push, setPush] = useState<PushState | null>(null)
   const pushConnectRef = useRef<{ serverId: string; cancelled: boolean } | null>(null)
 
   // Optimistic "we just clicked Connect on a server" — surfaces immediately in
@@ -475,6 +473,39 @@ export default function App() {
     }
   }, [focusedTunnel?.id])
 
+  const closeVerification = useCallback(() => {
+    setTotpForServer(null)
+    setPush(null)
+    setPushAuthAvailable(false)
+  }, [])
+
+  // Connect with an approval from the phone. What fails now isn't about the
+  // approval, so the sheet closes and the reason is shown like any failed connect.
+  const connectApproved = useCallback(async (srv: ServerInfo, requestId: string, cancelled: () => boolean = () => false) => {
+    const update = (result: Partial<ServerStatus>) => useManagedStore.setState(s => ({
+      servers: s.servers.map(ss => ss.server.id === srv.id ? { ...ss, connecting: false, ...result } : ss),
+    }))
+    try {
+      const tunnel = await withConnectTimeout(
+        managedConnectServerPush(srv.id, srv.name, requestId),
+        CONNECT_TIMEOUT_MS,
+      )
+      update({ connected: true, tunnelId: tunnel.id, error: null })
+    } catch (e) {
+      if (cancelled()) return
+      console.warn('push connect failed', e)
+      const msg = errorText(e)
+      update({ error: msg })
+      setPendingServerId(null)
+      closeVerification()
+      if (!signInEnded(e)) toastFailure(msg.slice(Math.max(0, msg.indexOf("Can't connect:"))))
+      return
+    }
+    rememberLastServer(srv.id)
+    closeVerification()
+    await loadServers()
+  }, [closeVerification, loadServers, rememberLastServer])
+
   // Connect a managed server. Always attempts the connect first so the server
   // can tell us whether push auth or classic TOTP is required.
   const connectManaged = useCallback(async (srv: ServerInfo) => {
@@ -500,54 +531,28 @@ export default function App() {
         // Open the verification sheet in push mode (waiting + switch-to-code + cancel).
         setPushApprovingServer(null)
         setPushAuthAvailable(true)
-        setPushDriven(true)
-        setPushStatus('pending')
+        setPush({ status: 'pending' })
         setTotpForServer(srv)
         setPendingServerId(srv.id)
         try {
-          const push = await managedCreatePushAuth(`Connect to ${srv.name}`)
-          for (let attempt = 0; attempt < 45; attempt += 1) {
-            if (run.cancelled) return
-            await delay(2000)
-            if (run.cancelled) return
-            const status = await managedPollPushAuth(push.request_id)
-            if (run.cancelled) return
-            setPushStatus(status)
-            if (status === 'approved') {
-              const tunnel = await withConnectTimeout(
-                managedConnectServerPush(srv.id, srv.name, push.request_id),
-                CONNECT_TIMEOUT_MS,
-              )
-              useManagedStore.setState(s => ({
-                servers: s.servers.map(ss =>
-                  ss.server.id === srv.id
-                    ? { ...ss, connected: true, connecting: false, tunnelId: tunnel.id, error: null }
-                    : ss
-                ),
-              }))
-              rememberLastServer(srv.id)
-              setTotpForServer(null)
-              setPushDriven(false)
-              setPushAuthAvailable(false)
-              await loadServers()
-              return
-            }
-            // Denied/expired: keep the sheet open so the user can enter a code or cancel.
-            if (status === 'denied' || status === 'expired') return
+          const answer = await askPhone(
+            () => managedCreatePushAuth(`Connect to ${srv.name}`), managedPollPushAuth, () => run.cancelled)
+          if (!answer) return
+          if (answer.status === 'ended') {
+            setPendingServerId(null)
+            closeVerification()
+            return
           }
-          setPushStatus('expired') // ran out of attempts
-        } catch (pushErr: any) {
-          if (!run.cancelled) {
-            console.warn('push connect failed', pushErr)
-            setPushStatus('expired')
-          }
+          // Unless approved, the sheet stays open for a code, another try or cancel.
+          setPush(answer)
+          if (answer.status === 'approved') await connectApproved(srv, answer.requestId, () => run.cancelled)
         } finally {
           if (pushConnectRef.current === run) pushConnectRef.current = null
         }
       } else if (msg.includes('require_totp') || msg.includes('totp')) {
         setPendingServerId(null)
         setPushApprovingServer(null)
-        setPushDriven(false)
+        setPush(null)
         setPushAuthAvailable(false)
         setTotpForServer(srv)
       } else {
@@ -557,7 +562,7 @@ export default function App() {
         if (msg.includes("Can't connect:")) toastFailure(msg.slice(msg.indexOf("Can't connect:")))
       }
     }
-  }, [connectServer, loadServers, rememberLastServer])
+  }, [connectServer, connectApproved, closeVerification, rememberLastServer])
 
   // Connect pressed on a managed server: on that server's own network the VPN
   // isn't needed, so ask first (Cancel is the default). The verdict is made
@@ -764,18 +769,18 @@ export default function App() {
         open={!!totpForServer}
         serverName={totpForServer?.name}
         pushAuthEnabled={pushAuthAvailable}
-        externalPushStatus={pushDriven ? pushStatus : undefined}
-        onSwitchToCode={() => { if (pushConnectRef.current) pushConnectRef.current.cancelled = true; setPushDriven(false) }}
+        externalPush={push}
+        onTakeOver={() => { if (pushConnectRef.current) pushConnectRef.current.cancelled = true; setPush(null) }}
         onCancel={() => {
           if (pushConnectRef.current) pushConnectRef.current.cancelled = true
-          setPushDriven(false)
+          setPush(null)
           setTotpForServer(null)
           setPendingServerId(null)
         }}
         onSubmit={async (code) => {
           if (!totpForServer) return
           if (pushConnectRef.current) pushConnectRef.current.cancelled = true
-          setPushDriven(false)
+          setPush(null)
           setPendingServerId(totpForServer.id)
           try {
             await withConnectTimeout(connectServer(totpForServer, code), CONNECT_TIMEOUT_MS)
@@ -788,16 +793,7 @@ export default function App() {
         onPushApproved={async (requestId) => {
           if (!totpForServer) return
           setPendingServerId(totpForServer.id)
-          try {
-            await withConnectTimeout(
-              managedConnectServerPush(totpForServer.id, totpForServer.name, requestId),
-              CONNECT_TIMEOUT_MS,
-            )
-            setTotpForServer(null)
-          } catch (e) {
-            setPendingServerId(null)
-            throw e
-          }
+          await connectApproved(totpForServer, requestId)
         }}
       />
 

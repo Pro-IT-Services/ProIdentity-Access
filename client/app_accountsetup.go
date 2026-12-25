@@ -100,10 +100,6 @@ func (a *App) setupErr(err error) error {
 	if handled := a.handleManagedAuthError(err); handled != nil {
 		return handled
 	}
-	var u *managed.UnavailableError
-	if errors.As(err, &u) && u.Message != "" {
-		return errors.New(u.Message)
-	}
 	return a.serverErr(err)
 }
 

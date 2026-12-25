@@ -45,12 +45,16 @@ type loginFailure struct {
 	Count       int
 	WindowStart time.Time
 	LockedUntil time.Time
+	// Unchecked counts the attempts given back, see giveBackAttempt.
+	Unchecked int
 }
 
 const (
 	loginFailureWindow = 15 * time.Minute
 	loginLockDuration  = 15 * time.Minute
 	loginLockThreshold = 5
+	// maxUncheckedAttempts is how many attempts per window are given back.
+	maxUncheckedAttempts = 20
 
 	maxLoginNameBytes = 254 // longest valid email address
 	maxPasswordBytes  = 1024
@@ -181,7 +185,8 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	failedUserID = user.ID
 	// The attempt is counted before the slow password check. Checking the lockout
 	// first and counting after would let many parallel guesses all pass the check.
-	if lockedUntil, ok := reserveLoginAttempt(signInKey(user.Username)); !ok {
+	attempt, lockedUntil, ok := reserveLoginAttempt(signInKey(user.Username))
+	if !ok {
 		lockedOut(lockedUntil)
 		s.secondStepFailed(r, user.ID, signInKey(user.Username), "attempt while locked")
 		return
@@ -201,41 +206,26 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 
 		// No credentials provided — tell client what's available.
 		if req.TOTPCode == "" && req.PushAuthID == "" {
-			releaseLoginAttempt(signInKey(user.Username))
+			releaseLoginAttempt(attempt)
 			resp := map[string]any{"require_totp": true, "push_auth_enabled": pushEnabled}
 			if pushEnabled {
-				pc := s.pushAuthClient()
-				if pc != nil {
-					pushCreateMu.Lock()
-					requester, source, trusted := s.pushRequester(r, user.ID)
-					if requestID, pending, ok := findReusablePendingPushAuth(pc, user.ID, "login", "Admin login", requester); ok {
-						resp["push_request_id"] = requestID
-						resp["push_expires_at"] = pending.ExpiresAt.Unix()
-					} else if tooManyOpenPushAuths(user.ID, source, trusted) {
-						// The apps show this message and offer a code instead.
-						resp["push_setup_required"] = true
-						resp["push_setup_message"] = pushTooManyMessage
-					} else {
-						detail := "Web sign-in"
-						if requester != "" {
-							detail = "App sign-in" + s.pushDeviceSuffix(requester)
-						}
-						ar, err := s.sendPushAuth(r, pc, user.ID,
-							pushUser{Email: user.Email, Username: user.Username, FirstName: user.FirstName, LastName: user.LastName},
-							pendingPushAuth{Purpose: "login", Context: "Admin login", Requester: requester, Source: source, Trusted: trusted},
-							detail)
-						if err != nil {
-							// The field names date from the one case once reported; every
-							// client that reads them shows the message and offers a code.
-							message, _, _ := pushFailure(err)
-							resp["push_setup_required"] = true
-							resp["push_setup_message"] = message
-						} else {
-							resp["push_request_id"] = ar.RequestID
-							resp["push_expires_at"] = ar.ExpiresAt
-						}
+				if pc := s.pushAuthClient(); pc != nil {
+					detail := "Web sign-in"
+					if deviceID := verifiedDeviceID(r); deviceID != "" {
+						detail = "App sign-in" + s.pushDeviceSuffix(deviceID)
 					}
-					pushCreateMu.Unlock()
+					sent, problem := s.askPhone(r, pc, user.ID,
+						pushUser{Email: user.Email, Username: user.Username, FirstName: user.FirstName, LastName: user.LastName, Method: user.TOTPMethod},
+						pendingPushAuth{Purpose: "login", Context: "Admin login"}, detail)
+					if problem != nil {
+						// The field names date from the one case once reported; every
+						// client that reads them shows the message and offers a code.
+						resp["push_setup_required"] = true
+						resp["push_setup_message"] = problem.message
+					} else {
+						resp["push_request_id"] = sent.RequestID
+						resp["push_expires_at"] = sent.ExpiresAt
+					}
 				}
 			}
 			jsonOK(w, resp)
@@ -246,19 +236,30 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		if req.PushAuthID != "" {
 			pc := s.pushAuthClient()
 			if pc == nil || !s.pushAuthEnabled() {
-				releaseLoginAttempt(signInKey(user.Username))
+				releaseLoginAttempt(attempt)
 				jsonError(w, http.StatusInternalServerError, "push auth not configured")
 				return
 			}
-			if err := verifyBoundPushAuth(pc, req.PushAuthID, user.ID, "login"); err != nil {
+			approved, err := verifyBoundPushAuth(pc, req.PushAuthID, user.ID, "login")
+			if err != nil {
+				t := notChecked(w, attempt, err, approvalNotChecked)
+				logFail("push approval could not be read ("+t.reason+")", t.status)
+				return
+			}
+			if !approved {
 				logFail("push auth not approved", http.StatusUnauthorized)
 				s.secondStepFailed(r, user.ID, signInKey(user.Username), "approval request not approved")
 				jsonError(w, http.StatusUnauthorized, "push auth not approved")
 				return
 			}
 		} else if req.TOTPCode != "" {
-			// TOTP code path — verify locally.
-			if !s.checkCode(ownerOf(user), "login", req.TOTPCode) {
+			right, err := s.checkCode(ownerOf(user), "login", req.TOTPCode)
+			if err != nil {
+				t := notChecked(w, attempt, err, codeNotChecked)
+				logFail("2FA code could not be checked ("+t.reason+")", t.status)
+				return
+			}
+			if !right {
 				logFail("bad totp", http.StatusUnauthorized)
 				s.secondStepFailed(r, user.ID, signInKey(user.Username), "wrong 2FA code")
 				jsonError(w, http.StatusUnauthorized, "invalid 2FA code")
@@ -267,7 +268,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	releaseLoginAttempt(signInKey(user.Username))
+	releaseLoginAttempt(attempt)
 
 	// Link the installation to the user when the request proved it comes from a
 	// registered device, and bind the token to it.
@@ -409,13 +410,17 @@ func loginLocked(key string) (time.Time, bool) {
 // reserveLoginAttempt counts an attempt up front and reports whether it may go
 // on, or until when the account is locked. Call releaseLoginAttempt if the
 // password turns out to be right.
-func reserveLoginAttempt(key string) (time.Time, bool) {
+//
+// The attempt is the count it was added to. It is taken back from there and not
+// from whatever count the key has by then, or attempts from before a lock ran
+// out could take wrong guesses off the next one.
+func reserveLoginAttempt(key string) (*loginFailure, time.Time, bool) {
 	now := time.Now()
 	loginFailMu.Lock()
 	defer loginFailMu.Unlock()
 	state := loginFails[key]
 	if state != nil && now.Before(state.LockedUntil) {
-		return state.LockedUntil, false
+		return nil, state.LockedUntil, false
 	}
 	if state == nil || now.Sub(state.WindowStart) > loginFailureWindow || !state.LockedUntil.IsZero() {
 		state = &loginFailure{WindowStart: now} // nothing recent, or a lock that has run out
@@ -425,24 +430,49 @@ func reserveLoginAttempt(key string) (time.Time, bool) {
 	if state.Count >= loginLockThreshold {
 		state.LockedUntil = now.Add(loginLockDuration)
 	}
-	return time.Time{}, true
+	return state, time.Time{}, true
 }
 
 // releaseLoginAttempt takes back a reserved attempt whose password was right.
-func releaseLoginAttempt(key string) {
+func releaseLoginAttempt(attempt *loginFailure) {
 	loginFailMu.Lock()
 	defer loginFailMu.Unlock()
-	state := loginFails[key]
-	if state == nil {
-		return
-	}
-	if state.Count > 0 {
-		state.Count--
-	}
-	if state.Count < loginLockThreshold {
-		state.LockedUntil = time.Time{}
+	attempt.Count--
+	if attempt.Count < loginLockThreshold {
+		attempt.LockedUntil = time.Time{}
 	}
 }
+
+// giveBackAttempt takes back a reserved attempt that couldn't be checked: it was
+// neither right nor wrong, and nobody learned which. No more than
+// maxUncheckedAttempts are, and any after that count as wrong. So however
+// someone makes the checks fail, for example by using up what ProIdentity
+// allows this server, the number of attempts stays limited.
+func giveBackAttempt(attempt *loginFailure) {
+	loginFailMu.Lock()
+	attempt.Unchecked++
+	over := attempt.Unchecked > maxUncheckedAttempts
+	loginFailMu.Unlock()
+	if !over {
+		releaseLoginAttempt(attempt)
+	}
+}
+
+// notChecked answers when it isn't known whether a code or an approval is right.
+// Nobody gets in, but the person did nothing wrong either: it isn't a failed
+// attempt, and raises no alert. err was logged where it happened.
+func notChecked(w http.ResponseWriter, attempt *loginFailure, err error, so string) *trouble {
+	giveBackAttempt(attempt)
+	t := askTrouble(err, so)
+	t.write(w)
+	return t
+}
+
+// What not being checked means for the person.
+const (
+	codeNotChecked     = "your code couldn't be checked"
+	approvalNotChecked = "your approval couldn't be read"
+)
 
 func clearLoginFailures(key string) {
 	if key == "" {
@@ -664,8 +694,8 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// A stolen token must not be a way to try passwords without limit.
-	key := passwordCheckKey(user.ID)
-	if lockedUntil, ok := reserveLoginAttempt(key); !ok {
+	attempt, lockedUntil, ok := reserveLoginAttempt(passwordCheckKey(user.ID))
+	if !ok {
 		w.Header().Set("Retry-After", fmt.Sprintf("%.0f", time.Until(lockedUntil).Seconds()))
 		jsonError(w, http.StatusTooManyRequests, "too many failed attempts")
 		return
@@ -674,7 +704,7 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusUnauthorized, "current password is incorrect")
 		return
 	}
-	releaseLoginAttempt(key)
+	releaseLoginAttempt(attempt)
 	// Replacing a password an admin set: the person's own must be a real one.
 	if user.MustChangePassword {
 		if len([]rune(req.NewPassword)) < 8 {
@@ -807,17 +837,23 @@ func (s *Server) handleTOTPDisable(w http.ResponseWriter, r *http.Request) {
 	}
 	// Counted before the check, like a password at sign-in.
 	key := secondFactorKey(user.ID)
-	if lockedUntil, ok := reserveLoginAttempt(key); !ok {
+	attempt, lockedUntil, ok := reserveLoginAttempt(key)
+	if !ok {
 		w.Header().Set("Retry-After", retryAfter(lockedUntil))
 		jsonError(w, http.StatusTooManyRequests, "too many failed attempts")
 		return
 	}
-	if !s.checkCode(ownerOf(user), "disable", req.Code) {
+	right, err := s.checkCode(ownerOf(user), "disable", req.Code)
+	if err != nil {
+		notChecked(w, attempt, err, codeNotChecked)
+		return
+	}
+	if !right {
 		s.secondStepFailed(r, user.ID, key, "wrong 2FA code while turning 2FA off")
 		jsonError(w, http.StatusUnauthorized, usedCodeMessage)
 		return
 	}
-	releaseLoginAttempt(key)
+	releaseLoginAttempt(attempt)
 	// Not set up any more: if 2FA becomes required, this account is asked too.
 	token, ok := s.changeOwnCredentials(w, claims, "disable totp failed",
 		"totp_enabled=0, totp_secret=NULL, totp_pending_secret=NULL, totp_method=?, setup_complete=0", totpMethodLocal)
@@ -850,8 +886,8 @@ func (s *Server) handlePasskeyRegisterBegin(w http.ResponseWriter, r *http.Reque
 	// Two limits: wrong passwords here must not lock the 2FA attempts that
 	// connecting to the VPN depends on, and only someone who got past the
 	// password gets to guess codes.
-	key := passwordCheckKey(user.ID)
-	if lockedUntil, ok := reserveLoginAttempt(key); !ok {
+	attempt, lockedUntil, ok := reserveLoginAttempt(passwordCheckKey(user.ID))
+	if !ok {
 		w.Header().Set("Retry-After", fmt.Sprintf("%.0f", time.Until(lockedUntil).Seconds()))
 		jsonError(w, http.StatusTooManyRequests, "too many failed attempts")
 		return
@@ -860,19 +896,24 @@ func (s *Server) handlePasskeyRegisterBegin(w http.ResponseWriter, r *http.Reque
 		jsonError(w, http.StatusUnauthorized, "invalid password")
 		return
 	}
-	releaseLoginAttempt(key)
+	releaseLoginAttempt(attempt)
 	if user.TOTPEnabled {
-		codeKey := secondFactorKey(user.ID)
-		if lockedUntil, ok := reserveLoginAttempt(codeKey); !ok {
+		attempt, lockedUntil, ok := reserveLoginAttempt(secondFactorKey(user.ID))
+		if !ok {
 			w.Header().Set("Retry-After", fmt.Sprintf("%.0f", time.Until(lockedUntil).Seconds()))
 			jsonError(w, http.StatusTooManyRequests, "too many failed attempts")
 			return
 		}
-		if !s.checkCode(ownerOf(user), "passkey", req.TOTPCode) {
+		right, err := s.checkCode(ownerOf(user), "passkey", req.TOTPCode)
+		if err != nil {
+			notChecked(w, attempt, err, codeNotChecked)
+			return
+		}
+		if !right {
 			jsonError(w, http.StatusUnauthorized, usedCodeMessage)
 			return
 		}
-		releaseLoginAttempt(codeKey)
+		releaseLoginAttempt(attempt)
 	}
 
 	var passkeys []*model.Passkey

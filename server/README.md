@@ -285,6 +285,22 @@ selected WireGuard UDP ports, for example 51820-51840/udp
 USER <> SERVERS <> BUNDLES <> RESOURCES
 ```
 
+## Phone Approval and Alerts with ProIdentity (optional)
+
+1. In the ProIdentity panel (`https://panel.proidentity.cloud`) create an API key
+   with the rights for sign-in approvals and for notifications.
+2. Here, save the key and turn on push approval under System > Settings.
+3. Under System > Notifications, "Test connection" shows whether ProIdentity
+   accepts the key for both, and what to change if it doesn't.
+
+Leave all restrictions of this key in the ProIdentity panel off, under
+Protection: "Only API v2", "Extra, and nothing else", "Signed requests" and
+"Allowed addresses". This server version uses API v1 and doesn't sign or encrypt
+its calls. With one of the first three on, ProIdentity refuses them all: phone
+approval and alerts stop, and people whose 2FA is in the ProIdentity app can't
+sign in, admins included. If that happened, turn the restriction off in the
+ProIdentity panel; nothing has to be changed here.
+
 ## Backups
 
 Back up:

@@ -1,6 +1,6 @@
 # Versioning
 
-Current version: **0.7.37**
+Current version: **0.7.38**
 
 Version is defined in `wails.json` → `info.productVersion`.  
 The build script (`build.ps1` / `build.bat`) reads it from there automatically.
@@ -35,6 +35,7 @@ git commit -m "Bump version to 0.7.13"
 |---------|---------|--------------------------------------------------------------|
 | 0.7.36  | patch   | Waking from sleep: VPN sessions are checked right away, dead tunnels are removed (with a message) and stale network connections dropped, so connecting and push approval no longer hang after sleep. |
 | 0.7.37  | patch   | Security fixes: safer data folders and updates (Windows also checks our company signature), the service restarts after a crash and can no longer be blocked by another program, safer OpenVPN on macOS, links and tiles are checked before opening, a VPN that still works is kept after sleep even if the server doesn't answer, and saved tunnels are kept when the old version is uninstalled first (the service copies them and notes it in the Windows event log). OpenVPN connects again after a lost connection. macOS: DNS servers of WireGuard and OpenVPN connections are used, the window moves by its top bar, network share tiles open, imported OpenVPN profiles can be deleted, uninstalling finishes and removes the sign-in, a failed update is reported, and the installer always replaces the old app and closes one opened by hand. |
+| 0.7.38  | patch   | Approval on the phone: when no request could be sent, the app says so with the server's reason and offers the code, instead of "Expired". It keeps waiting through a short network failure, waits the full two minutes, can ask again, and shows the real reason when connecting fails after the approval. The server no longer counts a code as wrong when ProIdentity can't check it. |
 | 0.7.35  | patch   | OpenVPN: a working connection no longer stays on Connecting and gets stopped after 90 s when OpenVPN's state notifications are lost; "Can't reach the VPN server" is cleared once the server answers. |
 | 0.7.34  | patch   | Desktop dashboard: the lock on needs-VPN tiles opens in green on the office network and in blue when connected over the VPN. |
 | 0.7.33  | minor   | Disable VPN on local network: per VPN server, admins set office public addresses, subnets and an address to reach; on that network the apps say the VPN is not needed (with Connect anyway) and needs-VPN dashboard tiles open directly. The tray icon opens the full app window. |

@@ -5,88 +5,84 @@ import { Button } from './ui/Button'
 import { Input } from './ui/Input'
 import { managedCreatePushAuth, managedPollPushAuth } from '../wailsbridge'
 import { errorText } from '../lib/errorText'
+import { askPhone, type PushState } from '../lib/pushApproval'
 import { t } from '../i18n'
 
 interface Props {
   open: boolean
   serverName?: string
   pushAuthEnabled?: boolean
-  /** When set, the parent drives the push poll and this is its live status;
-   *  the sheet then only displays it (no own polling). */
-  externalPushStatus?: string
-  /** Called when the user switches from parent-driven push to entering a code. */
-  onSwitchToCode?: () => void
+  /** While the parent asks for the approval: where that stands. The sheet then
+   *  only displays it. Without it, the sheet asks for approvals itself. */
+  externalPush?: PushState | null
+  /** The user enters a code or wants another request: the sheet goes on by
+   *  itself, and the parent stops asking. */
+  onTakeOver?: () => void
   onCancel: () => void
   onSubmit: (code: string) => Promise<void>
   onPushApproved?: (requestId: string) => Promise<void>
 }
 
-export function TotpPromptSheet({ open, serverName, pushAuthEnabled, externalPushStatus, onSwitchToCode, onCancel, onSubmit, onPushApproved }: Props) {
+export function TotpPromptSheet({ open, serverName, pushAuthEnabled, externalPush, onTakeOver, onCancel, onSubmit, onPushApproved }: Props) {
   const [mode, setMode] = useState<'push' | 'totp'>('totp')
   const [code, setCode] = useState('')
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
-  const [pushStatus, setPushStatus] = useState<string>('pending')
-  const pollRef = useRef<ReturnType<typeof setInterval> | null>(null)
+  const [ownPush, setOwnPush] = useState<PushState>({ status: 'pending' })
+  const [asked, setAsked] = useState(0) // counts up to ask again
   const onPushRef = useRef(onPushApproved)
   onPushRef.current = onPushApproved
-
-  const stopPolling = () => {
-    if (pollRef.current) { clearInterval(pollRef.current); pollRef.current = null }
-  }
 
   useEffect(() => {
     if (!open) return
     setCode(''); setError(''); setLoading(false)
-    setPushStatus('pending')
-    stopPolling()
+    setOwnPush({ status: 'pending' })
     setMode(pushAuthEnabled ? 'push' : 'totp')
   }, [open, pushAuthEnabled])
 
   // Parent-driven push (connect-time): the parent owns the poll, we only display.
-  const parentDriven = externalPushStatus !== undefined
-  const shownStatus = externalPushStatus ?? pushStatus
+  const parentDriven = !!externalPush
+  const push = externalPush ?? ownPush
+  const shownStatus = push.status
+  // No request was sent, so there is nothing to wait for: the reason and the code field.
+  const unsent = mode === 'push' && push.status === 'unsent' ? push : null
 
   useEffect(() => {
     if (!open || mode !== 'push' || parentDriven) return
     let cancelled = false
 
     const startPush = async () => {
-      try {
-        const resp = await managedCreatePushAuth(serverName ? `Connect to ${serverName}` : 'VPN connection')
-        if (cancelled) return
-        setPushStatus('pending')
-
-        pollRef.current = setInterval(async () => {
-          try {
-            const status = await managedPollPushAuth(resp.request_id)
-            if (cancelled) return
-            setPushStatus(status)
-            if (status === 'approved') {
-              stopPolling()
-              setLoading(true)
-              try {
-                await onPushRef.current?.(resp.request_id)
-              } catch (e: any) {
-                setError(errorText(e))
-              } finally { setLoading(false) }
-            } else if (status === 'denied' || status === 'expired') {
-              stopPolling()
-              setError(status === 'denied' ? t('totp.requestDenied') : t('totp.requestExpired'))
-            }
-          } catch { /* keep polling */ }
-        }, 2000)
-      } catch (e: any) {
-        console.warn('push request failed', e)
-        if (!cancelled) setError(t('totp.pushCreateFailed'))
+      const answer = await askPhone(
+        () => managedCreatePushAuth(serverName ? `Connect to ${serverName}` : 'VPN connection'),
+        managedPollPushAuth, () => cancelled)
+      if (!answer) return
+      if (answer.status === 'ended') { onCancel(); return }
+      setOwnPush(answer)
+      if (answer.status === 'approved') {
+        setLoading(true)
+        try {
+          await onPushRef.current?.(answer.requestId)
+        } finally { setLoading(false) }
+      } else if (answer.status === 'denied' || answer.status === 'expired') {
+        setError(answer.status === 'denied' ? t('totp.requestDenied') : t('totp.requestExpired'))
       }
     }
     startPush()
-    return () => { cancelled = true; stopPolling() }
-  }, [open, mode, parentDriven])
+    return () => { cancelled = true }
+  }, [open, mode, parentDriven, asked])
+
+  const askAgain = () => {
+    setError(''); setCode('')
+    setOwnPush({ status: 'pending' })
+    setMode('push')
+    setAsked(n => n + 1)
+    onTakeOver?.()
+  }
 
   const submitTotp = async () => {
     if (code.length !== 6) return
+    // Off "push" first: the parent stops asking now, and the sheet would start to.
+    setMode('totp')
     setLoading(true); setError('')
     try {
       await onSubmit(code)
@@ -100,13 +96,13 @@ export function TotpPromptSheet({ open, serverName, pushAuthEnabled, externalPus
   return (
     <Sheet
       open={open}
-      onClose={() => { if (!loading) { stopPolling(); onCancel() } }}
+      onClose={() => { if (!loading) onCancel() }}
       title={t('totp.title')}
       description={serverName ? t('totp.connectTo', { name: serverName }) : t('totp.verifyDesc')}
       widthPx={400}
-      footer={mode === 'totp' ? (
+      footer={mode === 'totp' || unsent ? (
         <>
-          <Button variant="ghost" onClick={() => { stopPolling(); onCancel() }} disabled={loading}>{t('common.cancel')}</Button>
+          <Button variant="ghost" onClick={onCancel} disabled={loading}>{t('common.cancel')}</Button>
           <Button onClick={submitTotp} disabled={loading || code.length !== 6}>
             {loading
               ? <><Loader2 className="w-3.5 h-3.5 animate-spin" /> {t('common.verifying')}</>
@@ -114,7 +110,7 @@ export function TotpPromptSheet({ open, serverName, pushAuthEnabled, externalPus
           </Button>
         </>
       ) : (
-        <Button variant="ghost" onClick={() => { stopPolling(); onCancel() }} disabled={loading}>{t('common.cancel')}</Button>
+        <Button variant="ghost" onClick={onCancel} disabled={loading}>{t('common.cancel')}</Button>
       )}
     >
       <div className="space-y-4">
@@ -125,7 +121,17 @@ export function TotpPromptSheet({ open, serverName, pushAuthEnabled, externalPus
           </div>
         )}
 
-        {mode === 'push' ? (
+        {unsent && (
+          <div className="flex items-start gap-2 px-3 py-2.5 bg-destructive/10 border border-destructive/30 rounded-md">
+            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-destructive" />
+            <div className="min-w-0 text-sm text-destructive break-words">
+              <p className="font-medium">{t('push.notSent')}</p>
+              <p className="mt-0.5">{unsent.reason || t('totp.pushCreateFailed')}</p>
+            </div>
+          </div>
+        )}
+
+        {mode === 'push' && !unsent ? (
           <div className="text-center py-6 space-y-4">
             <div className="w-16 h-16 rounded-2xl bg-primary/10 border border-primary/20 flex items-center justify-center mx-auto">
               {shownStatus === 'approved'
@@ -145,9 +151,12 @@ export function TotpPromptSheet({ open, serverName, pushAuthEnabled, externalPus
                 {shownStatus === 'expired' && t('totp.expiredUseCode')}
               </p>
             </div>
+            {(shownStatus === 'denied' || shownStatus === 'expired') && (
+              <Button variant="outline" size="sm" className="mr-4" onClick={askAgain}>{t('common.tryAgain')}</Button>
+            )}
             {(shownStatus === 'pending' || shownStatus === 'denied' || shownStatus === 'expired') && (
               <button
-                onClick={() => { stopPolling(); setError(''); setMode('totp'); onSwitchToCode?.() }}
+                onClick={() => { setError(''); setMode('totp'); onTakeOver?.() }}
                 className="inline-flex items-center gap-1.5 text-xs text-muted-foreground hover:text-foreground transition-colors cursor-pointer"
               >
                 <KeyRound className="w-3.5 h-3.5" /> {t('push.enterCode')}
@@ -172,10 +181,11 @@ export function TotpPromptSheet({ open, serverName, pushAuthEnabled, externalPus
             </p>
             {pushAuthEnabled && (
               <button
-                onClick={() => { setError(''); setCode(''); setMode('push') }}
+                onClick={askAgain}
+                disabled={loading}
                 className="w-full inline-flex items-center justify-center gap-1.5 text-xs text-muted-foreground hover:text-foreground transition-colors cursor-pointer mt-2"
               >
-                <Smartphone className="w-3.5 h-3.5" /> {t('push.usePush')}
+                <Smartphone className="w-3.5 h-3.5" /> {unsent ? t('common.tryAgain') : t('push.usePush')}
               </button>
             )}
           </div>

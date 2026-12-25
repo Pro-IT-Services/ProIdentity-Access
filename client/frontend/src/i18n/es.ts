@@ -166,6 +166,7 @@ export const es: Translation = {
   'push.checkPhone': 'Revise su teléfono para ver la notificación push.',
   'push.deniedBody': 'La solicitud fue denegada.',
   'push.expiredBody': 'La solicitud caducó.',
+  'push.notSent': 'No se envió ninguna solicitud',
   'push.enterCode': 'Introducir el código manualmente',
   'push.usePush': 'Usar la notificación push en su lugar',
   'totp.label': 'Código de doble factor',

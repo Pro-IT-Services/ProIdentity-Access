@@ -166,6 +166,7 @@ export const hu: Translation = {
   'push.checkPhone': 'Ellenőrizze a push-értesítést a telefonján.',
   'push.deniedBody': 'A kérést elutasították.',
   'push.expiredBody': 'A kérés lejárt.',
+  'push.notSent': 'A kérés nem lett elküldve',
   'push.enterCode': 'Kód megadása kézzel',
   'push.usePush': 'Használjon inkább push-értesítést',
   'totp.label': 'Kétfaktoros kód',

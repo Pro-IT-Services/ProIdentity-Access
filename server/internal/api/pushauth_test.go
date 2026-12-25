@@ -1,11 +1,13 @@
 package api
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"proidentity/internal/pushauth"
 )
@@ -13,7 +15,15 @@ import (
 func resetPushAuthStateForTest() {
 	pushPendingMu.Lock()
 	pushPending = map[string]pendingPushAuth{}
+	pushDenied = map[string]*pushDenials{}
+	pushUnanswered, pushOutageUntil = 0, time.Time{}
 	pushPendingMu.Unlock()
+}
+
+func addPendingPushAuth(requestID string, p pendingPushAuth, ttlSeconds int) pendingPushAuth {
+	pushPendingMu.Lock()
+	defer pushPendingMu.Unlock()
+	return keepPushAuth(requestID, p, ttlSeconds)
 }
 
 func TestFindReusablePendingPushAuthReturnsPendingRequest(t *testing.T) {
@@ -31,7 +41,7 @@ func TestFindReusablePendingPushAuthReturnsPendingRequest(t *testing.T) {
 	pc := pushauth.NewClientWithBaseURL("test-key", ts.URL, ts.Client())
 	pending := addPendingPushAuth("push-1", pendingPushAuth{UserID: "user-1", Purpose: "session", Context: "Connect to IPC CORP TEST", Requester: "device-a", Source: "device:device-a"}, 120)
 
-	requestID, got, ok := findReusablePendingPushAuth(pc, "user-1", "session", "Connect to IPC CORP TEST", "device-a")
+	requestID, got, ok := findReusablePendingPushAuth(context.Background(), pc, "user-1", "session", "Connect to IPC CORP TEST", "device-a")
 	if !ok {
 		t.Fatal("expected reusable pending push request")
 	}
@@ -59,14 +69,14 @@ func TestFindReusablePendingPushAuthDropsDeniedRequest(t *testing.T) {
 	pc := pushauth.NewClientWithBaseURL("test-key", ts.URL, ts.Client())
 	addPendingPushAuth("push-1", pendingPushAuth{UserID: "user-1", Purpose: "session", Context: "Connect to IPC CORP TEST", Requester: "device-a", Source: "device:device-a"}, 120)
 
-	if requestID, _, ok := findReusablePendingPushAuth(pc, "user-1", "session", "Connect to IPC CORP TEST", "device-a"); ok {
+	if requestID, _, ok := findReusablePendingPushAuth(context.Background(), pc, "user-1", "session", "Connect to IPC CORP TEST", "device-a"); ok {
 		t.Fatalf("reused denied request %q", requestID)
 	}
 	// Kept so a polling client can read the answer, but never usable.
 	if p, ok := lookupPendingPushAuth("push-1"); !ok || p.Final != "denied" {
 		t.Fatalf("denied request: %+v %v", p, ok)
 	}
-	if err := verifyBoundPushAuth(pc, "push-1", "user-1", "session"); err == nil {
+	if approved, _ := verifyBoundPushAuth(pc, "push-1", "user-1", "session"); approved {
 		t.Fatal("a denied request was accepted")
 	}
 }
@@ -87,21 +97,24 @@ func TestVerifyBoundPushAuthIsSingleUse(t *testing.T) {
 	pc := pushauth.NewClientWithBaseURL("test-key", ts.URL, ts.Client())
 	addPendingPushAuth("push-ok", pendingPushAuth{UserID: "user-1", Purpose: "session", Context: "Connect", Source: "ip:1"}, 120)
 
-	results := make(chan error, 2)
+	results := make(chan bool, 2)
 	for i := 0; i < 2; i++ {
-		go func() { results <- verifyBoundPushAuth(pc, "push-ok", "user-1", "session") }()
+		go func() {
+			approved, _ := verifyBoundPushAuth(pc, "push-ok", "user-1", "session")
+			results <- approved
+		}()
 	}
 	close(release)
 	var accepted int32
 	for i := 0; i < 2; i++ {
-		if err := <-results; err == nil {
+		if <-results {
 			atomic.AddInt32(&accepted, 1)
 		}
 	}
 	if accepted != 1 {
 		t.Fatalf("approval accepted %d times, want exactly 1", accepted)
 	}
-	if err := verifyBoundPushAuth(pc, "push-ok", "user-1", "session"); err == nil {
+	if approved, _ := verifyBoundPushAuth(pc, "push-ok", "user-1", "session"); approved {
 		t.Fatal("approval accepted again after use")
 	}
 }
@@ -119,7 +132,7 @@ func TestVerifyBoundPushAuthKeepsPendingRequest(t *testing.T) {
 	pc := pushauth.NewClientWithBaseURL("test-key", ts.URL, ts.Client())
 	addPendingPushAuth("push-wait", pendingPushAuth{UserID: "user-1", Purpose: "login", Context: "Admin login", Source: "ip:1"}, 120)
 
-	if err := verifyBoundPushAuth(pc, "push-wait", "user-1", "login"); err == nil {
+	if approved, err := verifyBoundPushAuth(pc, "push-wait", "user-1", "login"); approved || err != nil {
 		t.Fatal("pending request accepted")
 	}
 	if _, ok := lookupPendingPushAuth("push-wait"); !ok {
@@ -148,7 +161,7 @@ func TestPendingPushAuthIsNeverSharedBetweenRequesters(t *testing.T) {
 	// Another device, and anyone without a device proof, get nothing, including
 	// the web request made without one.
 	for _, other := range []string{"device-b", ""} {
-		if id, _, ok := findReusablePendingPushAuth(pc, "user-1", "login", "Admin login", other); ok {
+		if id, _, ok := findReusablePendingPushAuth(context.Background(), pc, "user-1", "login", "Admin login", other); ok {
 			t.Errorf("requester %q was given %q", other, id)
 		}
 	}

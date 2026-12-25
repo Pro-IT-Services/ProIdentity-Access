@@ -122,6 +122,73 @@ func TestFriendlyServerErr(t *testing.T) {
 	if friendlyServerErr(other, url) != other {
 		t.Fatal("other errors must pass through unchanged")
 	}
+	// Its own reason tells more than the status, but not the text that stands in
+	// for an internal error.
+	reason := "ProIdentity can't be reached right now. Try again in a few minutes."
+	if got := friendlyServerErr(&managed.UnavailableError{Status: 502, Message: reason}, url).Error(); got != reason {
+		t.Fatalf("the server's reason: %q", got)
+	}
+	if got := friendlyServerErr(&managed.UnavailableError{Status: 500, Message: "internal server error"}, url).Error(); !strings.Contains(got, "vpn.example.test") {
+		t.Fatalf("internal error: %q", got)
+	}
+}
+
+// answeringApp is signed in to a server that gives the same answer to everything.
+func answeringApp(t *testing.T, status int, body string) *App {
+	t.Helper()
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(body))
+	}))
+	t.Cleanup(ts.Close)
+	a, _ := sleepApp(t, 0)
+	delete(a.mSessions, "srv") // or signing out would have to end it
+	a.mSettings.ServerURL = ts.URL
+	a.mClient = managed.NewClient(ts.URL, "tok")
+	return a
+}
+
+// Why no approval request was sent, or why the account can't be set up right now:
+// the server's own words.
+func TestServersReasonIsShown(t *testing.T) {
+	for status, reason := range map[int]string{
+		502: "ProIdentity can't be reached right now. Try again in a few minutes.",
+		429: "Approval requests for this account were denied on the phone, so no new one is sent for 15 minutes.",
+	} {
+		a := answeringApp(t, status, `{"error":"`+reason+`"}`)
+		if _, err := a.ManagedCreatePushAuth("Connect"); err == nil || err.Error() != reason {
+			t.Errorf("approval request, HTTP %d: %v", status, err)
+		}
+		if _, err := a.ManagedSetupEnrollProIdentity(); err == nil || err.Error() != reason {
+			t.Errorf("account setup, HTTP %d: %v", status, err)
+		}
+	}
+	a := answeringApp(t, 500, `{"error":"internal server error"}`)
+	if _, err := a.ManagedSetupEnrollProIdentity(); err == nil || !strings.Contains(err.Error(), "500") {
+		t.Errorf("account setup, internal error: %v", err)
+	}
+}
+
+func TestPollPushAuth(t *testing.T) {
+	// The server forgets a request when its time is over.
+	a := answeringApp(t, 404, `{"error":"push auth request not found"}`)
+	if st, err := a.ManagedPollPushAuth("p1"); err != nil || st != "expired" {
+		t.Errorf("request gone: %q, %v, want expired", st, err)
+	}
+	a.mClient = nil // while signing in
+	if st, err := a.ManagedPollPushAuth("p1"); err != nil || st != "expired" {
+		t.Errorf("request gone while signing in: %q, %v, want expired", st, err)
+	}
+	// These say nothing about the request.
+	for status, body := range map[int]string{404: "<html>not found</html>", 502: `{"error":"internal server error"}`} {
+		if st, err := answeringApp(t, status, body).ManagedPollPushAuth("p1"); err == nil {
+			t.Errorf("HTTP %d %s: %q, want an error", status, body, st)
+		}
+	}
+	// lib/pushApproval.ts knows by this text that the sign-in is over.
+	if _, err := answeringApp(t, 401, `{"error":"invalid token"}`).ManagedPollPushAuth("p1"); err == nil || err.Error() != "auth invalid" {
+		t.Errorf("sign-in over: %v", err)
+	}
 }
 
 func TestServerErrorTextsInEveryLanguage(t *testing.T) {

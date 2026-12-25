@@ -26,6 +26,7 @@ type Client struct {
 	apiKey     string
 	baseURL    string
 	httpClient *http.Client
+	enrolments *enrolTurns
 }
 
 func NewClient(apiKey string) *Client {
@@ -47,6 +48,7 @@ func NewClientWithBaseURL(apiKey, url string, httpClient *http.Client) *Client {
 		apiKey:     apiKey,
 		baseURL:    url,
 		httpClient: httpClient,
+		enrolments: enrolTurnsAt(url),
 	}
 }
 
@@ -92,11 +94,37 @@ func (e *APIError) Error() string {
 	return fmt.Sprintf("ProIdentity API error: status %d", e.Status)
 }
 
+// ErrNoAnswer means that nothing usable came back: ProIdentity can't be reached,
+// or didn't answer in time. Whether it got the request is not known.
+var ErrNoAnswer = errors.New("no answer from ProIdentity")
+
 // AsAPIError returns the refusal behind err, if it is one.
 func AsAPIError(err error) (*APIError, bool) {
 	var apiErr *APIError
 	ok := errors.As(err, &apiErr)
 	return apiErr, ok
+}
+
+// defaultRetryAfter is the wait after a 429 that doesn't name one, and
+// maxRetryAfter the longest one that is believed.
+const (
+	defaultRetryAfter = 15 * time.Second
+	maxRetryAfter     = 10 * time.Minute
+)
+
+// RateLimited reports whether err is "too many requests", and how long to wait.
+func RateLimited(err error) (time.Duration, bool) {
+	apiErr, ok := AsAPIError(err)
+	if !ok || apiErr.Status != http.StatusTooManyRequests {
+		return 0, false
+	}
+	switch {
+	case apiErr.RetryAfter <= 0:
+		return defaultRetryAfter, true
+	case apiErr.RetryAfter > maxRetryAfter:
+		return maxRetryAfter, true
+	}
+	return apiErr.RetryAfter, true
 }
 
 // do sends one call. Any 2xx is success and decodes into out; anything else is
@@ -120,12 +148,12 @@ func (c *Client) do(ctx context.Context, method, path string, payload, out any) 
 	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, fmt.Errorf("%w: %w", ErrNoAnswer, err)
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
 	if err != nil {
-		return resp.StatusCode, nil, err
+		return resp.StatusCode, nil, fmt.Errorf("%w: %w", ErrNoAnswer, err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		apiErr := &APIError{}
@@ -152,7 +180,7 @@ func (c *Client) do(ctx context.Context, method, path string, payload, out any) 
 // account by creating an approval request, which pushes to everyone already
 // enrolled. Instead displayName lets ProIdentity Cloud create the account on
 // the person's first real request (see NeedsSetup).
-func (c *Client) CreateAuthRequest(email, displayName, title, detail, clientIP string) (*AuthRequest, error) {
+func (c *Client) CreateAuthRequest(ctx context.Context, email, displayName, title, detail, clientIP string) (*AuthRequest, error) {
 	payload := map[string]any{
 		"user_email":     email,
 		"context_title":  title,
@@ -163,7 +191,7 @@ func (c *Client) CreateAuthRequest(email, displayName, title, detail, clientIP s
 		payload["display_name"] = displayName
 	}
 	var out AuthRequest
-	status, data, err := c.do(context.Background(), http.MethodPost, "/api/v1/sp/auth-requests", payload, &out)
+	status, data, err := c.do(ctx, http.MethodPost, "/api/v1/sp/auth-requests", payload, &out)
 	if err != nil {
 		return nil, fmt.Errorf("push auth request: %w", err)
 	}
@@ -187,9 +215,9 @@ func NeedsSetup(err error) bool {
 	return ok && apiErr.Code == "user_created_needs_setup"
 }
 
-func (c *Client) PollStatus(requestID string) (*AuthStatus, error) {
+func (c *Client) PollStatus(ctx context.Context, requestID string) (*AuthStatus, error) {
 	var out AuthStatus
-	if _, _, err := c.do(context.Background(), http.MethodGet, "/api/v1/sp/auth-requests/"+url.PathEscape(requestID), nil, &out); err != nil {
+	if _, _, err := c.do(ctx, http.MethodGet, "/api/v1/sp/auth-requests/"+url.PathEscape(requestID), nil, &out); err != nil {
 		return nil, fmt.Errorf("poll push auth: %w", err)
 	}
 	return &out, nil
@@ -220,6 +248,10 @@ func (c *Client) CheckKey(ctx context.Context, notifications bool) Capability {
 			return Capability{Message: "The key doesn't have this capability. Turn it on for the key in the ProIdentity panel."}
 		case apiErr.Code == "plan_feature_missing":
 			return Capability{Message: "The ProIdentity plan doesn't include this."}
+		case apiErr.Code == "api_v2_required":
+			return Capability{Message: "The key is restricted to a newer ProIdentity interface (API v2) than this server uses. In the ProIdentity panel, open the key's Protection and turn off \"Only API v2\", \"Extra, and nothing else\" and \"Signed requests\"."}
+		case apiErr.Code == "address_not_allowed":
+			return Capability{Message: "The key may not be used from this server's address. In the ProIdentity panel, open the key's Protection and clear \"Allowed addresses\", or add this server's public address there."}
 		}
 		return Capability{Message: fmt.Sprintf("ProIdentity answered %d: %s", apiErr.Status, apiErr.Error())}
 	}
@@ -232,8 +264,9 @@ func (c *Client) CheckKey(ctx context.Context, notifications bool) Capability {
 // IsMember reports whether email belongs to a member of the key's organisation.
 // It asks for an authenticator enrolment, which ProIdentity answers without
 // storing anything or contacting the person, and which refuses non-members.
-func (c *Client) IsMember(ctx context.Context, email string) (bool, error) {
-	_, _, err := c.do(ctx, http.MethodPost, "/api/v1/sp/totp/enrollments", map[string]string{"user_email": email}, nil)
+// background: nobody is waiting for the answer, see enrolTurns.
+func (c *Client) IsMember(ctx context.Context, email string, background bool) (bool, error) {
+	err := c.enrolment(ctx, background, map[string]string{"user_email": email}, nil)
 	if err == nil {
 		return true, nil
 	}
@@ -256,8 +289,7 @@ type Enrollment struct {
 // Enroll asks for an authenticator enrolment for a member of the organisation.
 func (c *Client) Enroll(ctx context.Context, email, issuer, accountName string) (*Enrollment, error) {
 	var out Enrollment
-	_, _, err := c.do(ctx, http.MethodPost, "/api/v1/sp/totp/enrollments",
-		map[string]string{"user_email": email, "issuer": issuer, "account_name": accountName}, &out)
+	err := c.enrolment(ctx, false, map[string]string{"user_email": email, "issuer": issuer, "account_name": accountName}, &out)
 	if err != nil {
 		return nil, err
 	}

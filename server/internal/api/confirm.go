@@ -69,7 +69,7 @@ func (s *Server) handleConfirmPush(w http.ResponseWriter, r *http.Request) {
 		pushUser
 		TOTPEnabled bool `db:"totp_enabled"`
 	}
-	if err := s.db.Get(&u, "SELECT email, username, first_name, last_name, totp_enabled FROM users WHERE id=?", claims.UserID); err != nil {
+	if err := s.db.Get(&u, "SELECT email, username, first_name, last_name, totp_method, totp_enabled FROM users WHERE id=?", claims.UserID); err != nil {
 		jsonError(w, http.StatusInternalServerError, "could not read your account")
 		return
 	}
@@ -79,23 +79,13 @@ func (s *Server) handleConfirmPush(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	pushCreateMu.Lock()
-	defer pushCreateMu.Unlock()
-	requester, source, trusted := s.pushRequester(r, claims.UserID)
-	if tooManyOpenPushAuths(claims.UserID, source, trusted) {
-		jsonError(w, http.StatusTooManyRequests, pushTooManyMessage)
+	sent, problem := s.askPhone(r, pc, claims.UserID, u.pushUser,
+		pendingPushAuth{Purpose: confirmPurpose(req.Action), Context: "Confirm: " + label}, "Confirm: "+label)
+	if problem != nil {
+		problem.write(w)
 		return
 	}
-	ar, err := s.sendPushAuth(r, pc, claims.UserID, u.pushUser, pendingPushAuth{
-		Purpose: confirmPurpose(req.Action), Context: "Confirm: " + label,
-		Requester: requester, Source: source, Trusted: trusted,
-	}, "Confirm: "+label)
-	if err != nil {
-		message, _, status := pushFailure(err)
-		jsonError(w, status, message)
-		return
-	}
-	jsonOK(w, map[string]any{"request_id": ar.RequestID, "expires_at": ar.ExpiresAt})
+	jsonOK(w, map[string]any{"request_id": sent.RequestID, "expires_at": sent.ExpiresAt})
 }
 
 // confirmAdmin checks the proof sent with a protected change. It writes the
@@ -124,29 +114,37 @@ func (s *Server) confirmAdmin(w http.ResponseWriter, r *http.Request, action str
 	}
 
 	key := confirmKey(claims.UserID)
-	if _, ok := reserveLoginAttempt(key); !ok {
+	attempt, _, free := reserveLoginAttempt(key)
+	if !free {
 		jsonError(w, http.StatusTooManyRequests, "too many failed attempts")
 		return false
 	}
-	ok, refusal := false, ""
+	ok, refusal, unknown := false, "", ""
+	var err error
 	switch {
 	case !u.TOTPEnabled:
 		ok, refusal = auth.CheckPassword(u.PasswordHash, proof.Password), "wrong password"
 	case proof.PushID != "":
-		pc := s.pushAuthClient()
-		ok = pc != nil && s.pushAuthEnabled() && verifyBoundPushAuth(pc, proof.PushID, claims.UserID, confirmPurpose(action)) == nil
-		refusal = "the phone approval wasn't accepted"
+		refusal, unknown = "the phone approval wasn't accepted", approvalNotChecked
+		if pc := s.pushAuthClient(); pc != nil && s.pushAuthEnabled() {
+			ok, err = verifyBoundPushAuth(pc, proof.PushID, claims.UserID, confirmPurpose(action))
+		}
 	default:
 		// With our own authenticator this works even when ProIdentity can't be
 		// reached, to repair its settings; one linked in the ProIdentity app
 		// needs ProIdentity.
-		ok, refusal = s.checkCode(codeOwner{ID: u.ID, Email: u.Email, Method: u.TOTPMethod, Secret: u.TOTPSecret}, "confirm", proof.TOTPCode), usedCodeMessage
+		refusal, unknown = usedCodeMessage, codeNotChecked
+		ok, err = s.checkCode(codeOwner{ID: u.ID, Email: u.Email, Method: u.TOTPMethod, Secret: u.TOTPSecret}, "confirm", proof.TOTPCode)
+	}
+	if err != nil {
+		notChecked(w, attempt, err, unknown)
+		return false
 	}
 	if !ok {
 		s.secondStepFailed(r, claims.UserID, key, "failed confirmation of an admin change")
 		jsonError(w, http.StatusUnauthorized, refusal)
 		return false
 	}
-	releaseLoginAttempt(key)
+	releaseLoginAttempt(attempt)
 	return true
 }

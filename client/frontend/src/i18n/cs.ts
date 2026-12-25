@@ -165,6 +165,7 @@ export const cs: Translation = {
   'push.checkPhone': 'Zkontrolujte push notifikaci v telefonu.',
   'push.deniedBody': 'Žádost byla zamítnuta.',
   'push.expiredBody': 'Platnost žádosti vypršela.',
+  'push.notSent': 'Žádost nebyla odeslána',
   'push.enterCode': 'Zadat kód ručně',
   'push.usePush': 'Použít raději push notifikaci',
   'totp.label': 'Dvoufaktorový kód',

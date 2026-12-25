@@ -191,5 +191,10 @@ func friendlyServerErr(err error, serverURL string) error {
 	if unavailable.Status == 0 {
 		return errors.New(strings.ReplaceAll(tr("err.serverUnreachable"), "{host}", host))
 	}
+	// Its own reason is meant for people ("ProIdentity can't be reached right
+	// now"). Internal errors all have this one text, which says nothing.
+	if m := unavailable.Message; m != "" && m != "internal server error" {
+		return errors.New(m)
+	}
 	return errors.New(strings.NewReplacer("{host}", host, "{status}", strconv.Itoa(unavailable.Status)).Replace(tr("err.serverProblem")))
 }

@@ -80,14 +80,21 @@ confirmation field; the app can fill `current_password` with what was typed at s
    that email first. Show the QR image from `qr_data_url` (scanned in the ProIdentity app), and on
    phones an "Open in ProIdentity" button that opens `otpauth_url`.
    Errors: `409` with a message to show as is (no email, account can't be created, already on),
-   `502` ProIdentity unreachable. Limited to 5 calls a minute.
+   `502` with a message to show (ProIdentity can't be reached, or refuses this server), `429` when
+   ProIdentity has too many requests (with `Retry-After`) or after 5 calls a minute.
 3. `POST /auth/proidentity/confirm` `{"code": "123456"}` (code shown in the ProIdentity app) ->
    `{"ok": true, "token": "<new token>"}` (replace the stored token). `400 invalid code`,
-   `429` too many tries, `502` ProIdentity unreachable.
+   `429` too many tries, or ProIdentity has too many requests, `502` with a message to show: the
+   code couldn't be checked, which doesn't count as a wrong one.
 
 After this, sign-ins and connects work as for any account with 2FA: push approval when ProIdentity
 is on, or a code. Codes of ProIdentity accounts are checked by ProIdentity, which refuses a code
 used before in its 30-second window (so signing in and connecting may need the next code).
+
+When ProIdentity can't check a code or read an approval, `POST /auth/login`, `POST /sessions` and
+the other calls that take one answer `503`, or `429` with `Retry-After` when ProIdentity has too many
+requests. Both have a message to show. It isn't a wrong code (that stays `401`, or `400` in this
+setup): the same code or approval may be sent again. Servers up to 0.7.37 answered `401`.
 
 ## Done
 

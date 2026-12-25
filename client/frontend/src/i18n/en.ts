@@ -166,6 +166,7 @@ export const en = {
   'push.checkPhone': 'Check your phone for a push notification.',
   'push.deniedBody': 'The request was denied.',
   'push.expiredBody': 'The request expired.',
+  'push.notSent': 'No request was sent',
   'push.enterCode': 'Enter code manually',
   'push.usePush': 'Use push notification instead',
   'totp.label': 'Two-factor code',

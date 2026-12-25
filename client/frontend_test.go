@@ -46,6 +46,19 @@ func TestFrontendGetsTheTextOfAnErrorInOnePlace(t *testing.T) {
 	}
 }
 
+// Only lib/pushApproval.ts decides how an approval request ended. Asked by hand,
+// every failed call used to end as "Expired", also when no request had been sent.
+func TestFrontendAsksForApprovalsInOnePlace(t *testing.T) {
+	byHand := regexp.MustCompile(`await managed(Create|Poll)PushAuth\(|set\w*Push\w*\([^)]*'expired'`)
+	for name, src := range frontendSources(t) {
+		for i, line := range strings.Split(src, "\n") {
+			if m := byHand.FindString(line); m != "" {
+				t.Errorf("%s:%d: %s: use askPhone or waitForAnswer", name, i+1, m)
+			}
+		}
+	}
+}
+
 // Wails has no alert, confirm or prompt on macOS: they show nothing, and confirm
 // answers "no". window.open does nothing there either.
 func TestFrontendUsesNoBrowserDialogs(t *testing.T) {

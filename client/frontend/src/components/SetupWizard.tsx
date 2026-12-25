@@ -5,6 +5,7 @@ import { useManagedStore } from '../stores/useManagedStore'
 import { managedPollPushAuth } from '../wailsbridge'
 import { UninstallApp } from '../../wailsjs/go/main/App'
 import { errorText } from '../lib/errorText'
+import { waitForAnswer } from '../lib/pushApproval'
 import { t } from '../i18n'
 import { WindowDragStrip } from './ui/WindowDragStrip'
 
@@ -299,37 +300,28 @@ function StepLogin({ login, loginWithPush, onComplete, loading, error, onClearEr
   const [pushRequestId, setPushRequestId] = useState('')
   const [pushStatus, setPushStatus] = useState<'idle' | 'pending' | 'approved' | 'denied' | 'expired'>('idle')
   const [pushError, setPushError] = useState('')
+  const [pushOffered, setPushOffered] = useState(false)
   const [showPw, setShowPw] = useState(false)
-  const pollRef = useRef<ReturnType<typeof setInterval> | null>(null)
+  const pollRef = useRef<{ cancelled: boolean } | null>(null)
   const completingPushRef = useRef(false)
 
   const showTOTP = mode === 'totp'
 
   const stopPolling = () => {
     if (pollRef.current) {
-      clearInterval(pollRef.current)
+      pollRef.current.cancelled = true
       pollRef.current = null
     }
   }
 
-  const pollPush = async (requestId: string) => {
-    try {
-      const status = await managedPollPushAuth(requestId)
-      if (status === 'approved' || status === 'denied' || status === 'expired') {
-        stopPolling()
-        setPushStatus(status)
-      }
-    } catch {
-      // Keep polling through transient network errors.
-    }
-  }
-
-  const startPolling = (requestId: string) => {
+  const startPolling = async (requestId: string) => {
     stopPolling()
+    const run = { cancelled: false }
+    pollRef.current = run
     setPushError('')
     setPushStatus('pending')
-    void pollPush(requestId)
-    pollRef.current = setInterval(() => void pollPush(requestId), 2000)
+    const status = await waitForAnswer(() => managedPollPushAuth(requestId), () => run.cancelled)
+    if (status) setPushStatus(status)
   }
 
   useEffect(() => () => stopPolling(), [])
@@ -341,7 +333,9 @@ function StepLogin({ login, loginWithPush, onComplete, loading, error, onClearEr
       .then(onComplete)
       .catch(e => {
         completingPushRef.current = false
+        // Approved, but not signed in: the reason, next to the code field.
         setPushError(errorText(e))
+        setMode('totp')
       })
   }, [pushStatus, pushRequestId, loginWithPush, username, password, onComplete])
 
@@ -362,6 +356,7 @@ function StepLogin({ login, loginWithPush, onComplete, loading, error, onClearEr
     try {
       const result = await login(username, password, showTOTP ? totpCode : '')
       if (result.requireTOTP) {
+        setPushOffered(!!(result.pushRequestId || result.pushMessage))
         if (!showTOTP && result.pushAuthEnabled && result.pushRequestId) {
           setPushRequestId(result.pushRequestId)
           setMode('push')
@@ -390,12 +385,13 @@ function StepLogin({ login, loginWithPush, onComplete, loading, error, onClearEr
         startPolling(result.pushRequestId)
       } else if (result.requireTOTP) {
         setMode('totp')
-        if (result.pushMessage) setPushError(result.pushMessage)
+        setPushError(result.pushMessage || t('totp.pushCreateFailed'))
       } else {
         await onComplete()
       }
     } catch {
       // error is in store
+      setMode('totp') // no request was sent, so there is nothing to wait for
     }
   }
 
@@ -514,6 +510,16 @@ function StepLogin({ login, loginWithPush, onComplete, loading, error, onClearEr
               required
             />
             <p className="text-xs text-text-muted mt-1.5">{t('totp.hint')}</p>
+            {pushOffered && (
+              <button
+                type="button"
+                onClick={() => { setTotpCode(''); retryPush() }}
+                disabled={loading}
+                className="w-full inline-flex items-center justify-center gap-1.5 mt-3 text-xs text-text-muted hover:text-text-secondary transition-colors"
+              >
+                <Smartphone className="w-3.5 h-3.5" /> {t('push.usePush')}
+              </button>
+            )}
           </div>
         )}
       </div>

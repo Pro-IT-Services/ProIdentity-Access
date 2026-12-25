@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -987,6 +988,12 @@ func (a *App) ManagedPollPushAuth(requestID string) (string, error) {
 	uc := managed.NewClient(serverURL, "")
 	st, err := uc.PollPushStatus(requestID)
 	if err != nil {
+		// The server forgets a request once its time is over. (A proxy's 404
+		// page is an UnavailableError.)
+		var apiErr *managed.APIError
+		if errors.As(err, &apiErr) && apiErr.Status == http.StatusNotFound {
+			return "expired", nil
+		}
 		return "", err
 	}
 	return st.Status, nil

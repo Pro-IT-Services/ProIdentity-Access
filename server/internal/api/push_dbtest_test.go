@@ -43,11 +43,55 @@ type fakeCloud struct {
 	// counts them.
 	codeGate chan struct{}
 	checking atomic.Int32
+	// answerWith, when set, gets every call first and says whether it answered it.
+	answerWith func(w http.ResponseWriter, r *http.Request) bool
+	// calls counts what arrived, by the last part of the address (a status call
+	// counts as "status").
+	calls map[string]int
+}
+
+// answer sets answerWith; nil goes back to the normal answers.
+func (f *fakeCloud) answer(fn func(w http.ResponseWriter, r *http.Request) bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.answerWith = fn
+}
+
+func (f *fakeCloud) count(call string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls[call]
+}
+
+// refuse answers every call with this status, code and, when set, Retry-After.
+func refuse(status int, code, retryAfter string) func(http.ResponseWriter, *http.Request) bool {
+	return func(w http.ResponseWriter, _ *http.Request) bool {
+		if retryAfter != "" {
+			w.Header().Set("Retry-After", retryAfter)
+		}
+		w.WriteHeader(status)
+		fmt.Fprintf(w, `{"code":%q,"message":"refused"}`, code)
+		return true
+	}
+}
+
+// hang never answers. The calls end when the test does, or when the caller gives up.
+func (f *fakeCloud) hang(t *testing.T) {
+	stop := make(chan struct{})
+	t.Cleanup(func() { close(stop) })
+	f.answer(func(_ http.ResponseWriter, r *http.Request) bool {
+		_, _ = io.Copy(io.Discard, r.Body) // or the server doesn't notice the caller leaving
+		select {
+		case <-stop:
+		case <-r.Context().Done():
+		}
+		return true
+	})
 }
 
 func newFakeCloud(t *testing.T) *fakeCloud {
 	t.Helper()
-	f := &fakeCloud{status: map[string]string{}}
+	f := &fakeCloud{status: map[string]string{}, calls: map[string]int{}}
 	ts := httptest.NewServer(http.HandlerFunc(f.serve))
 	t.Cleanup(ts.Close)
 	t.Setenv("PROIDENTITY_PUSH_BASE_URL", ts.URL)
@@ -55,6 +99,17 @@ func newFakeCloud(t *testing.T) *fakeCloud {
 }
 
 func (f *fakeCloud) serve(w http.ResponseWriter, r *http.Request) {
+	call := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
+	if r.Method == http.MethodGet {
+		call = "status"
+	}
+	f.mu.Lock()
+	f.calls[call]++
+	answer := f.answerWith
+	f.mu.Unlock()
+	if answer != nil && answer(w, r) {
+		return
+	}
 	if r.URL.Path == "/api/v1/sp/verify-totp" && f.codeGate != nil {
 		f.checking.Add(1)
 		<-f.codeGate

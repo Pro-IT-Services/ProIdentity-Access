@@ -100,22 +100,35 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		}
 		// Counted before the check, so that guesses sent at the same moment
 		// can't all get through, and taken back if it was right.
-		if lockedUntil, ok := reserveLoginAttempt(key); !ok {
+		attempt, lockedUntil, ok := reserveLoginAttempt(key)
+		if !ok {
 			tooMany(lockedUntil)
 			return
 		}
 		if req.PushAuthID != "" {
-			if err := verifyBoundPushAuth(pc, req.PushAuthID, claims.UserID, "session"); err != nil {
+			approved, err := verifyBoundPushAuth(pc, req.PushAuthID, claims.UserID, "session")
+			if err != nil {
+				notChecked(w, attempt, err, approvalNotChecked)
+				return
+			}
+			if !approved {
 				s.secondStepFailed(r, claims.UserID, key, "approval request not approved when connecting")
 				jsonError(w, http.StatusUnauthorized, "push auth not approved")
 				return
 			}
-		} else if !s.checkCode(owner, "session", req.TOTPCode) {
-			s.secondStepFailed(r, claims.UserID, key, "wrong 2FA code when connecting")
-			jsonError(w, http.StatusUnauthorized, "invalid 2FA code")
-			return
+		} else {
+			right, err := s.checkCode(owner, "session", req.TOTPCode)
+			if err != nil {
+				notChecked(w, attempt, err, codeNotChecked)
+				return
+			}
+			if !right {
+				s.secondStepFailed(r, claims.UserID, key, "wrong 2FA code when connecting")
+				jsonError(w, http.StatusUnauthorized, "invalid 2FA code")
+				return
+			}
 		}
-		releaseLoginAttempt(key)
+		releaseLoginAttempt(attempt)
 	}
 
 	meta := session.SessionMetadata{

@@ -2,7 +2,6 @@ package api
 
 import (
 	"context"
-	"fmt"
 	"log"
 	"net/http"
 	"net/url"
@@ -22,7 +21,8 @@ var (
 	pushClientKey string
 	pushClient    *pushauth.Client
 
-	pushCreateMu  sync.Mutex
+	// pushPendingMu guards everything about open requests, here and in pushask.go.
+	// Never hold it while calling ProIdentity: that can take seconds.
 	pushPendingMu sync.Mutex
 	pushPending   = map[string]pendingPushAuth{}
 
@@ -126,15 +126,14 @@ const (
 
 const pushTooManyMessage = "Too many approval requests are waiting. Answer one in the ProIdentity app, or try again in two minutes."
 
-// tooManyOpenPushAuths reports whether another request must wait.
+// tooManyOpenPushAuths reports whether another request must wait. Those still on
+// their way to ProIdentity count too. Call it with pushPendingMu held.
 func tooManyOpenPushAuths(userID, source string, trusted bool) bool {
 	now := time.Now()
-	pushPendingMu.Lock()
-	defer pushPendingMu.Unlock()
 	fromSource, untrusted := 0, 0
-	for _, p := range pushPending {
-		if p.UserID != userID || p.Final != "" || now.After(p.ExpiresAt) {
-			continue
+	count := func(p pendingPushAuth) {
+		if p.UserID != userID {
+			return
 		}
 		if !p.Trusted {
 			untrusted++
@@ -143,15 +142,24 @@ func tooManyOpenPushAuths(userID, source string, trusted bool) bool {
 			fromSource++
 		}
 	}
+	for _, p := range pushPending {
+		if p.Final == "" && !now.After(p.ExpiresAt) {
+			count(p)
+		}
+	}
+	for a := range phoneAsks {
+		if a.sending {
+			count(a.pendingPushAuth)
+		}
+	}
 	return fromSource >= maxOpenPushPerSource || (!trusted && untrusted >= maxOpenPushUntrusted)
 }
 
-func addPendingPushAuth(requestID string, p pendingPushAuth, ttlSeconds int) pendingPushAuth {
+// keepPushAuth adds a request to the open ones. Call it with pushPendingMu held.
+func keepPushAuth(requestID string, p pendingPushAuth, ttlSeconds int) pendingPushAuth {
 	p.CreatedAt = time.Now()
 	p.ExpiresAt = p.CreatedAt.Add(time.Duration(ttlSeconds) * time.Second)
-	pushPendingMu.Lock()
 	pushPending[requestID] = p
-	pushPendingMu.Unlock()
 	return p
 }
 
@@ -165,15 +173,26 @@ func forgetPushAuth(requestID string) {
 func markPushFinal(requestID, status string) {
 	pushPendingMu.Lock()
 	defer pushPendingMu.Unlock()
-	if p, ok := pushPending[requestID]; ok && p.Final == "" {
-		p.Final = status
-		pushPending[requestID] = p
+	if p, ok := pushPending[requestID]; ok {
+		pushPending[requestID] = finished(p, status)
 	}
+}
+
+// finished is p after ProIdentity gave its final status. A denial counts once,
+// whoever reads it first. Call it with pushPendingMu held.
+func finished(p pendingPushAuth, status string) pendingPushAuth {
+	if p.Final == "" {
+		p.Final = status
+		if status == "denied" {
+			notePushDenied(p, time.Now())
+		}
+	}
+	return p
 }
 
 // findReusablePendingPushAuth returns this requester's own open request, so a
 // client that asks twice doesn't send two notifications.
-func findReusablePendingPushAuth(pc *pushauth.Client, userID, purpose, context, requester string) (string, pendingPushAuth, bool) {
+func findReusablePendingPushAuth(ctx context.Context, pc *pushauth.Client, userID, purpose, detail, requester string) (string, pendingPushAuth, bool) {
 	if requester == "" {
 		return "", pendingPushAuth{}, false
 	}
@@ -189,19 +208,23 @@ func findReusablePendingPushAuth(pc *pushauth.Client, userID, purpose, context, 
 		if now.After(pending.ExpiresAt) || pending.Final != "" || pending.Consuming {
 			continue
 		}
-		if pending.UserID == userID && pending.Purpose == purpose && pending.Context == context && pending.Requester == requester {
+		if pending.UserID == userID && pending.Purpose == purpose && pending.Context == detail && pending.Requester == requester {
 			candidates = append(candidates, candidate{id: id, pending: pending})
 		}
 	}
 	pushPendingMu.Unlock()
 
 	for _, cand := range candidates {
-		st, err := pc.PollStatus(cand.id)
+		st, err := pc.PollStatus(ctx, cand.id)
+		noteProIdentityAnswer(err)
 		if err != nil {
 			// For very recent requests, prefer local reuse over creating a
 			// duplicate notification when the status endpoint is briefly slow.
 			if time.Since(cand.pending.CreatedAt) < 10*time.Second {
 				return cand.id, cand.pending, true
+			}
+			if ctx.Err() != nil {
+				break // no time left to ask about the others
 			}
 			continue
 		}
@@ -222,20 +245,16 @@ func findReusablePendingPushAuth(pc *pushauth.Client, userID, purpose, context, 
 // The request is claimed before asking the cloud, so two concurrent calls can't
 // both see "approved"; it is released only while the person hasn't answered
 // yet, so they can retry.
-func verifyBoundPushAuth(pc *pushauth.Client, requestID, userID, purpose string) error {
+//
+// An error means that ProIdentity couldn't say whether it was approved: answer
+// with notChecked. It is never a reason to let anyone in.
+func verifyBoundPushAuth(pc *pushauth.Client, requestID, userID, purpose string) (approved bool, err error) {
 	pushPendingMu.Lock()
 	pending, ok := pushPending[requestID]
-	if !ok || pending.Consuming || pending.Final != "" {
+	if !ok || pending.Consuming || pending.Final != "" ||
+		pending.UserID != userID || pending.Purpose != purpose || time.Now().After(pending.ExpiresAt) {
 		pushPendingMu.Unlock()
-		return fmt.Errorf("push auth request not found")
-	}
-	if pending.UserID != userID || pending.Purpose != purpose {
-		pushPendingMu.Unlock()
-		return fmt.Errorf("push auth request does not match user or purpose")
-	}
-	if time.Now().After(pending.ExpiresAt) {
-		pushPendingMu.Unlock()
-		return fmt.Errorf("push auth request expired")
+		return false, nil
 	}
 	pending.Consuming = true
 	pushPending[requestID] = pending
@@ -245,26 +264,37 @@ func verifyBoundPushAuth(pc *pushauth.Client, requestID, userID, purpose string)
 		pushPendingMu.Lock()
 		if p, ok := pushPending[requestID]; ok {
 			p.Consuming = false
-			p.Final = final
+			if final != "" {
+				p = finished(p, final)
+			}
 			pushPending[requestID] = p
 		}
 		pushPendingMu.Unlock()
 	}
-	st, err := pc.PollStatus(requestID)
+	// Not tied to the caller's connection, or an approval could be read and lost.
+	ctx, cancel := context.WithTimeout(context.Background(), answerLimit)
+	defer cancel()
+	st, err := pc.PollStatus(ctx, requestID)
+	if apiErr, refused := pushauth.AsAPIError(err); refused && apiErr.Status == http.StatusNotFound && apiErr.Code == "not_found" {
+		// An answer after all: ProIdentity has no such request, and never will.
+		release("expired")
+		return false, nil
+	}
 	if err != nil {
 		release("")
-		return err
+		log.Printf("push approval of user %s (%s) could not be read: %s", userID, purpose, describe(err))
+		return false, err
 	}
 	switch st.Status {
 	case "approved":
 		forgetPushAuth(requestID)
-		return nil
+		return true, nil
 	case "pending":
 		release("")
 	default:
 		release(st.Status)
 	}
-	return fmt.Errorf("push auth not approved")
+	return false, nil
 }
 
 func lookupPendingPushAuth(requestID string) (pendingPushAuth, bool) {
@@ -298,7 +328,7 @@ func (s *Server) watchPushAuth(pc *pushauth.Client, requestID string) {
 			expired := time.Now().After(p.ExpiresAt)
 			outcome := p.Final
 			if outcome == "" {
-				st, err := pc.PollStatus(requestID)
+				st, err := pc.PollStatus(context.Background(), requestID)
 				switch {
 				case err != nil && !expired:
 					continue
@@ -356,27 +386,46 @@ const pushSetupMessage = "Your ProIdentity account was created. Install the ProI
 
 // pushFailure turns a refused request into what to tell the person, and the
 // status to answer with. The service's own words go to the log only.
-func pushFailure(err error) (message, reason string, status int) {
+//
+// linked: the person's codes are in the ProIdentity app, so ProIdentity checks
+// them. When it doesn't answer or refuses this server, a code is no way out.
+func pushFailure(err error, linked bool) *trouble {
+	pick := func(local, inApp string) string {
+		if linked {
+			return inApp
+		}
+		return local
+	}
 	if pushauth.NeedsSetup(err) {
-		return pushSetupMessage, "user_created_needs_setup", http.StatusConflict
+		return &trouble{message: pushSetupMessage, reason: "user_created_needs_setup", status: http.StatusConflict}
 	}
 	apiErr, ok := pushauth.AsAPIError(err)
 	if !ok {
-		return "ProIdentity can't be reached right now. Use a code from your authenticator, or try again.", "unreachable", http.StatusBadGateway
+		return &trouble{reason: "unreachable", status: http.StatusBadGateway, message: pick(
+			"ProIdentity can't be reached right now. Use a code from your authenticator, or try again.",
+			"ProIdentity can't be reached right now. Try again in a few minutes.")}
+	}
+	if wait, limited := pushauth.RateLimited(err); limited {
+		// Codes have a limit of their own.
+		return &trouble{reason: "rate_limited", status: http.StatusTooManyRequests, retry: wait, message: pick(
+			"Too many approval requests right now. Wait a minute and try again, or use a code from your authenticator.",
+			"Too many approval requests right now. Wait a minute and try again, or use a code from the ProIdentity app.")}
 	}
 	switch {
 	case apiErr.Code == "user_not_allowed":
-		return "ProIdentity doesn't allow push approval for your account. Ask your administrator.", apiErr.Code, http.StatusConflict
+		return &trouble{message: "ProIdentity doesn't allow push approval for your account. Ask your administrator.", reason: apiErr.Code, status: http.StatusConflict}
 	case apiErr.Status == http.StatusNotFound:
-		return "Your email address isn't a member of the ProIdentity organisation. Ask your administrator.", "not_member", http.StatusConflict
+		return &trouble{message: "Your email address isn't a member of the ProIdentity organisation. Ask your administrator.", reason: "not_member", status: http.StatusConflict}
 	case apiErr.Code == "email_domain_not_trusted" || apiErr.Code == "autocreate_not_configured":
-		return "ProIdentity couldn't create an account for your email address. Ask your administrator.", apiErr.Code, http.StatusConflict
-	case apiErr.Status == http.StatusTooManyRequests:
-		return "Too many approval requests right now. Wait a minute and try again, or use a code from your authenticator.", "rate_limited", http.StatusTooManyRequests
+		return &trouble{message: "ProIdentity couldn't create an account for your email address. Ask your administrator.", reason: apiErr.Code, status: http.StatusConflict}
 	case apiErr.Status == http.StatusUnauthorized || apiErr.Status == http.StatusForbidden:
-		return "Push approval isn't set up correctly on this server. Use a code from your authenticator and tell your administrator.", "key_refused", http.StatusBadGateway
+		return &trouble{reason: "key_refused", status: http.StatusBadGateway, message: pick(
+			"Push approval isn't set up correctly on this server. Use a code from your authenticator and tell your administrator.",
+			"Push approval isn't set up correctly on this server. Tell your administrator.")}
 	}
-	return "ProIdentity couldn't send the approval request. Use a code from your authenticator, or try again.", "service_error", http.StatusBadGateway
+	return &trouble{reason: "service_error", status: http.StatusBadGateway, message: pick(
+		"ProIdentity couldn't send the approval request. Use a code from your authenticator, or try again.",
+		"ProIdentity couldn't send the approval request. Try again in a few minutes.")}
 }
 
 // pushDisplayName is the name ProIdentity Cloud gives an account it creates
@@ -394,29 +443,7 @@ type pushUser struct {
 	Username  string `db:"username"`
 	FirstName string `db:"first_name"`
 	LastName  string `db:"last_name"`
-}
-
-// sendPushAuth makes a request and starts following it. detail is shown on the
-// person's phone, so it is always this server's own text.
-func (s *Server) sendPushAuth(r *http.Request, pc *pushauth.Client, userID string, u pushUser, p pendingPushAuth, detail string) (*pushauth.AuthRequest, error) {
-	p.UserID = userID
-	p.ClientIP = remoteAddr(r)
-	ar, err := pc.CreateAuthRequest(u.Email, pushDisplayName(u.FirstName, u.LastName, u.Username),
-		"ProIdentity Access", detail, p.ClientIP)
-	s.notePushAccount(userID, err)
-	if err != nil {
-		_, reason, _ := pushFailure(err)
-		log.Printf("push auth create failed for user %s (%s): %v", userID, reason, err)
-		s.recordPushEvent("auth.push.create_failed", userID, p.ClientIP, reason)
-		return nil, err
-	}
-	ttl := pushTTLSeconds
-	if left := time.Until(time.Unix(ar.ExpiresAt, 0)); ar.ExpiresAt > 0 && left > 0 && left < pushTTLSeconds*time.Second {
-		ttl = int(left.Seconds()) + 1
-	}
-	addPendingPushAuth(ar.RequestID, p, ttl)
-	s.watchPushAuth(pc, ar.RequestID)
-	return ar, nil
+	Method    string `db:"totp_method"`
 }
 
 // pushDeviceSuffix names the device that is asking, when it proved who it is.
@@ -470,7 +497,7 @@ func (s *Server) handlePushAuthCreate(w http.ResponseWriter, r *http.Request) {
 
 	claims := claimsFrom(r)
 	var u pushUser
-	if err := s.db.Get(&u, "SELECT email, username, first_name, last_name FROM users WHERE id=?", claims.UserID); err != nil {
+	if err := s.db.Get(&u, "SELECT email, username, first_name, last_name, totp_method FROM users WHERE id=?", claims.UserID); err != nil {
 		jsonError(w, http.StatusInternalServerError, "user not found")
 		return
 	}
@@ -481,35 +508,15 @@ func (s *Server) handlePushAuthCreate(w http.ResponseWriter, r *http.Request) {
 	_ = decode(r, &req)
 	detail := s.connectDetail(claims.UserID, claims.IsAdmin, req.Context, verifiedDeviceID(r))
 
-	pushCreateMu.Lock()
-	defer pushCreateMu.Unlock()
-
-	requester, source, trusted := s.pushRequester(r, claims.UserID)
-	if requestID, pending, ok := findReusablePendingPushAuth(pc, claims.UserID, "session", detail, requester); ok {
-		jsonOK(w, map[string]any{
-			"request_id": requestID,
-			"status":     "pending",
-			"expires_at": pending.ExpiresAt.Unix(),
-		})
-		return
-	}
-	if tooManyOpenPushAuths(claims.UserID, source, trusted) {
-		jsonError(w, http.StatusTooManyRequests, pushTooManyMessage)
-		return
-	}
-
-	ar, err := s.sendPushAuth(r, pc, claims.UserID, u, pendingPushAuth{
-		Purpose: "session", Context: detail, Requester: requester, Source: source, Trusted: trusted,
-	}, detail)
-	if err != nil {
-		message, _, status := pushFailure(err)
-		jsonError(w, status, message)
+	sent, problem := s.askPhone(r, pc, claims.UserID, u, pendingPushAuth{Purpose: "session", Context: detail}, detail)
+	if problem != nil {
+		problem.write(w)
 		return
 	}
 	jsonOK(w, map[string]any{
-		"request_id": ar.RequestID,
-		"status":     ar.Status,
-		"expires_at": ar.ExpiresAt,
+		"request_id": sent.RequestID,
+		"status":     sent.Status,
+		"expires_at": sent.ExpiresAt,
 	})
 }
 
@@ -519,7 +526,7 @@ func (s *Server) writePushStatus(w http.ResponseWriter, pc *pushauth.Client, req
 		jsonOK(w, map[string]string{"status": pending.Final})
 		return
 	}
-	st, err := pc.PollStatus(requestID)
+	st, err := pc.PollStatus(context.Background(), requestID)
 	if err != nil {
 		log.Printf("push auth status: %v", err)
 		jsonError(w, http.StatusBadGateway, "ProIdentity can't be reached right now")

@@ -23,30 +23,59 @@ const (
 )
 
 // GET /api/v1/user/config-key
-// Returns the user's 32-byte config encryption key (base64).
-// Auto-generates and persists the key if it doesn't exist yet.
+// Returns the user's 32-byte config encryption key (base64), made on the first call.
 func (s *Server) handleGetConfigKey(w http.ResponseWriter, r *http.Request) {
-	claims := claimsFrom(r)
+	key, err := s.configKey(claimsFrom(r).UserID)
+	if err != nil {
+		jsonError(w, http.StatusInternalServerError, "stored profiles: key: "+err.Error())
+		return
+	}
+	jsonOK(w, map[string]string{
+		"key": base64.StdEncoding.EncodeToString(key),
+	})
+}
 
-	var keyBytes []byte
-	err := s.db.Get(&keyBytes, "SELECT config_key FROM users WHERE id=?", claims.UserID)
-	if err != nil || len(keyBytes) != 32 {
-		// Generate a new key
-		key := make([]byte, 32)
-		if _, err := rand.Read(key); err != nil {
-			jsonError(w, http.StatusInternalServerError, "failed to generate key")
-			return
-		}
-		if _, err := s.db.Exec("UPDATE users SET config_key=? WHERE id=?", key, claims.UserID); err != nil {
-			jsonError(w, http.StatusInternalServerError, "failed to store key")
-			return
-		}
-		keyBytes = key
+// configKey reads the key of a person's stored profiles. A new key makes every
+// profile stored so far unreadable, so one is made only when the person has none,
+// never because it couldn't be read, and only one of two devices asking for the
+// first time makes it.
+func (s *Server) configKey(userID string) ([]byte, error) {
+	const size = 32
+	var key []byte
+	if err := s.db.Get(&key, "SELECT config_key FROM users WHERE id=?", userID); err != nil {
+		return nil, err
+	}
+	if len(key) == size {
+		return key, nil
 	}
 
-	jsonOK(w, map[string]string{
-		"key": base64.StdEncoding.EncodeToString(keyBytes),
-	})
+	tx, err := s.db.Beginx()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	key = nil
+	if err := tx.Get(&key, "SELECT config_key FROM users WHERE id=? FOR UPDATE", userID); err != nil {
+		return nil, err
+	}
+	switch len(key) {
+	case size: // another device was faster
+		return key, nil
+	case 0:
+	default:
+		return nil, errors.New("the stored key is damaged")
+	}
+	key = make([]byte, size)
+	if _, err := rand.Read(key); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec("UPDATE users SET config_key=? WHERE id=?", key, userID); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return key, nil
 }
 
 // GET /api/v1/user/configs
@@ -73,9 +102,16 @@ func (s *Server) handleListUserConfigs(w http.ResponseWriter, r *http.Request) {
 	for rows.Next() {
 		var c configMeta
 		if err := rows.StructScan(&c); err != nil {
-			continue
+			jsonError(w, http.StatusInternalServerError, err.Error())
+			return
 		}
 		configs = append(configs, c)
+	}
+	// Never a part of the list: the apps take what is missing as deleted and end
+	// a running connection of it.
+	if err := rows.Err(); err != nil {
+		jsonError(w, http.StatusInternalServerError, err.Error())
+		return
 	}
 	if configs == nil {
 		configs = []configMeta{}
@@ -172,8 +208,12 @@ func (s *Server) handleDownloadUserConfig(w http.ResponseWriter, r *http.Request
 		"SELECT name, encrypted_content FROM user_configs WHERE id=? AND user_id=?",
 		id, claims.UserID,
 	).StructScan(&row)
-	if err != nil {
+	if errors.Is(err, sql.ErrNoRows) {
 		jsonError(w, http.StatusNotFound, "config not found")
+		return
+	}
+	if err != nil { // not "gone": the apps would take it as deleted
+		jsonError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 

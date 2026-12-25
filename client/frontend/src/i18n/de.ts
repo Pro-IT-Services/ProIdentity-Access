@@ -166,6 +166,7 @@ export const de: Translation = {
   'push.checkPhone': 'Prüfen Sie Ihr Telefon auf eine Push-Benachrichtigung.',
   'push.deniedBody': 'Die Anfrage wurde abgelehnt.',
   'push.expiredBody': 'Die Anfrage ist abgelaufen.',
+  'push.notSent': 'Es wurde keine Anfrage gesendet',
   'push.enterCode': 'Code manuell eingeben',
   'push.usePush': 'Stattdessen Push-Benachrichtigung verwenden',
   'totp.label': 'Zwei-Faktor-Code',
