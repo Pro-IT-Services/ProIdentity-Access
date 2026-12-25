@@ -7,11 +7,13 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"time"
 
 	"proidentity/internal/devcrypto"
 	"proidentity/internal/model"
+	"proidentity/internal/storagekey"
 )
 
 // encryptedEnvelope is the wire format for encrypted request/response bodies.
@@ -59,7 +61,13 @@ func (s *Server) deviceMiddleware(next http.Handler) http.Handler {
 			return
 		}
 
-		aesKey, err := devcrypto.DeriveSharedKey(inst.ServerPrivateKey, inst.ClientPublicKey)
+		private, err := s.key.Open(storagekey.DeviceKey, inst.ID, inst.ServerPrivateKey)
+		if err != nil {
+			log.Printf("device: %v", err)
+			jsonError(w, 500, "crypto error")
+			return
+		}
+		aesKey, err := devcrypto.DeriveSharedKey(string(private), inst.ClientPublicKey)
 		if err != nil {
 			jsonError(w, 500, "crypto error")
 			return

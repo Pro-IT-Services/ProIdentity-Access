@@ -15,3 +15,5 @@ func get(name string) ([]byte, error) {
 func remove(name string) error {
 	return nil
 }
+
+func names() ([]string, error) { return nil, nil }

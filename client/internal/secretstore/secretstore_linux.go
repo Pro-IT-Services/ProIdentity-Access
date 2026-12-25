@@ -44,3 +44,7 @@ func remove(name string) error {
 	_ = cmd.Run()
 	return nil
 }
+
+func names() ([]string, error) {
+	return nil, fmt.Errorf("listing secrets is not supported on this platform")
+}

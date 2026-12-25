@@ -388,8 +388,21 @@ Back up at least:
 ```text
 /etc/proidentity/config.yaml
 /etc/proidentity/proidentity.env
+/etc/proidentity/storage.key
 MariaDB database proidentity
 ```
+
+`storage.key` is there since version 0.7.39. The secrets in the database are encrypted
+with it, for example 2FA secrets and VPN keys. Keep a copy in a safe place, apart
+from the database backups. Without this file nobody can read the secrets, and
+everyone would have to set up 2FA and devices again. With Docker the file is in the
+volume `app_data`. Copy it from the folder with `docker-compose.yml`:
+
+```sh
+sudo docker compose cp proidentity:/var/lib/proidentity/storage.key ./storage.key
+```
+
+More about it: [server/docs/storage-key.md](server/docs/storage-key.md).
 
 Database backup:
 
@@ -433,6 +446,19 @@ short command above.
 Always take a database and `/etc/proidentity` backup before upgrading, and read
 "Before you upgrade" in the release notes. People who are connected have to connect
 again after an upgrade.
+
+Have about 150 MB of free disk space and a stable connection to the server. If the
+SSH connection breaks in the middle of the upgrade, the server can stay off until you
+run the updater again. If you reach the server only through this VPN, start the
+upgrade inside `tmux` or `screen`.
+
+**Before you go back to 0.7.38 or older,** stop the server and make the secrets
+readable again. Otherwise nobody can sign in with 2FA there and no device connects:
+
+```sh
+sudo systemctl stop proidentity
+sudo /opt/proidentity/bin/proidentity storage-key decrypt
+```
 
 ## Docker Deployment
 

@@ -49,10 +49,10 @@ const minPasswordLength = 8
 // onSetupRequired hears every setup_required answer of the managed client.
 // It runs on the requesting goroutine, which may hold other locks, so the
 // work is handed off.
-func (a *App) onSetupRequired(se *managed.SetupRequiredError) {
+func (a *App) onSetupRequired(mc *managed.Client, se *managed.SetupRequiredError) {
 	go func() {
 		a.mMu.Lock()
-		if a.mSettings.Token == "" { // signed out meanwhile
+		if a.mClient != mc { // signed out meanwhile
 			a.mMu.Unlock()
 			return
 		}
@@ -96,23 +96,23 @@ func (a *App) setupClient() (*managed.Client, error) {
 
 // setupErr turns a failed setup call into what the wizard shows: the server's
 // own message where it gave one (wrong code, 409, ProIdentity unreachable).
-func (a *App) setupErr(err error) error {
-	if handled := a.handleManagedAuthError(err); handled != nil {
+func (a *App) setupErr(mc *managed.Client, err error) error {
+	if handled := a.handleManagedAuthError(mc, err); handled != nil {
 		return handled
 	}
 	return a.serverErr(err)
 }
 
-// applySetupToken stores the token a setup step returned; the old one no
-// longer works.
-func (a *App) applySetupToken(token string, twoFactorOn bool) error {
+// applySetupToken stores the token that mc got from a setup step and uses from now
+// on; the old one no longer works.
+func (a *App) applySetupToken(mc *managed.Client, token string, twoFactorOn bool) error {
 	a.mMu.Lock()
 	defer a.mMu.Unlock()
+	if a.mClient != mc { // signed out meanwhile
+		return errNotSignedIn
+	}
 	if token != "" {
 		a.mSettings.Token = token
-		if a.mClient != nil {
-			a.mClient.Token = token
-		}
 	}
 	if twoFactorOn {
 		a.mSettings.TOTPEnabled = true
@@ -128,9 +128,13 @@ func (a *App) ManagedGetAccountSetup() (*AccountSetupState, error) {
 	}
 	st, err := mc.GetSetup()
 	if err != nil {
-		return nil, a.setupErr(err)
+		return nil, a.setupErr(mc, err)
 	}
 	a.mMu.Lock()
+	if a.mClient != mc { // signed out meanwhile
+		a.mMu.Unlock()
+		return nil, errNotSignedIn
+	}
 	if st.Required {
 		a.mSetupPending = true
 	}
@@ -171,12 +175,15 @@ func (a *App) ManagedSetupChangePassword(currentPassword, newPassword string) er
 	}
 	token, err := mc.ChangePassword(currentPassword, newPassword)
 	if err != nil {
-		return a.setupErr(err)
+		return a.setupErr(mc, err)
 	}
+	err = a.applySetupToken(mc, token, false)
 	a.mMu.Lock()
-	a.mSetupPassword = "" // done with it
+	if a.mClient == mc {
+		a.mSetupPassword = "" // done with it
+	}
 	a.mMu.Unlock()
-	return a.applySetupToken(token, false)
+	return err
 }
 
 // ManagedSetupBeginTOTP starts authenticator-app setup and returns the secret
@@ -188,7 +195,7 @@ func (a *App) ManagedSetupBeginTOTP() (*TOTPSetupInfo, error) {
 	}
 	s, err := mc.BeginTOTPSetup()
 	if err != nil {
-		return nil, a.setupErr(err)
+		return nil, a.setupErr(mc, err)
 	}
 	qrURL, err := qrDataURL(s.URI)
 	if err != nil {
@@ -205,9 +212,9 @@ func (a *App) ManagedSetupConfirmTOTP(code string) error {
 	}
 	token, err := mc.ConfirmTOTP(code)
 	if err != nil {
-		return a.setupErr(err)
+		return a.setupErr(mc, err)
 	}
-	return a.applySetupToken(token, true)
+	return a.applySetupToken(mc, token, true)
 }
 
 // ManagedSetupEnrollProIdentity prepares ProIdentity 2FA and returns the QR
@@ -219,7 +226,7 @@ func (a *App) ManagedSetupEnrollProIdentity() (*managed.ProIdentityEnrollment, e
 	}
 	e, err := mc.EnrollProIdentity()
 	if err != nil {
-		return nil, a.setupErr(err)
+		return nil, a.setupErr(mc, err)
 	}
 	return e, nil
 }
@@ -233,9 +240,9 @@ func (a *App) ManagedSetupConfirmProIdentity(code string) error {
 	}
 	token, err := mc.ConfirmProIdentity(code)
 	if err != nil {
-		return a.setupErr(err)
+		return a.setupErr(mc, err)
 	}
-	return a.applySetupToken(token, true)
+	return a.applySetupToken(mc, token, true)
 }
 
 // ManagedFinishAccountSetup checks with the server that setup is complete and
@@ -248,12 +255,16 @@ func (a *App) ManagedFinishAccountSetup() error {
 	}
 	st, err := mc.GetSetup()
 	if err != nil {
-		return a.setupErr(err)
+		return a.setupErr(mc, err)
 	}
 	if st.Required {
 		return &managed.SetupRequiredError{Setup: managed.SetupNeeds{Password: st.Password, TwoFactor: st.TwoFactor, Method: st.Method}}
 	}
 	a.mMu.Lock()
+	if a.mClient != mc { // signed out meanwhile
+		a.mMu.Unlock()
+		return errNotSignedIn
+	}
 	a.clearAccountSetupLocked()
 	a.mMu.Unlock()
 	go a.syncServerConfigs(mc)

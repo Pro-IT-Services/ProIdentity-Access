@@ -26,6 +26,7 @@ type Settings struct {
 	ServerPublicKey  string `json:"-"`              // base64 X25519 public key
 	Mode             string `json:"mode,omitempty"` // "standalone" or "managed"
 	SetupDone        bool   `json:"setup_done,omitempty"`
+	ImportsOff       bool   `json:"imports_off,omitempty"` // the administrator turned off imports, as last heard
 }
 
 type settingsDisk struct {
@@ -41,6 +42,7 @@ type settingsDisk struct {
 	ServerPublicKey  string `json:"server_public_key,omitempty"`  // legacy plaintext field; migrated on load
 	Mode             string `json:"mode,omitempty"`
 	SetupDone        bool   `json:"setup_done,omitempty"`
+	ImportsOff       bool   `json:"imports_off,omitempty"`
 }
 
 func (d settingsDisk) toSettings() *Settings {
@@ -56,6 +58,7 @@ func (d settingsDisk) toSettings() *Settings {
 		ServerPublicKey:  d.ServerPublicKey,
 		Mode:             d.Mode,
 		SetupDone:        d.SetupDone,
+		ImportsOff:       d.ImportsOff,
 	}
 }
 
@@ -73,6 +76,7 @@ func (s *Settings) disk() settingsDisk {
 		DeviceID:    s.DeviceID,
 		Mode:        s.Mode,
 		SetupDone:   s.SetupDone,
+		ImportsOff:  s.ImportsOff,
 	}
 }
 

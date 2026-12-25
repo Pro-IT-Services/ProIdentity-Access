@@ -106,9 +106,7 @@ func TestRemoveUserData(t *testing.T) {
 			}
 		}
 
-		// What the keychain lists. The passwords of the assigned profile are known only from there.
-		listed := []string{needed[2], ovpnPwKey(assigned), ovpnUserKey(assigned), ovpnKeyPassKey(assigned), secretstore.ManagedToken}
-		if err := removeUserData(keepTunnels, listed); err != nil {
+		if err := removeUserData(keepTunnels); err != nil {
 			t.Fatal(err)
 		}
 
@@ -127,8 +125,20 @@ func TestRemoveUserData(t *testing.T) {
 				t.Errorf("keepTunnels %v: ProIdentity/%s: %v", keepTunnels, name, err)
 			}
 		}
-		if err := removeUserData(keepTunnels, nil); err != nil {
+		if err := removeUserData(keepTunnels); err != nil {
 			t.Errorf("keepTunnels %v: a second time: %v", keepTunnels, err)
 		}
+	}
+}
+
+// The Windows installer also removes the old version in every update, and can't ask. So
+// it has nothing that deletes what a person saved. Uninstalling from the app does that.
+func TestInstallerDeletesNoData(t *testing.T) {
+	wxs, err := os.ReadFile(filepath.Join("installer", "Product.wxs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if found := regexp.MustCompile(`RemoveFolderEx|<CustomAction|AppData`).Find(wxs); found != nil {
+		t.Errorf("Product.wxs has %s", found)
 	}
 }

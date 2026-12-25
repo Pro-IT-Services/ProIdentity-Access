@@ -9,6 +9,7 @@ internal/api/client_updates/*/*.pkg
 
 # Local settings with secrets; see config.example.yaml
 /config.yaml
+/storage.key*
 /docker/.env
 /docker/backups/
 *.sql.gz

@@ -75,3 +75,42 @@ func TestInsecureDefaultsSwitchStillWorks(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// The storage key lies next to the config file, wherever the server is started
+// from, unless another place is set.
+func TestStorageKeyFile(t *testing.T) {
+	t.Setenv("PROIDENTITY_ALLOW_INSECURE_DEFAULTS", "")
+	t.Setenv("PROIDENTITY_JWT_SECRET", "")
+	t.Setenv("PROIDENTITY_DATABASE_DSN", "")
+	path := writeConfig(t, "u:strong@tcp(db)/x", goodSecret)
+	dir := filepath.Dir(path)
+	elsewhere := filepath.Join(t.TempDir(), "other.key")
+
+	for _, c := range []struct{ inFile, inEnv, want string }{
+		{"", "", filepath.Join(dir, "storage.key")},
+		{"keys/db.key", "", filepath.Join(dir, "keys", "db.key")},
+		{elsewhere, "", elsewhere},
+		{"keys/db.key", elsewhere, elsewhere},
+	} {
+		body := "database:\n  dsn: \"u:strong@tcp(db)/x\"\n  storage_key_file: '" + c.inFile + "'\nauth:\n  jwt_secret: \"" + goodSecret + "\"\n"
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PROIDENTITY_STORAGE_KEY_FILE", c.inEnv)
+		cfg, err := Load(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Database.StorageKeyFile != c.want {
+			t.Errorf("%+v: %s", c, cfg.Database.StorageKeyFile)
+		}
+	}
+
+	// A config named without a folder is in the current one.
+	t.Chdir(dir)
+	t.Setenv("PROIDENTITY_STORAGE_KEY_FILE", "")
+	cfg, err := Load("config.yaml")
+	if err != nil || !filepath.IsAbs(cfg.Database.StorageKeyFile) {
+		t.Errorf("relative config: %v %v", cfg, err)
+	}
+}

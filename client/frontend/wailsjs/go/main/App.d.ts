@@ -25,11 +25,15 @@ export function GetStats(arg1:string):Promise<ipc.StatsInfo>;
 
 export function ImportOpenVPNProfile(arg1:string,arg2:string,arg3:boolean):Promise<main.OpenVPNProfileView>;
 
+export function ImportSharedTunnel(arg1:string,arg2:string,arg3:string):Promise<ipc.TunnelInfo>;
+
 export function ImportTunnel(arg1:string,arg2:string):Promise<ipc.TunnelInfo>;
 
 export function InstallUpdate():Promise<void>;
 
 export function IsDaemonRunning():Promise<boolean>;
+
+export function KeepOnlyHere(arg1:string,arg2:string):Promise<void>;
 
 export function ListTunnels():Promise<Array<ipc.TunnelInfo>>;
 
@@ -104,6 +108,8 @@ export function ManagedSetupConfirmTOTP(arg1:string):Promise<void>;
 export function ManagedSetupEnrollProIdentity():Promise<managed.ProIdentityEnrollment>;
 
 export function SetUILanguage(arg1:string):Promise<void>;
+
+export function ShareTunnel(arg1:string,arg2:string):Promise<ipc.TunnelInfo>;
 
 export function SnoozeUpdate(arg1:string):Promise<void>;
 

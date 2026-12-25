@@ -3,15 +3,16 @@ import { WindowSetTitle } from '../../wailsjs/runtime/runtime'
 import { MonoChip } from './ui/MonoChip'
 import { useOpenVPNStore, ovpnErrorText } from '../stores/useOpenVPNStore'
 import { useServerStatusStore } from '../stores/useServerStatusStore'
-import { Trash2, ShieldCheck, Plus, FileKey, Building2 } from 'lucide-react'
+import { ShieldCheck, Plus, FileKey, Building2, KeyRound } from 'lucide-react'
 import { ConnRow, RowTag } from './ConnRow'
+import { DeleteButton, ProfilePlace } from './ImportedProfile'
 import { DashboardDialog } from './dashboard/DashboardDialog'
 import { Button } from './ui/Button'
 import type { Status } from './ui/StatusDot'
 import {
   managedListOpenVPNProfiles,
   managedConnectOpenVPN, managedDisconnectOpenVPN,
-  importOpenVPNProfile, deleteLocalOpenVPNProfile,
+  importOpenVPNProfile, deleteLocalOpenVPNProfile, forgetOpenVPNPassword,
   type OpenVPNProfileView, type OpenVPNStatus,
 } from '../wailsbridge'
 import { toast } from './ui/Toast'
@@ -27,6 +28,8 @@ function fmtBytes(n: number): string {
   const i = Math.min(u.length - 1, Math.floor(Math.log(n) / Math.log(1024)))
   return `${fmtDecimal(n / Math.pow(1024, i), i ? 1 : 0)} ${u[i]}`
 }
+
+const hasSaved = (p: OpenVPNProfileView) => p.has_saved_password || p.has_saved_passphrase
 
 const isPassphraseError = (st?: OpenVPNStatus) => !!st?.error_code?.startsWith('key_passphrase')
 
@@ -66,17 +69,18 @@ export function useOpenVPN() {
 
 export const ovpnSessionId = sid
 
-export function OpenVPNRow({ profile: p, session: st, formOpen, onToggleForm, onFormDone, onDeleted }: {
+export function OpenVPNRow({ profile: p, session: st, formOpen, onToggleForm, onFormDone, onChanged }: {
   profile: OpenVPNProfileView
   session?: OpenVPNStatus
   formOpen: boolean
   onToggleForm: () => void
   onFormDone: () => void
-  onDeleted: () => void
+  /** The profile is gone, or something was saved or deleted for it. */
+  onChanged: () => void
 }) {
   const reloadSessions = useOpenVPNStore(s => s.load)
   const [busy, setBusy] = useState(false)
-  const [askDelete, setAskDelete] = useState(false)
+  const [askDelete, setAskDelete] = useState<'profile' | 'password' | null>(null)
   const status: Status = st?.status === 'connected' || st?.status === 'connecting' || st?.status === 'error' ? st.status : 'disconnected'
   const live = status === 'connected' || status === 'connecting'
 
@@ -88,9 +92,10 @@ export function OpenVPNRow({ profile: p, session: st, formOpen, onToggleForm, on
   }
 
   const del = async () => {
-    setAskDelete(false)
-    try { await deleteLocalOpenVPNProfile(p.id); onDeleted() }
+    setAskDelete(null)
+    try { await (askDelete === 'password' ? forgetOpenVPNPassword(p.id) : deleteLocalOpenVPNProfile(p.id)) }
     catch (e: any) { toast(errorText(e), 'warning', 6000) }
+    onChanged()
   }
 
   return (
@@ -107,13 +112,15 @@ export function OpenVPNRow({ profile: p, session: st, formOpen, onToggleForm, on
       onConnect={onToggleForm}
       onDisconnect={disconnect}
       cancelMode={formOpen}
-      actions={p.source === 'local' && !live ? (
-        <button onClick={e => { e.stopPropagation(); setAskDelete(true) }} aria-label={t('common.delete')} title={t('common.delete')}
-          className="h-8 w-8 inline-flex items-center justify-center rounded-md text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition-colors">
-          <Trash2 className="w-3.5 h-3.5" />
-        </button>
-      ) : undefined}
+      actions={p.source === 'local' && !live ? <DeleteButton onClick={() => setAskDelete('profile')} /> : undefined}
     >
+      {p.source === 'local' && <ProfilePlace shared={false} />}
+      {hasSaved(p) && (
+        <p className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
+          <span className="inline-flex items-center gap-1"><KeyRound className="w-3 h-3 shrink-0" /> {t('ovpn.savedHere')}</span>
+          <button onClick={() => setAskDelete('password')} className="text-primary hover:underline cursor-pointer">{t('ovpn.forget')}</button>
+        </p>
+      )}
       {status === 'error' && (
         <p className="text-[11px] text-destructive mt-1.5 break-words">{(st && ovpnErrorText(st)) || t('ovpn.connectionFailed')}</p>
       )}
@@ -125,21 +132,21 @@ export function OpenVPNRow({ profile: p, session: st, formOpen, onToggleForm, on
         </p>
       )}
       {formOpen && !live && (
-        <ConnectForm profile={p} lastError={st?.error_code} onDone={onFormDone} />
+        <ConnectForm profile={p} lastError={st?.error_code} onDone={onFormDone} onChanged={onChanged} />
       )}
       {/* The app's own dialog: Wails shows none of the browser's on macOS. */}
       <DashboardDialog
-        open={askDelete}
-        onClose={() => setAskDelete(false)}
-        title={t('ovpn.deleteConfirm', { name: p.name })}
+        open={!!askDelete}
+        onClose={() => setAskDelete(null)}
+        title={askDelete === 'password' ? t('ovpn.forgetConfirm', { name: p.name }) : t('ovpn.deleteConfirm', { name: p.name })}
         footer={
           <>
-            <Button variant="ghost" size="sm" autoFocus onClick={() => setAskDelete(false)}>{t('common.cancel')}</Button>
+            <Button variant="ghost" size="sm" autoFocus onClick={() => setAskDelete(null)}>{t('common.cancel')}</Button>
             <Button variant="destructive" size="sm" onClick={del}>{t('common.delete')}</Button>
           </>
         }
       >
-        <p>{t('ovpn.deleteDesc')}</p>
+        <p>{askDelete === 'password' ? t('ovpn.forgetDesc') : t('ovpn.deleteDesc')}</p>
       </DashboardDialog>
     </ConnRow>
   )
@@ -178,13 +185,15 @@ function useAutofillTitle(name: string) {
   }, [name])
 }
 
-function ConnectForm({ profile, lastError, onDone }: { profile: OpenVPNProfileView; lastError?: string; onDone: () => void }) {
+function ConnectForm({ profile, lastError, onDone, onChanged }: { profile: OpenVPNProfileView; lastError?: string; onDone: () => void; onChanged: () => void }) {
   const [username, setUsername] = useState(profile.remembered_user ?? '')
   const [password, setPassword] = useState('')
   const [passphrase, setPassphrase] = useState('')
   const [totp, setTotp] = useState('')
   const [customIP, setCustomIP] = useState(profile.custom_ip ?? '')
-  const [remember, setRemember] = useState(profile.has_saved_password || profile.has_saved_passphrase)
+  const saved = hasSaved(profile)
+  const [ticked, setRemember] = useState<boolean>() // not touched: it goes with what is saved, also when that changes
+  const remember = ticked ?? saved
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const needsCreds = profile.auth_user_pass
@@ -215,9 +224,10 @@ function ConnectForm({ profile, lastError, onDone }: { profile: OpenVPNProfileVi
     setBusy(true); setError('')
     try {
       await managedConnectOpenVPN(profile.id, profile.source, username, password, totp, customIP, passphrase, remember)
+      if (saved && !remember) await forgetOpenVPNPassword(profile.id) // it was good for this last time
       onDone()
     } catch (err: any) { setError(errorText(err)) }
-    finally { setBusy(false) }
+    finally { setBusy(false); onChanged() }
   }
 
   return (

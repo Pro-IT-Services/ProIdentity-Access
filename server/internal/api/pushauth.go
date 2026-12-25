@@ -13,6 +13,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"proidentity/internal/audit"
 	"proidentity/internal/pushauth"
+	"proidentity/internal/storagekey"
 	"proidentity/internal/textsafe"
 )
 
@@ -63,9 +64,18 @@ func (s *Server) pushAuthEnabled() bool {
 	return val == "true" || val == "1"
 }
 
+// pushAPIKey is the ProIdentity API key, "" when there is none that can be used.
+func (s *Server) pushAPIKey() string {
+	key, err := s.secretSetting(storagekey.PushAPIKey)
+	if err != nil {
+		log.Printf("ProIdentity API key: %v", err)
+	}
+	return key
+}
+
 func (s *Server) pushAuthClient() *pushauth.Client {
-	var apiKey string
-	if err := s.db.Get(&apiKey, "SELECT value FROM settings WHERE `key`='push_auth_api_key'"); err != nil || apiKey == "" {
+	apiKey := s.pushAPIKey()
+	if apiKey == "" {
 		return nil
 	}
 	pushClientMu.Lock()
@@ -593,8 +603,8 @@ func (s *Server) handleTestProIdentity(w http.ResponseWriter, r *http.Request) {
 // notificationClient uses the same key as push approval: one ProIdentity key
 // has both capabilities. Alerts work whether or not push approval is on.
 func (s *Server) notificationClient() *pushauth.Client {
-	var key string
-	if err := s.db.Get(&key, "SELECT `value` FROM settings WHERE `key`='push_auth_api_key'"); err != nil || key == "" {
+	key := s.pushAPIKey()
+	if key == "" {
 		return nil
 	}
 	return pushauth.NewClientWithBaseURL(key, pushBaseURL(), nil)

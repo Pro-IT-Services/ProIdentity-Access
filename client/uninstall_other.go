@@ -1,10 +1,10 @@
-//go:build !darwin
+//go:build !darwin && !windows
 
 package main
 
 import "errors"
 
-// UninstallApp is for macOS: Windows has its own place for it.
+// UninstallApp is for macOS and Windows.
 func (a *App) UninstallApp(_ bool) error {
 	return errors.New(tr("err.uninstallInWindows"))
 }

@@ -104,7 +104,7 @@ func TestOneConfirmationCoversTheWholeEdit(t *testing.T) {
 	h, cloud, boss := confirmAdminSetup(t)
 	everything := func(name string) (string, map[string]any) {
 		id := h.user(name, false, "pw")
-		h.db.MustExec("UPDATE users SET totp_enabled=1, totp_secret=? WHERE id=?", confirmSecret, id)
+		h.db.MustExec("UPDATE users SET totp_enabled=1, totp_secret=? WHERE id=?", h.sealTOTP(id, confirmSecret), id)
 		return id, map[string]any{"email": name + "@new.example.test", "password": "new-password", "is_admin": true, "disable_totp": true}
 	}
 	check := func(id, name string) {
@@ -254,12 +254,12 @@ func TestFullAdminChangesAreAlwaysAlerted(t *testing.T) {
 	h.expect(200, "PUT", adminUsers+"/"+promoted, a.boss, map[string]any{"is_admin": true, "admin_password": "boss-password"})
 	plain := h.user("plain", false, "pw")
 	for _, id := range []string{promoted, plain} {
-		h.db.MustExec("UPDATE users SET totp_enabled=1, totp_secret=? WHERE id=?", confirmSecret, id)
+		h.db.MustExec("UPDATE users SET totp_enabled=1, totp_secret=? WHERE id=?", h.sealTOTP(id, confirmSecret), id)
 		h.expect(200, "PUT", adminUsers+"/"+id, a.boss, map[string]any{"disable_totp": true, "admin_password": "boss-password"})
 	}
 	// Losing the admin rights in the same edit doesn't hide it.
 	demoted := h.user("demoted", true, "pw")
-	h.db.MustExec("UPDATE users SET totp_enabled=1, totp_secret=? WHERE id=?", confirmSecret, demoted)
+	h.db.MustExec("UPDATE users SET totp_enabled=1, totp_secret=? WHERE id=?", h.sealTOTP(demoted, confirmSecret), demoted)
 	h.expect(200, "PUT", adminUsers+"/"+demoted, a.boss, map[string]any{"is_admin": false, "disable_totp": true, "admin_password": "boss-password"})
 	for _, id := range []string{promoted, plain} {
 		h.srv.notify.Emit(notify.Event{Kind: notify.PasskeyAdded, UserID: id})

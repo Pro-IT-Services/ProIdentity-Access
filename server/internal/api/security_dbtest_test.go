@@ -12,10 +12,12 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -31,6 +33,7 @@ import (
 	"proidentity/internal/db"
 	"proidentity/internal/devcrypto"
 	"proidentity/internal/session"
+	"proidentity/internal/storagekey"
 	"proidentity/internal/wireguard"
 )
 
@@ -40,9 +43,59 @@ type harness struct {
 	t   *testing.T
 	db  *sqlx.DB
 	srv *Server
+	// keyFile is where the storage key is, keyDB the connections only for it.
+	keyFile string
+	keyDB   *sqlx.DB
+}
+
+// These encrypt a value the way the server stores it.
+func (h *harness) sealed(c storagekey.Column, row, value string) string {
+	h.t.Helper()
+	stored, err := h.srv.key.Seal(c, row, []byte(value))
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return stored
+}
+
+func (h *harness) sealTOTP(userID, secret string) string {
+	return h.sealed(storagekey.TOTPSecret, userID, secret)
+}
+
+func (h *harness) sealDevice(id, private string) string {
+	return h.sealed(storagekey.DeviceKey, id, private)
+}
+
+// sealSetting encrypts the settings that are secrets.
+func (h *harness) sealSetting(name, value string) string {
+	if name != storagekey.PushAPIKey && name != storagekey.ProfileKey {
+		return value
+	}
+	return h.sealed(storagekey.Setting, name, value)
+}
+
+// opened reads a value that has to be stored encrypted.
+func (h *harness) opened(c storagekey.Column, row, query string) string {
+	h.t.Helper()
+	var stored []byte
+	if err := h.db.Get(&stored, query, row); err != nil {
+		h.t.Fatal(err)
+	}
+	value, err := h.srv.key.Open(c, row, string(stored))
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return string(value)
 }
 
 func newHarness(t *testing.T) *harness {
+	t.Helper()
+	return newHarnessWith(t, func(*sqlx.DB) {})
+}
+
+// newHarnessWith calls fill before the server's first start with a storage key,
+// so what that puts in is from a version without one.
+func newHarnessWith(t *testing.T, fill func(d *sqlx.DB)) *harness {
 	t.Helper()
 	dsn := os.Getenv("PROIDENTITY_TEST_DSN")
 	if dsn == "" {
@@ -70,6 +123,21 @@ func newHarness(t *testing.T) *harness {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { d.Close() })
+	keyDB, err := db.Open(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { keyDB.Close() })
+	fill(d)
+	h := &harness{t: t, db: d, keyFile: filepath.Join(t.TempDir(), "storage.key"), keyDB: keyDB}
+	h.start()
+	return h
+}
+
+// start starts the server, also again after storage-key commands.
+func (h *harness) start() {
+	t, d := h.t, h.db
+	t.Helper()
 	settings := func(key string) string {
 		var v string
 		_ = d.Get(&v, "SELECT `value` FROM settings WHERE `key`=?", key)
@@ -79,7 +147,12 @@ func newHarness(t *testing.T) *harness {
 	cfg.Auth.JWTSecret = testJWTSecret
 	cfg.Auth.TokenTTLDur = time.Hour
 	cfg.Auth.SessionMaxAgeDur = time.Hour
-	reg := wireguard.NewRegistry(d, nil) // no servers running
+	key, err := storagekey.Start(context.Background(), h.keyDB, h.keyFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(key.Close)
+	reg := wireguard.NewRegistry(d, nil, key) // no servers running
 	sm := session.NewManager(d, reg, nil, settings)
 	// Lockout and replay state are package globals; start each test clean.
 	loginFailMu.Lock()
@@ -91,7 +164,7 @@ func newHarness(t *testing.T) *harness {
 	rateMu.Lock()
 	rateBuckets = map[string]rateBucket{}
 	rateMu.Unlock()
-	return &harness{t: t, db: d, srv: NewServer(cfg, d, sm, reg, nil)}
+	h.srv = NewServer(cfg, d, sm, reg, nil, key)
 }
 
 func (h *harness) user(name string, isAdmin bool, password string) string {
@@ -236,9 +309,7 @@ func TestN11GuardedSettings(t *testing.T) {
 	// Resubmitting the unchanged value needs no password.
 	h.expect(200, "PUT", "/api/v1/admin/settings", delegate, map[string]string{"push_auth_enabled": "true", "vpn_name": "Corp"})
 
-	var key string
-	_ = h.db.Get(&key, "SELECT `value` FROM settings WHERE `key`='push_auth_api_key'")
-	if key == "pi_live_attacker" {
+	if h.srv.pushAPIKey() != "" {
 		t.Fatal("delegate replaced the push auth API key")
 	}
 }
@@ -248,10 +319,9 @@ func TestN11GuardedSettings(t *testing.T) {
 func TestC6TOTPSetupDoesNotReplaceActiveSecret(t *testing.T) {
 	h := newHarness(t)
 	u := h.user("totpuser", false, "pw")
-	h.db.MustExec("UPDATE users SET totp_enabled=1, totp_secret='JBSWY3DPEHPK3PXP' WHERE id=?", u)
+	h.db.MustExec("UPDATE users SET totp_enabled=1, totp_secret=? WHERE id=?", h.sealTOTP(u, "JBSWY3DPEHPK3PXP"), u)
 	h.expect(409, "POST", "/api/v1/auth/totp/setup", u, nil)
-	var secret string
-	_ = h.db.Get(&secret, "SELECT totp_secret FROM users WHERE id=?", u)
+	secret := h.opened(storagekey.TOTPSecret, u, "SELECT totp_secret FROM users WHERE id=?")
 	if secret != "JBSWY3DPEHPK3PXP" {
 		t.Fatalf("active secret changed to %q", secret)
 	}
@@ -281,7 +351,7 @@ func TestC9SessionTOTPGuessingLocksAndCodesAreSingleUse(t *testing.T) {
 	h := newHarness(t)
 	const secret = "JBSWY3DPEHPK3PXP"
 	u := h.user("connector", false, "pw")
-	h.db.MustExec("UPDATE users SET totp_enabled=1, totp_secret=? WHERE id=?", secret, u)
+	h.db.MustExec("UPDATE users SET totp_enabled=1, totp_secret=? WHERE id=?", h.sealTOTP(u, secret), u)
 	srvID := uuid.New().String()
 	h.db.MustExec(`INSERT INTO wg_servers (id, name, endpoint, port, interface_name, private_key, public_key, subnet, external, is_active, created_at)
 		VALUES (?, 'test', 'vpn.example.test', 51820, 'wg9', '', 'pub', '10.250.0.0/24', 1, 1, NOW())`, srvID)
@@ -309,7 +379,7 @@ func TestC9SessionTOTPGuessingLocksAndCodesAreSingleUse(t *testing.T) {
 	h.expect(200, "POST", "/api/v1/auth/login", "", map[string]string{"username": "connector", "password": "pw", "totp_code": mustCode(t, secret)})
 
 	other := h.user("bystander", false, "pw2")
-	h.db.MustExec("UPDATE users SET totp_enabled=1, totp_secret=? WHERE id=?", secret, other)
+	h.db.MustExec("UPDATE users SET totp_enabled=1, totp_secret=? WHERE id=?", h.sealTOTP(other, secret), other)
 	h.db.MustExec("INSERT INTO user_server_access (user_id, server_id) VALUES (?, ?)", other, srvID)
 	for i := 0; i < 6; i++ {
 		h.call("POST", "/api/v1/auth/login", "", map[string]string{"username": "bystander", "password": "wrong"})
@@ -332,7 +402,7 @@ func TestTOTPDisableRefusesCodeUsedElsewhere(t *testing.T) {
 	h := newHarness(t)
 	const secret = "JBSWY3DPEHPK3PXP"
 	u := h.user("disabler", false, "pw")
-	h.db.MustExec("UPDATE users SET totp_enabled=1, totp_secret=? WHERE id=?", secret, u)
+	h.db.MustExec("UPDATE users SET totp_enabled=1, totp_secret=? WHERE id=?", h.sealTOTP(u, secret), u)
 	code := mustCode(t, secret)
 	h.expect(200, "POST", "/api/v1/auth/login", "", map[string]string{"username": "disabler", "password": "pw", "totp_code": code})
 	h.expect(401, "POST", "/api/v1/auth/totp/disable", u, map[string]string{"code": code})
@@ -354,15 +424,15 @@ func TestACodeUsedOnceIsNoGoodForSensitiveChanges(t *testing.T) {
 		{"passkey", "confirm", false}, {"confirm", "passkey", false}, {"confirm", "disable", false},
 		{"passkey", "login", false}, {"confirm", "session", false}, {"disable", "login", false},
 	} {
-		s, user := secret, uuid.New().String()
+		user := uuid.New().String()
 		code := mustCode(t, secret)
-		if !checkTOTP(user, tc.first, &s, code) {
+		if !checkTOTP(user, tc.first, secret, code) {
 			t.Fatalf("%s refused a new code", tc.first)
 		}
-		if checkTOTP(user, tc.first, &s, code) {
+		if checkTOTP(user, tc.first, secret, code) {
 			t.Errorf("%s accepted the same code twice", tc.first)
 		}
-		if got := checkTOTP(user, tc.then, &s, code); got != tc.want {
+		if got := checkTOTP(user, tc.then, secret, code); got != tc.want {
 			t.Errorf("%s after %s = %v, want %v", tc.then, tc.first, got, tc.want)
 		}
 	}
@@ -370,7 +440,7 @@ func TestACodeUsedOnceIsNoGoodForSensitiveChanges(t *testing.T) {
 	// The same through the API, where someone relays a sign-in.
 	h := newHarness(t)
 	boss := h.user("relayed", true, "pw")
-	h.db.MustExec("UPDATE users SET totp_enabled=1, totp_secret=? WHERE id=?", secret, boss)
+	h.db.MustExec("UPDATE users SET totp_enabled=1, totp_secret=? WHERE id=?", h.sealTOTP(boss, secret), boss)
 	h.passkey(boss, "Existing")
 	code := mustCode(t, secret)
 	h.expect(200, "POST", "/api/v1/auth/login", "", map[string]string{"username": "relayed", "password": "pw", "totp_code": code})
@@ -413,7 +483,7 @@ func (h *harness) device(userID string) (string, func(plain string) string, func
 		owner = userID
 	}
 	h.db.MustExec(`INSERT INTO installations (id, device_name, client_public_key, server_private_key, server_public_key, user_id, is_active)
-		VALUES (?, 'laptop', ?, ?, ?, ?, 1)`, id, clientPub, serverPriv, serverPub, owner)
+		VALUES (?, 'laptop', ?, ?, ?, ?, 1)`, id, clientPub, h.sealDevice(id, serverPriv), serverPub, owner)
 	key, err := devcrypto.DeriveSharedKey(clientPriv, serverPub)
 	if err != nil {
 		h.t.Fatal(err)
@@ -447,8 +517,11 @@ func TestProfilesWithKeysOnlyGoToOwnDevices(t *testing.T) {
 	u := h.user("roadwarrior", false, "pw")
 	stored, wg, ovpn := uuid.New().String(), uuid.New().String(), uuid.New().String()
 	h.db.MustExec("INSERT INTO user_configs (id, user_id, name, encrypted_content) VALUES (?, ?, 'home', 'sealed')", stored, u)
-	for _, p := range []struct{ id, table string }{{wg, "wireguard"}, {ovpn, "openvpn"}} {
-		blob, err := h.srv.encryptProfile(p.id, "the-"+p.table+"-key")
+	for _, p := range []struct {
+		id, table string
+		column    storagekey.Column
+	}{{wg, "wireguard", storagekey.WireGuardProfile}, {ovpn, "openvpn", storagekey.OpenVPNProfile}} {
+		blob, err := h.srv.encryptProfile(p.column, p.id, "the-"+p.table+"-key")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -805,7 +878,7 @@ func TestC8TokenIsBoundToItsDevice(t *testing.T) {
 	}
 	device := uuid.New().String()
 	h.db.MustExec(`INSERT INTO installations (id, device_name, client_public_key, server_private_key, server_public_key, is_active)
-		VALUES (?, 'phone', ?, ?, ?, 1)`, device, clientPub, serverPriv, serverPub)
+		VALUES (?, 'phone', ?, ?, ?, 1)`, device, clientPub, h.sealDevice(device, serverPriv), serverPub)
 	key, err := devcrypto.DeriveSharedKey(clientPriv, serverPub)
 	if err != nil {
 		t.Fatal(err)
@@ -892,7 +965,7 @@ func TestC5PasskeyEnrolmentNeedsPasswordAnd2FA(t *testing.T) {
 	h := newHarness(t)
 	const secret = "JBSWY3DPEHPK3PXP"
 	u := h.user("passkeyuser", false, "right-password")
-	h.db.MustExec("UPDATE users SET totp_enabled=1, totp_secret=? WHERE id=?", secret, u)
+	h.db.MustExec("UPDATE users SET totp_enabled=1, totp_secret=? WHERE id=?", h.sealTOTP(u, secret), u)
 	wa, err := auth.NewWebAuthn("vpn.example.test", "Test", "https://vpn.example.test")
 	if err != nil {
 		t.Fatal(err)
@@ -988,7 +1061,7 @@ func TestARightCodeAfterWrongOnesWorks(t *testing.T) {
 	h := newHarness(t)
 	const secret = "JBSWY3DPEHPK3PXP"
 	u := h.user("fumbler", false, "pw")
-	h.db.MustExec("UPDATE users SET totp_enabled=1, totp_secret=? WHERE id=?", secret, u)
+	h.db.MustExec("UPDATE users SET totp_enabled=1, totp_secret=? WHERE id=?", h.sealTOTP(u, secret), u)
 	login := func(code string) int {
 		got, _ := h.call("POST", "/api/v1/auth/login", "", map[string]string{"username": "fumbler", "password": "pw", "totp_code": code})
 		return got
@@ -1008,7 +1081,7 @@ func TestARightCodeAfterWrongOnesWorks(t *testing.T) {
 		t.Errorf("turning 2FA off with the right code = %d", got)
 	}
 	resetTOTPUse()
-	h.db.MustExec("UPDATE users SET totp_enabled=1, totp_secret=? WHERE id=?", secret, u)
+	h.db.MustExec("UPDATE users SET totp_enabled=1, totp_secret=? WHERE id=?", h.sealTOTP(u, secret), u)
 	if got := login(mustCode(t, secret)); got != 200 {
 		t.Errorf("sign-in with the right code = %d", got)
 	}

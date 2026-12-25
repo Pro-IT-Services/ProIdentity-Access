@@ -9,6 +9,7 @@ import (
 	"github.com/google/uuid"
 	"proidentity/internal/devcrypto"
 	"proidentity/internal/model"
+	"proidentity/internal/storagekey"
 )
 
 type registerRequest struct {
@@ -46,11 +47,16 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	}
 
 	id := uuid.New().String()
+	stored, err := s.key.Seal(storagekey.DeviceKey, id, []byte(serverPriv))
+	if err != nil {
+		jsonError(w, 500, "registration failed")
+		return
+	}
 	now := time.Now()
 	_, err = s.db.Exec(`
 		INSERT INTO installations (id, device_name, client_public_key, server_private_key, server_public_key, last_seen, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		id, req.DeviceName, req.ClientPublicKey, serverPriv, serverPub, now, now,
+		id, req.DeviceName, req.ClientPublicKey, stored, serverPub, now, now,
 	)
 	if err != nil {
 		jsonError(w, 500, "registration failed")

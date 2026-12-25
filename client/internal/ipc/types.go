@@ -1,6 +1,9 @@
 package ipc
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"errors"
+)
 
 // --- JSON-RPC 2.0 transport types ---
 
@@ -25,6 +28,14 @@ type RPCError struct {
 }
 
 func (e *RPCError) Error() string { return e.Message }
+
+// ErrNotSaved: the service couldn't write a profile to disk, so it doesn't have it.
+// The app knows it by its text, and says it in the person's language.
+var ErrNotSaved = errors.New("the profile couldn't be written to disk")
+
+// ErrNotDeleted: the service couldn't delete a profile's file, so it still has the
+// profile. The app knows it by its text too.
+var ErrNotDeleted = errors.New("the profile's file couldn't be deleted")
 
 // Event is a server-sent event pushed to connected GUI clients.
 type Event struct {
@@ -168,6 +179,7 @@ const (
 	MethodListTunnels      = "tunnel.list"
 	MethodImportTunnel     = "tunnel.import"
 	MethodImportEphemeral  = "tunnel.import_ephemeral" // import without persisting to disk
+	MethodExportTunnel     = "tunnel.export"           // params: TunnelIDParam → ImportParams, with the keys
 	MethodDeleteTunnel     = "tunnel.delete"
 	MethodConnectTunnel    = "tunnel.connect"
 	MethodDisconnect       = "tunnel.disconnect"

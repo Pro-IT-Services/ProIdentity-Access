@@ -101,7 +101,7 @@ func TestAnAdminResetRemovesThePersonsPasskeys(t *testing.T) {
 	h := newHarness(t)
 	boss := h.user("boss", true, "boss-password")
 	user := h.user("holder", false, "pw")
-	h.db.MustExec("UPDATE users SET totp_enabled=1, totp_secret=? WHERE id=?", confirmSecret, user)
+	h.db.MustExec("UPDATE users SET totp_enabled=1, totp_secret=? WHERE id=?", h.sealTOTP(user, confirmSecret), user)
 	left := func(id string) int { return h.count("SELECT COUNT(*) FROM passkeys WHERE user_id=?", id) }
 
 	for _, body := range []map[string]any{

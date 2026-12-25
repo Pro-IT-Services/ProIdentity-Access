@@ -102,11 +102,20 @@ func (a *App) setServerUp() {
 // never signs anyone out.
 func (a *App) checkServer(ctx context.Context, mc *managed.Client, fails *int) (time.Duration, bool) {
 	refreshed, err := mc.CheckAuth()
-	if ctx.Err() != nil {
+	a.mMu.Lock()
+	current := ctx.Err() == nil && a.mClient == mc
+	if current && refreshed != "" {
+		a.mSettings.Token = refreshed
+		if err := a.mSettings.Save(); err != nil {
+			log.Printf("poll: persist refreshed token: %v", err)
+		}
+	}
+	a.mMu.Unlock()
+	if !current { // an answer about an earlier sign-in, maybe on another server
 		return 0, true
 	}
 	if err != nil {
-		if handled := a.handleManagedAuthError(err); handled != nil {
+		if handled := a.handleManagedAuthError(mc, err); handled != nil {
 			return 0, true
 		}
 		var unavailable *managed.UnavailableError
@@ -128,16 +137,6 @@ func (a *App) checkServer(ctx context.Context, mc *managed.Client, fails *int) (
 	*fails = 0
 	a.setServerUp()
 
-	if refreshed != "" {
-		a.mMu.Lock()
-		a.mSettings.Token = refreshed
-		err := a.mSettings.Save()
-		a.mMu.Unlock()
-		if err != nil {
-			log.Printf("poll: persist refreshed token: %v", err)
-		}
-	}
-
 	// While the account must be set up, everything but the setup calls is
 	// refused; the wizard is open, so don't keep asking.
 	a.mMu.Lock()
@@ -148,7 +147,7 @@ func (a *App) checkServer(ctx context.Context, mc *managed.Client, fails *int) (
 	}
 
 	if err := a.syncServerConfigs(mc); err != nil {
-		if handled := a.handleManagedAuthError(err); handled != nil {
+		if handled := a.handleManagedAuthError(mc, err); handled != nil {
 			return 0, true
 		}
 		log.Printf("poll: sync error: %v", err)

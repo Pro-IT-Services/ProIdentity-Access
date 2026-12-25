@@ -48,7 +48,7 @@ func newAlertSetup(t *testing.T) *alertSetup {
 	a := &alertSetup{h: h, cloud: cloud}
 	a.boss = h.user("boss", true, "boss-password")
 	for k, v := range map[string]string{"notifications_enabled": "true", "push_auth_api_key": "pi_live_alerts"} {
-		h.db.MustExec("INSERT INTO settings (`key`,`value`) VALUES (?, ?) ON DUPLICATE KEY UPDATE `value`=VALUES(`value`)", k, v)
+		h.db.MustExec("INSERT INTO settings (`key`,`value`) VALUES (?, ?) ON DUPLICATE KEY UPDATE `value`=VALUES(`value`)", k, h.sealSetting(k, v))
 	}
 	h.db.MustExec("INSERT INTO notification_recipients (user_id, created_at) VALUES (?, NOW())", a.boss)
 	h.srv.notify.Pace = 0

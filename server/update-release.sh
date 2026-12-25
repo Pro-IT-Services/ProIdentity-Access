@@ -77,6 +77,21 @@ config_value() {
   ' "$config_dir/config.yaml" 2>/dev/null | tr -d "\"'\r"
 }
 
+# Where the server keeps its storage key, found the way the server finds it.
+storage_key_file() {
+  file="$(env_value PROIDENTITY_STORAGE_KEY_FILE)"
+  if [ -z "$file" ]; then
+    file="$(sed -n 's/^[[:space:]]*storage_key_file:[[:space:]]*//p' "$config_dir/config.yaml" 2>/dev/null |
+      head -n 1 | sed 's/[[:space:]]#.*//' | tr -d "\"' \t\r")"
+  fi
+  case "$file" in
+    "") file="$config_dir/storage.key" ;;
+    /*) ;;
+    *) file="$config_dir/$file" ;;
+  esac
+  printf '%s' "$file"
+}
+
 # Where the server answers without a sign-in, as seen from this machine.
 info_url() {
   host="$(env_value PROIDENTITY_SERVER_HOST)"
@@ -165,6 +180,14 @@ curl -fL "$base_url/$sums" -o "$tmp/$sums"
 mkdir -p "$tmp/package"
 tar -xzf "$tmp/$asset" -C "$tmp/package"
 
+# Without one so far, the new version makes it and encrypts the secrets in the
+# database, which the previous version can't read then.
+storage_key="$(storage_key_file)"
+had_storage_key="0"
+if [ -e "$storage_key" ]; then
+  had_storage_key="1"
+fi
+
 backup_dir="$install_dir/backups/pre-update-$(date -u +%Y%m%d%H%M%S)"
 mkdir -p "$backup_dir"
 if [ -f "$install_dir/bin/proidentity" ]; then
@@ -219,6 +242,18 @@ if [ "$was_active" = "1" ]; then
     echo "When the cause is fixed, run this script again to finish the update." >&2
     echo "The previous program and migrations are in $backup_dir. To go back to them," >&2
     echo "also restore the database backup you made before the update." >&2
+    if [ "$had_storage_key" = "0" ] && [ -e "$storage_key" ]; then
+      echo "After that the next update only starts when you run this once, with its version:" >&2
+      echo "  $install_dir/bin/proidentity storage-key encrypt $config_dir/config.yaml" >&2
+      echo "or when you have moved $storage_key to another folder." >&2
+      echo "Move it only if no encrypted database or backup needs it any more." >&2
+    fi
+    if [ "$had_storage_key" = "0" ]; then
+      echo "" >&2
+      echo "Instead of restoring the backup, you can keep the database. Then, before you" >&2
+      echo "go back, stop the service and run:" >&2
+      echo "  $install_dir/bin/proidentity storage-key decrypt $config_dir/config.yaml" >&2
+    fi
     exit 1
   fi
 fi
@@ -232,3 +267,16 @@ if [ "$was_active" != "1" ]; then
   echo "The service was not running and was not started: systemctl start $service_name"
 fi
 echo "Backup: $backup_dir"
+if [ "$had_storage_key" = "0" ]; then
+  echo ""
+  echo "New: the server encrypts the secrets in the database, with a key that its"
+  echo "first start makes:"
+  echo "  $storage_key"
+  echo "Copy this file to a safe place, apart from the database backups: without it,"
+  echo "everyone has to set up 2FA and devices again."
+  echo "Before going back to version $local_version, stop the service and run:"
+  echo "  $install_dir/bin/proidentity storage-key decrypt $config_dir/config.yaml"
+else
+  echo "The storage key $storage_key is not in this backup. Keep a copy of it"
+  echo "in a safe place, apart from the database backups."
+fi

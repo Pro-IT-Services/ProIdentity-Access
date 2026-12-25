@@ -9,12 +9,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"syscall"
 	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 
+	"wg-client/internal/daemon/platform"
 	"wg-client/internal/ipc"
 )
 
@@ -27,10 +27,8 @@ func prepareUpdateDir(dir string) error {
 }
 
 const (
-	createBreakawayFromJob = 0x01000000
-	detachedProcess        = 0x00000008
-	msiSuccessReboot       = 3010
-	msiSuccessRebootInit   = 1641
+	msiSuccessReboot     = 3010
+	msiSuccessRebootInit = 1641
 )
 
 // runInstaller starts a silent per-machine MSI upgrade. msiexec runs detached
@@ -40,24 +38,8 @@ const (
 func runInstaller(pkg *heldPackage, version, dir string, principals []ipc.Principal, onFail func(error)) error {
 	writeRelaunchMarker(dir, version, principals)
 
-	sysRoot := os.Getenv("SystemRoot")
-	if sysRoot == "" {
-		sysRoot = `C:\Windows`
-	}
-	msiexec := filepath.Join(sysRoot, "System32", "msiexec.exe")
 	logPath := filepath.Join(dir, "install-"+version+".log")
-	args := []string{"/i", pkg.path, "/qn", "/norestart", "/l*v", logPath}
-
-	start := func(flags uint32) (*exec.Cmd, error) {
-		cmd := exec.Command(msiexec, args...)
-		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: flags}
-		return cmd, cmd.Start()
-	}
-	cmd, err := start(detachedProcess | syscall.CREATE_NEW_PROCESS_GROUP | createBreakawayFromJob)
-	if err != nil {
-		// Not in a job that allows breakaway; start without it.
-		cmd, err = start(detachedProcess | syscall.CREATE_NEW_PROCESS_GROUP)
-	}
+	cmd, err := platform.StartInstaller("/i", pkg.path, "/qn", "/norestart", "/l*v", logPath)
 	if err != nil {
 		os.Remove(filepath.Join(dir, relaunchMarker))
 		return fmt.Errorf("start installer: %w", err)

@@ -80,7 +80,7 @@ func TestBoundTokenWithoutDeviceKeyCantDoAdminOrPasskeyChanges(t *testing.T) {
 	}
 	device := uuid.New().String()
 	h.db.MustExec(`INSERT INTO installations (id, device_name, client_public_key, server_private_key, server_public_key, user_id, is_active)
-		VALUES (?, 'phone', ?, ?, ?, ?, 1)`, device, clientPub, serverPriv, serverPub, admin)
+		VALUES (?, 'phone', ?, ?, ?, ?, 1)`, device, clientPub, h.sealDevice(device, serverPriv), serverPub, admin)
 	bound := h.issue(admin, auth.TokenBinding{DeviceID: device})
 	header := map[string]string{"X-Device-ID": device}
 

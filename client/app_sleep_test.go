@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -104,11 +105,14 @@ func sleepApp(t *testing.T, sinceOK time.Duration) (*App, *fakeTunnels) {
 		mUserConfigTunnels: map[string]string{},
 		mWGP:               map[string]*wgpSession{},
 		mConnecting:        map[string]bool{},
+		mStarted:           map[string]*managed.Client{},
 		pollKick:           make(chan struct{}, 1),
 		localNetKick:       make(chan struct{}, 1),
 		localNet:           &localnet.Checker{},
 		tun:                f.access(),
 	}
+	// Never the service of this computer: signing out would end its OpenVPN connections.
+	a.client.Dial = func() (net.Conn, error) { return nil, errors.New("no service") }
 	return a, f
 }
 
@@ -127,6 +131,13 @@ func looks(a *App, n int, woke bool, before func(i int)) {
 		a.lookAfterTunnels(now.Add(time.Duration(i)*sleepTick), gap, woke && i == 0)
 	}
 	time.Sleep(50 * time.Millisecond) // tunnels are taken down in the background
+}
+
+func endSignIn(a *App) {
+	a.mMu.Lock()
+	finish := a.endSignInLocked(false)
+	a.mMu.Unlock()
+	finish()
 }
 
 func (a *App) hasSession(serverID string) bool {
@@ -307,7 +318,7 @@ func TestWakeSignOutDuringCheck(t *testing.T) {
 	// a new connection to the same server.
 	f.onStats = func() {
 		f.onStats = nil
-		a.disconnectAll()
+		endSignIn(a)
 		a.mMu.Lock()
 		a.mSessions["srv"] = &activeSession{sessionID: "s2", tunnelID: "t2", limit: sessionLimit(0), lastOK: wallNow()}
 		a.mMu.Unlock()
@@ -658,7 +669,6 @@ func TestSingleNotFoundIsAskedAgain(t *testing.T) {
 func TestKeepaliveAnswerAfterSignOut(t *testing.T) {
 	shortKeepalives(t, 10*time.Millisecond, 10*time.Millisecond)
 	a, _ := sleepApp(t, time.Hour)
-	a.mSettings.Token = "new sign-in"
 	asked, answer := make(chan struct{}), make(chan struct{})
 	var once sync.Once
 	_, done := keepalives(t, a, func(w http.ResponseWriter, r *http.Request) {
@@ -670,7 +680,8 @@ func TestKeepaliveAnswerAfterSignOut(t *testing.T) {
 		http.Error(w, `{"error":"invalid token"}`, http.StatusUnauthorized)
 	})
 	<-asked
-	a.disconnectAll()
+	endSignIn(a)
+	a.mSettings.Token = "new sign-in"
 	close(answer)
 	<-done
 	if a.mSettings.Token != "new sign-in" {

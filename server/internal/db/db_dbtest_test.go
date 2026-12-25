@@ -3,9 +3,14 @@
 package db
 
 import (
+	"context"
+	"database/sql/driver"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/jmoiron/sqlx"
 )
@@ -136,6 +141,7 @@ func checkMigrated(t *testing.T, d *sqlx.DB, want string) {
 	for _, c := range [][2]string{
 		{"users", "id"}, {"notification_recipients", "user_id"}, {"notification_outbox", "id"}, {"user_signin_ips", "user_id"},
 		{"dashboards", "id"}, {"dashboard_users", "user_id"}, {"dashboard_items", "id"}, {"server_local_network", "server_id"},
+		{"users", "totp_secret"}, {"users", "totp_pending_secret"},
 	} {
 		if got := idCollation(t, d, c[0], c[1]); got != want {
 			t.Errorf("%s.%s is %s, want %s", c[0], c[1], got, want)
@@ -241,4 +247,146 @@ func TestAStartThatFailedIn024CanBeRepeated(t *testing.T) {
 		t.Fatalf("table left behind is %s", got)
 	}
 	checkMigrated(t, d, oldDefault)
+}
+
+// oneMigration is a folder with a migration that shows how often it ran.
+func oneMigration(t *testing.T, script string) (dir string) {
+	t.Helper()
+	dir = t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "001_once.sql"), []byte(script), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+const countRuns = "CREATE TABLE IF NOT EXISTS ran (n INT); DO SLEEP(1); INSERT INTO ran VALUES (1);"
+
+func ran(t *testing.T, d *sqlx.DB) (n int) {
+	t.Helper()
+	if err := d.Get(&n, "SELECT COUNT(*) FROM ran"); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+// A start that can't read which migrations are applied must not apply one again:
+// what is there meanwhile could be changed or gone after it.
+func TestAMigrationIsntAppliedOnAGuess(t *testing.T) {
+	d := connect(t, emptyDatabase(t))
+	dir := oneMigration(t, countRuns)
+	if err := MigrateDir(d, dir); err != nil {
+		t.Fatal(err)
+	}
+	// Every read of the table fails, and nothing else.
+	d.MustExec("RENAME TABLE schema_migrations TO applied")
+	d.MustExec("CREATE VIEW schema_migrations AS SELECT * FROM applied WHERE filename=(SELECT '1' UNION SELECT '2')")
+	err := MigrateDir(d, dir)
+	d.MustExec("DROP VIEW schema_migrations")
+	if err == nil || !strings.Contains(err.Error(), "read schema_migrations") {
+		t.Errorf("start: %v", err)
+	}
+	if n := ran(t, d); n != 1 {
+		t.Errorf("the migration ran %d times", n)
+	}
+}
+
+// A start whose migration isn't noted must not go on: the next one applies it
+// again, and by then the database would be in use.
+func TestAMigrationThatIsntNotedStopsTheStart(t *testing.T) {
+	d := connect(t, emptyDatabase(t))
+	if err := MigrateDir(d, t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	d.MustExec("CREATE TRIGGER fail_here BEFORE INSERT ON schema_migrations FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='no room'")
+	dir := oneMigration(t, countRuns)
+	if err := MigrateDir(d, dir); err == nil || !strings.Contains(err.Error(), "001_once.sql") || !strings.Contains(err.Error(), "no room") {
+		t.Errorf("start: %v", err)
+	}
+	d.MustExec("DROP TRIGGER fail_here")
+	for range 2 {
+		if err := MigrateDir(d, dir); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := ran(t, d); n != 2 {
+		t.Errorf("the migration ran %d times, want once more and then never again", n)
+	}
+}
+
+func waitAtMost(t *testing.T, limit time.Duration) {
+	old := lockWait
+	lockWait = limit
+	t.Cleanup(func() { lockWait = old })
+}
+
+// Two servers that start at once: the second one waits, and finds it done.
+func TestServersMigrateOneAfterTheOther(t *testing.T) {
+	dsn := emptyDatabase(t)
+	dir := oneMigration(t, countRuns)
+	waitAtMost(t, 20*time.Second) // less than idleLimit: the lock has to be given back
+	errs := make([]error, 3)
+	var wg sync.WaitGroup
+	for i := range errs {
+		d := connect(t, dsn)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs[i] = MigrateDir(d, dir)
+		}()
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Errorf("server %d: %v", i, err)
+		}
+	}
+	if n := ran(t, connect(t, dsn)); n != 1 {
+		t.Errorf("the migration ran %d times", n)
+	}
+}
+
+// A start waits for another server that is migrating, but not forever, and not for
+// one that is gone.
+func TestAStartWaitsForTheMigrationsOfAnotherServer(t *testing.T) {
+	dsn := emptyDatabase(t)
+	dir := oneMigration(t, countRuns)
+	other, d := connect(t, dsn), connect(t, dsn)
+	ctx := context.Background()
+	lock := func() *sqlx.Conn {
+		t.Helper()
+		conn, err := other.Connx(ctx)
+		if err == nil {
+			err = lockMigrations(ctx, conn)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		return conn
+	}
+
+	working := lock()
+	waitAtMost(t, time.Second)
+	if err := MigrateDir(d, dir); err == nil || !strings.Contains(err.Error(), "another server is still migrating") {
+		t.Errorf("start while another server migrates: %v", err)
+	}
+	var tables []string
+	if err := d.Select(&tables, "SHOW TABLES"); err != nil || len(tables) > 0 {
+		t.Errorf("it changed the database meanwhile: %v %v", tables, err)
+	}
+
+	// The other server crashes: its connection ends without a word about the lock.
+	waitAtMost(t, 20*time.Second)
+	_ = working.Raw(func(any) error { return driver.ErrBadConn })
+	if err := MigrateDir(d, dir); err != nil {
+		t.Errorf("start after a crash: %v", err)
+	}
+
+	// Its machine loses its power: the connection stays, and nothing comes from it.
+	old := idleLimit
+	idleLimit = 2
+	defer func() { idleLimit = old }()
+	defer lock().Close()
+	if err := MigrateDir(d, dir); err != nil {
+		t.Errorf("start after a power failure: %v", err)
+	}
 }

@@ -17,6 +17,9 @@ func TestWithPersistentKeepalive(t *testing.T) {
 	if !strings.Contains(out, "PersistentKeepalive = 10") {
 		t.Fatalf("existing keepalive changed:\n%s", out)
 	}
+	if got := withPersistentKeepalive("[Peer] # office\nEndpoint = h:51820\n"); !strings.Contains(got, "Keepalive") {
+		t.Fatalf("no keepalive after a header with a comment:\n%s", got)
+	}
 	if got := withPersistentKeepalive("[Interface]\nAddress = 10.0.0.2/32\n"); strings.Contains(got, "Keepalive") {
 		t.Fatalf("added keepalive outside [Peer]:\n%s", got)
 	}

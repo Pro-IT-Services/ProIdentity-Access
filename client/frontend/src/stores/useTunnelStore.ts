@@ -2,6 +2,8 @@ import { create } from 'zustand'
 import type { TunnelInfo, StatsInfo } from '../types'
 import * as api from '../wailsbridge'
 import { errorText } from '../lib/errorText'
+import { newestAnswer } from '../lib/newestAnswer'
+import { withProfile } from '../lib/sharedProfiles'
 import { t as tr } from '../i18n'
 
 interface TunnelStore {
@@ -15,7 +17,9 @@ interface TunnelStore {
   // Actions
   setSelected: (id: string | null) => void
   refresh: () => Promise<void>
-  import: (name: string, content: string) => Promise<void>
+  /** Returns the new profile's ID. */
+  import: (page: string, name: string, content: string, forAll: boolean) => Promise<string>
+  share: (page: string, id: string) => Promise<void>
   delete: (id: string) => Promise<void>
   connect: (id: string) => Promise<void>
   disconnect: (id: string) => Promise<void>
@@ -23,6 +27,8 @@ interface TunnelStore {
   updateTunnel: (info: TunnelInfo) => void
   clearError: () => void
 }
+
+const list = newestAnswer()
 
 export const useTunnelStore = create<TunnelStore>((set, get) => ({
   tunnels: [],
@@ -36,11 +42,13 @@ export const useTunnelStore = create<TunnelStore>((set, get) => ({
 
   refresh: async () => {
     set({ loading: true, error: null })
+    const question = list.ask()
     try {
       const [online, tunnels] = await Promise.all([
         api.isDaemonRunning().catch(() => false),
         api.listTunnels().catch(() => []),
       ])
+      if (!list.take(question)) { set({ loading: false }); return }
       set({ daemonOnline: online, tunnels, loading: false })
 
       // Auto-select first tunnel if nothing is selected
@@ -53,15 +61,17 @@ export const useTunnelStore = create<TunnelStore>((set, get) => ({
     }
   },
 
-  import: async (name, content) => {
+  import: async (page, name, content, forAll) => {
     set({ error: null })
     try {
-      const t = await api.importTunnel(name, content)
+      const t = await api.importTunnel(page, name, content, forAll)
       if (!t || !t.id) throw new Error(tr('import.emptyResponse'))
+      list.changed()
       set(s => ({
-        tunnels: [...s.tunnels, t],
+        tunnels: withProfile(s.tunnels, t),
         selectedId: t.id,
       }))
+      return t.id
     } catch (e: unknown) {
       const msg = errorText(e)
       set({ error: msg })
@@ -69,10 +79,20 @@ export const useTunnelStore = create<TunnelStore>((set, get) => ({
     }
   },
 
+  share: async (page, id) => {
+    const t = await api.shareTunnel(page, id)
+    list.changed()
+    set(s => ({
+      tunnels: withProfile(s.tunnels.filter(x => x.id !== id), t),
+      selectedId: s.selectedId === id ? t.id : s.selectedId,
+    }))
+  },
+
   delete: async (id) => {
     set({ error: null })
     try {
       await api.deleteTunnel(id)
+      list.changed()
       set(s => {
         const tunnels = s.tunnels.filter(t => t.id !== id)
         const selectedId = s.selectedId === id

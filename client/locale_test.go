@@ -1,6 +1,11 @@
 package main
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
 
 func TestLangFromLANGID(t *testing.T) {
 	cases := map[uint16]string{
@@ -100,6 +105,16 @@ func TestTrIn(t *testing.T) {
 			if m[lang] == "" {
 				t.Errorf("goStrings[%q] missing %s translation", k, lang)
 			}
+		}
+	}
+}
+
+// The window says it in most cases, the Go side when there is more to say.
+func TestSessionExpiredIsSaidInTheSameWords(t *testing.T) {
+	for _, lang := range []string{langEN, langSK, langCS, langPL, langHU, langDE, langIT, langES} {
+		src, err := os.ReadFile(filepath.Join("frontend", "src", "i18n", lang+".ts"))
+		if want := "'app.sessionExpired': '" + trIn(lang, "err.sessionExpired") + "',"; err != nil || !strings.Contains(string(src), want) {
+			t.Errorf("%s.ts doesn't have %s (%v)", lang, want, err)
 		}
 	}
 }

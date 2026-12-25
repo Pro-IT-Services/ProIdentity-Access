@@ -11,6 +11,7 @@ import (
 
 	"proidentity/internal/audit"
 	ovpn "proidentity/internal/openvpn"
+	"proidentity/internal/storagekey"
 )
 
 // decodeOVPNConfig accepts the uploaded config as base64 (binary-safe from a
@@ -129,7 +130,7 @@ func (s *Server) handleAdminCreateOpenVPNProfile(w http.ResponseWriter, r *http.
 	}
 
 	id := newUUID()
-	blob, err := s.encryptProfile(id, raw)
+	blob, err := s.encryptProfile(storagekey.OpenVPNProfile, id, raw)
 	if err != nil {
 		jsonError(w, http.StatusInternalServerError, "profile encrypt failed")
 		return
@@ -196,7 +197,7 @@ func (s *Server) handleAdminUpdateOpenVPNProfile(w http.ResponseWriter, r *http.
 			devType = normalizeDevType(req.DevType)
 		}
 		authUserPass := meta.AuthUserPass
-		blob, err := s.encryptProfile(id, raw)
+		blob, err := s.encryptProfile(storagekey.OpenVPNProfile, id, raw)
 		if err != nil {
 			jsonError(w, http.StatusInternalServerError, "profile encrypt failed")
 			return
@@ -244,21 +245,21 @@ func (s *Server) handleAdminReadOpenVPNConfig(w http.ResponseWriter, r *http.Req
 		jsonError(w, http.StatusNotFound, "profile not found")
 		return
 	}
-	s.writeProfileConfigForEditing(w, r, "openvpn.config.read", "openvpn_profile", id, row.Name, row.Blob)
+	s.writeProfileConfigForEditing(w, r, "openvpn.config.read", "openvpn_profile", id, row.Name, storagekey.OpenVPNProfile, row.Blob)
 }
 
 // writeProfileConfigForEditing decrypts a stored profile, tags the request in
 // the audit log and returns the text. A file that isn't valid UTF-8 is refused:
 // JSON would silently replace the bad bytes, and saving the edit would then
 // corrupt the file.
-func (s *Server) writeProfileConfigForEditing(w http.ResponseWriter, r *http.Request, action, targetType, id, name string, blob []byte) {
+func (s *Server) writeProfileConfigForEditing(w http.ResponseWriter, r *http.Request, action, targetType, id, name string, column storagekey.Column, blob []byte) {
 	audit.Annotate(r, func(p *audit.PerRequest) {
 		p.Action = action
 		p.TargetType = targetType
 		p.TargetID = id
 		p.TargetLabel = name
 	})
-	config, err := s.decryptProfile(id, blob)
+	config, err := s.decryptProfile(column, id, blob)
 	if err != nil {
 		jsonError(w, http.StatusInternalServerError, "profile decrypt failed")
 		return

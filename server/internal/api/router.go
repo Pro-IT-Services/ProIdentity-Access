@@ -1,7 +1,9 @@
 package api
 
 import (
+	"database/sql"
 	"embed"
+	"errors"
 	"io/fs"
 	"log"
 	"net/http"
@@ -22,6 +24,7 @@ import (
 	"proidentity/internal/notify"
 	"proidentity/internal/requestip"
 	"proidentity/internal/session"
+	"proidentity/internal/storagekey"
 	"proidentity/internal/wireguard"
 )
 
@@ -37,11 +40,13 @@ type Server struct {
 	registry *wireguard.Registry
 	wa       *webauthn.WebAuthn
 	audit    *audit.Recorder
-	router   *chi.Mux
+	// key encrypts the secrets in the database.
+	key    *storagekey.Key
+	router *chi.Mux
 }
 
-func NewServer(cfg *config.Config, db *sqlx.DB, sessions *session.Manager, registry *wireguard.Registry, wa *webauthn.WebAuthn) *Server {
-	s := &Server{cfg: cfg, db: db, sessions: sessions, registry: registry, wa: wa, audit: audit.New(db)}
+func NewServer(cfg *config.Config, db *sqlx.DB, sessions *session.Manager, registry *wireguard.Registry, wa *webauthn.WebAuthn, key *storagekey.Key) *Server {
+	s := &Server{cfg: cfg, db: db, sessions: sessions, registry: registry, wa: wa, audit: audit.New(db), key: key}
 	if db != nil {
 		s.notify = notify.New(db, s.setting, func() notify.Sender {
 			// A nil *Client must not become a non-nil Sender.
@@ -341,7 +346,7 @@ func (s *Server) buildRouter() *chi.Mux {
 
 			// System settings
 			r.With(RequirePerm(auth.PermSystemSettings)).Group(func(r chi.Router) {
-				sth := &admin.SettingsHandler{DB: s.db, Notify: s.notify, Confirm: s.confirmAdmin, PushTurnedOn: func() { s.syncPushUsers() }}
+				sth := &admin.SettingsHandler{DB: s.db, Key: s.key, Notify: s.notify, Confirm: s.confirmAdmin, PushTurnedOn: func() { s.syncPushUsers() }}
 				r.With(RequireAdmin).Get("/admin/push-sync", s.handlePushSyncStatus)
 				// Contacts ProIdentity for many people: full admins only, like the push settings.
 				r.With(RequireAdmin, rateLimit(5, time.Minute)).Post("/admin/push-sync", s.handlePushSync)
@@ -430,11 +435,27 @@ func (s *Server) personalImportAllowed() bool {
 	return s.setting("allow_personal_import") != "false"
 }
 
-// setting reads a value from the settings table.
+// setting reads a value from the settings table. For the ones that are secrets,
+// see secretSetting.
 func (s *Server) setting(key string) string {
 	var val string
 	s.db.Get(&val, "SELECT `value` FROM settings WHERE `key`=?", key)
 	return val
+}
+
+// secretSetting reads a setting that is stored encrypted, "" when it isn't set. A
+// value that can't be opened is an error and never "not set".
+func (s *Server) secretSetting(name string) (string, error) {
+	var stored string
+	err := s.db.Get(&stored, "SELECT `value` FROM settings WHERE `key`=?", name)
+	if errors.Is(err, sql.ErrNoRows) || err == nil && stored == "" {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	plain, err := s.key.Open(storagekey.Setting, name, stored)
+	return string(plain), err
 }
 
 func (s *Server) corsMiddleware(next http.Handler) http.Handler {

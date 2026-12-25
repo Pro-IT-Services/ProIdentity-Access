@@ -5,6 +5,7 @@ webui/dist
 internal/api/ui/dist
 # Local settings, secrets and backups must not get into an image or its cache.
 /config.yaml
+/storage.key*
 **/.env
 docker/backups
 backups

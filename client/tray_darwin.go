@@ -349,7 +349,7 @@ func buildTrayMenu() {
 						if t.Status == ipc.StatusConnected {
 							trayApp.client.DisconnectTunnel(t.ID)
 						} else {
-							trayApp.client.ConnectTunnel(t.ID)
+							trayApp.ConnectTunnel(t.ID) // not one that is being shared
 						}
 					}
 				}

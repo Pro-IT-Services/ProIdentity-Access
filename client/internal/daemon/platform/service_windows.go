@@ -28,7 +28,7 @@ func DaemonMain(run func() error, stop func()) error {
 	}
 
 	if isService {
-		return svc.Run(ServiceName, &handler{run: run, stop: stop, running: restartOnError})
+		return svc.Run(ServiceName, &handler{run: run, stop: stop, running: restartOnError, uninstall: uninstall})
 	}
 
 	// Console mode — run directly
@@ -38,9 +38,10 @@ func DaemonMain(run func() error, stop func()) error {
 
 // handler implements svc.Handler.
 type handler struct {
-	run     func() error
-	stop    func()
-	running func() // once the service has reported that it runs
+	run       func() error
+	stop      func()
+	running   func() // once the service has reported that it runs
+	uninstall func() // the app, if the service was started for that
 }
 
 // restartOnError has Windows restart the service also when it stops with an
@@ -87,6 +88,9 @@ func (h *handler) Execute(args []string, r <-chan svc.ChangeRequest, s chan<- sv
 	s <- svc.Status{State: svc.Running, Accepts: cmdsAccepted}
 	if h.running != nil {
 		go h.running()
+	}
+	if toUninstall(args) {
+		go h.uninstall()
 	}
 
 	for {

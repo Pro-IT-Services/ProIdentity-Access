@@ -41,6 +41,10 @@ COPY docker/config.docker.yaml /app/config.yaml
 COPY docker/entrypoint.sh /usr/local/bin/proidentity-entrypoint
 RUN chmod 0755 /usr/local/bin/proidentity-entrypoint /app/proidentity
 
+# Next to the config file it would be lost with the container. This folder isn't
+# made here: without a volume for it, the server doesn't start.
+ENV PROIDENTITY_STORAGE_KEY_FILE=/var/lib/proidentity/storage.key
+
 EXPOSE 8080/tcp
 EXPOSE 51820-51840/udp
 

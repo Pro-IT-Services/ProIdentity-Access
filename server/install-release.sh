@@ -202,9 +202,16 @@ Before starting the service:
   1. Edit $config_dir/config.yaml and set the database DSN.
   2. Create the MariaDB database and user.
   3. Configure your reverse proxy to http://127.0.0.1:8080.
+  4. Only if you move an existing server here: put its storage key in
+     $config_dir/storage.key (owner root, mode 0600). Its database can't be
+     used without it.
 
 Start when ready:
   systemctl start $service_name
   systemctl status $service_name --no-pager
+
+The first start makes $config_dir/storage.key. It encrypts the secrets in the
+database. Copy this file to a safe place, apart from the database backups:
+without it, everyone has to set up 2FA and devices again.
 
 EOF

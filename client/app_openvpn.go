@@ -4,9 +4,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/google/uuid"
@@ -125,6 +127,8 @@ func (a *App) ManagedListOpenVPNProfiles() ([]OpenVPNProfileView, error) {
 		profs, err := mc.ListOpenVPNProfiles()
 		a.mMu.Lock()
 		switch {
+		case a.mClient != mc:
+			profs = nil // of an earlier sign-in
 		case err == nil:
 			a.mLastOVPN = profs
 		case managed.IsUnavailable(err):
@@ -132,7 +136,7 @@ func (a *App) ManagedListOpenVPNProfiles() ([]OpenVPNProfileView, error) {
 		}
 		a.mMu.Unlock()
 		if err != nil && !managed.IsUnavailable(err) {
-			_ = a.handleManagedAuthError(err) // fall through to local profiles
+			_ = a.handleManagedAuthError(mc, err) // fall through to local profiles
 		}
 		for _, p := range profs {
 			views = append(views, OpenVPNProfileView{
@@ -165,12 +169,36 @@ func (a *App) ManagedListOpenVPNSessions() ([]ipc.OpenVPNStatus, error) {
 	return a.client.ListOpenVPN()
 }
 
+// assignedOVPN starts the ID of the connection of an assigned OpenVPN profile in the
+// service. The ones a person imported start with "local:".
+const assignedOVPN = "assigned:"
+
+// endAssignedOpenVPN ends the connections of assigned OpenVPN profiles that came with
+// an earlier sign-in. The service is asked for them, because it goes on with them while
+// the app is restarted. The person's own imported ones stay.
+func (a *App) endAssignedOpenVPN() {
+	sessions, err := a.ManagedListOpenVPNSessions()
+	if err != nil {
+		log.Printf("list assigned OpenVPN connections to end them: %v", err)
+		return
+	}
+	for _, s := range sessions {
+		if !strings.HasPrefix(s.ID, assignedOVPN) || a.ofThisSignIn(s.ID) {
+			continue
+		}
+		if err := a.client.DisconnectOpenVPN(s.ID); err != nil {
+			log.Printf("end assigned OpenVPN connection %s: %v", s.ID, err)
+		}
+	}
+}
+
 // ManagedConnectOpenVPN connects an OpenVPN profile. password and
 // keyPassphrase may be empty when saved ones should be used; totp is appended
 // to the password for profiles flagged requires_totp.
 func (a *App) ManagedConnectOpenVPN(id, source, username, password, totp, customIP, keyPassphrase string, remember bool) (*ipc.OpenVPNStatus, error) {
 	var cfg, name, devType string
 	var requiresTOTP bool
+	var mc *managed.Client // the sign-in an assigned profile comes with
 
 	switch source {
 	case "local":
@@ -185,7 +213,7 @@ func (a *App) ManagedConnectOpenVPN(id, source, username, password, totp, custom
 		cfg, name, devType, requiresTOTP = string(data), lp.Name, lp.DevType, lp.RequiresTOTP
 	default: // "assigned"
 		a.mMu.Lock()
-		mc := a.mClient
+		mc = a.mClient
 		a.mMu.Unlock()
 		if mc == nil {
 			return nil, fmt.Errorf("not logged in")
@@ -196,10 +224,13 @@ func (a *App) ManagedConnectOpenVPN(id, source, username, password, totp, custom
 			return err
 		})
 		if err != nil {
-			if handled := a.handleManagedAuthError(err); handled != nil {
+			if handled := a.handleManagedAuthError(mc, err); handled != nil {
 				return nil, handled
 			}
 			return nil, a.serverErr(err)
+		}
+		if !a.signedIn(mc) {
+			return nil, errNotSignedIn
 		}
 		cfg, name, devType, requiresTOTP = pc.Config, pc.Name, pc.DevType, pc.RequiresTOTP
 		if customIP == "" {
@@ -235,6 +266,11 @@ func (a *App) ManagedConnectOpenVPN(id, source, username, password, totp, custom
 	}
 
 	if remember {
+		a.mMu.Lock()
+		if mc != nil && a.mClient != mc { // signed out meanwhile, so nothing would delete it
+			a.mMu.Unlock()
+			return nil, errNotSignedIn
+		}
 		if username != "" {
 			_ = secretstore.Put(ovpnUserKey(id), []byte(username))
 		}
@@ -244,13 +280,18 @@ func (a *App) ManagedConnectOpenVPN(id, source, username, password, totp, custom
 		if keyPassphrase != "" {
 			_ = secretstore.Put(ovpnKeyPassKey(id), []byte(keyPassphrase))
 		}
+		a.mMu.Unlock()
 	}
 
 	if err := a.ensureConnected(); err != nil {
 		return nil, err
 	}
-	return a.client.ConnectOpenVPN(ipc.OpenVPNConnectParams{
-		ID:            source + ":" + id,
+	sessionID := source + ":" + id
+	if mc != nil {
+		a.started(mc, sessionID)
+	}
+	st, err := a.client.ConnectOpenVPN(ipc.OpenVPNConnectParams{
+		ID:            sessionID,
 		Name:          name,
 		Config:        cfg,
 		DevType:       devType,
@@ -259,6 +300,13 @@ func (a *App) ManagedConnectOpenVPN(id, source, username, password, totp, custom
 		Password:      finalPassword,
 		KeyPassphrase: passphrase,
 	})
+	if mc != nil && !a.signedIn(mc) { // it ended meanwhile, maybe before the service had this one
+		if !a.ofThisSignIn(sessionID) { // the next person's has the same ID
+			_ = a.client.DisconnectOpenVPN(sessionID)
+		}
+		return nil, errNotSignedIn
+	}
+	return st, err
 }
 
 // ManagedDisconnectOpenVPN stops a running OpenVPN session by its session id
@@ -315,19 +363,40 @@ func (a *App) DeleteLocalOpenVPNProfile(id string) error {
 	if !found {
 		return errors.New(tr("err.profileNotFound"))
 	}
+	if err := a.ForgetOpenVPNPassword(id); err != nil { // without the profile nobody could any more
+		return err
+	}
 	_ = secretstore.Delete(ovpnCfgKey(id))
-	_ = secretstore.Delete(ovpnPwKey(id))
-	_ = secretstore.Delete(ovpnUserKey(id))
-	_ = secretstore.Delete(ovpnKeyPassKey(id))
 	return saveLocalOVPNIndex(out)
 }
 
 // ForgetOpenVPNPassword clears a saved password/username/key passphrase for a profile.
 func (a *App) ForgetOpenVPNPassword(id string) error {
-	_ = secretstore.Delete(ovpnPwKey(id))
-	_ = secretstore.Delete(ovpnUserKey(id))
-	_ = secretstore.Delete(ovpnKeyPassKey(id))
-	return nil
+	return errors.Join(
+		secretstore.Delete(ovpnPwKey(id)),
+		secretstore.Delete(ovpnUserKey(id)),
+		secretstore.Delete(ovpnKeyPassKey(id)),
+	)
+}
+
+// forgetAssignedPasswords deletes what was saved to connect assigned profiles. It goes
+// by what is stored, as a profile may not be on the list any more. One that the person
+// imported is told by its configuration, which is stored too: its password stays.
+func forgetAssignedPasswords() {
+	names, err := secretstore.Names()
+	failed := []error{err}
+	for _, name := range names {
+		for _, saved := range []string{ovpnPwKey(""), ovpnUserKey(""), ovpnKeyPassKey("")} {
+			id, ok := strings.CutPrefix(name, saved)
+			id, _, _ = strings.Cut(id, ".") // a part of a long one, on macOS
+			if ok && !slices.Contains(names, ovpnCfgKey(id)) {
+				failed = append(failed, secretstore.Delete(name))
+			}
+		}
+	}
+	if err := errors.Join(failed...); err != nil {
+		log.Printf("delete the passwords of assigned profiles: %v", err)
+	}
 }
 
 func findLocalProfile(id string) (localOVPNProfile, bool) {

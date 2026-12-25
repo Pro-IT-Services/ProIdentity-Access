@@ -5,11 +5,14 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/jmoiron/sqlx"
 	"proidentity/internal/api/admin"
+	"proidentity/internal/storagekey"
 )
 
 const (
@@ -20,6 +23,8 @@ const (
 	// be filled by one account.
 	maxUserConfigs      = 50
 	maxUserConfigsBytes = 5 << 20
+
+	configKeySize = 32
 )
 
 // GET /api/v1/user/config-key
@@ -40,13 +45,8 @@ func (s *Server) handleGetConfigKey(w http.ResponseWriter, r *http.Request) {
 // never because it couldn't be read, and only one of two devices asking for the
 // first time makes it.
 func (s *Server) configKey(userID string) ([]byte, error) {
-	const size = 32
-	var key []byte
-	if err := s.db.Get(&key, "SELECT config_key FROM users WHERE id=?", userID); err != nil {
-		return nil, err
-	}
-	if len(key) == size {
-		return key, nil
+	if key, err := s.storedConfigKey(s.db, userID); key != nil || err != nil {
+		return key, err
 	}
 
 	tx, err := s.db.Beginx()
@@ -54,28 +54,52 @@ func (s *Server) configKey(userID string) ([]byte, error) {
 		return nil, err
 	}
 	defer tx.Rollback()
-	key = nil
-	if err := tx.Get(&key, "SELECT config_key FROM users WHERE id=? FOR UPDATE", userID); err != nil {
+	var locked string
+	if err := tx.Get(&locked, "SELECT id FROM users WHERE id=? FOR UPDATE", userID); err != nil {
 		return nil, err
 	}
-	switch len(key) {
-	case size: // another device was faster
-		return key, nil
-	case 0:
-	default:
-		return nil, errors.New("the stored key is damaged")
+	if key, err := s.storedConfigKey(tx, userID); key != nil || err != nil { // another device was faster
+		return key, err
 	}
-	key = make([]byte, size)
+	key := make([]byte, configKeySize)
 	if _, err := rand.Read(key); err != nil {
 		return nil, err
 	}
-	if _, err := tx.Exec("UPDATE users SET config_key=? WHERE id=?", key, userID); err != nil {
+	sealed, err := s.key.Seal(storagekey.ConfigKey, userID, key)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec("INSERT INTO user_config_keys (user_id, encrypted_key) VALUES (?, ?)", userID, sealed); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 	return key, nil
+}
+
+// storedConfigKey returns nil when a person has no key yet. A readable one that an
+// older version made in users.config_key isn't used, but it isn't "no key" either:
+// profiles may be stored with it, and "storage-key encrypt" takes it over.
+func (s *Server) storedConfigKey(q sqlx.Queryer, userID string) ([]byte, error) {
+	var row struct {
+		Stored *string `db:"encrypted_key"`
+		Old    []byte  `db:"config_key"`
+	}
+	if err := sqlx.Get(q, &row, "SELECT k.encrypted_key, u.config_key FROM users u LEFT JOIN user_config_keys k ON k.user_id=u.id WHERE u.id=?", userID); err != nil {
+		return nil, err
+	}
+	if row.Stored == nil {
+		if len(row.Old) > 0 {
+			return nil, fmt.Errorf("users.config_key of %s %w", userID, storagekey.ErrReadable)
+		}
+		return nil, nil
+	}
+	key, err := s.key.Open(storagekey.ConfigKey, userID, *row.Stored)
+	if err == nil && len(key) != configKeySize {
+		err = errors.New("the stored key is damaged")
+	}
+	return key, err
 }
 
 // GET /api/v1/user/configs

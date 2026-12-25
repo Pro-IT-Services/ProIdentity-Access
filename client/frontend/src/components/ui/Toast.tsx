@@ -69,6 +69,16 @@ export function toast(message: string, type: ToastData['type'] = 'info', duratio
   _pushFn?.({ message, type, duration })
 }
 
+// A failed connect can be reported twice (the API call's error and the
+// service's status event); show each message once.
+let lastFailure = { msg: '', at: 0 }
+export function toastFailure(msg: string) {
+  const now = Date.now()
+  if (msg === lastFailure.msg && now - lastFailure.at < 5000) return
+  lastFailure = { msg, at: now }
+  toast(msg, 'warning', 10_000)
+}
+
 export function ToastContainer() {
   const [toasts, setToasts] = useState<ToastData[]>([])
 

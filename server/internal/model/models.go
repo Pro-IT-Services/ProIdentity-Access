@@ -2,6 +2,9 @@ package model
 
 import "time"
 
+// User is a row of users. TOTPSecret and TOTPPendingSecret are as stored,
+// encrypted: see package storagekey. So are the private keys below. ConfigKey is
+// for older versions only, and empty while the database is encrypted.
 type User struct {
 	ID                string  `db:"id"            json:"id"`
 	Username          string  `db:"username"      json:"username"`

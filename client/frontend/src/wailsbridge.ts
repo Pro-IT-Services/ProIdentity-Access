@@ -54,10 +54,11 @@ export async function listTunnels(): Promise<TunnelInfo[]> {
   return (result as TunnelInfo[]) ?? []
 }
 
-export async function importTunnel(name: string, configContent: string): Promise<TunnelInfo> {
+/** Imports a profile: for all of the person's devices, or only for this one. page: see keepOnlyHere. */
+export async function importTunnel(page: string, name: string, configContent: string, forAll: boolean): Promise<TunnelInfo> {
   if (!isWails()) {
     const mock: TunnelInfo = {
-      id: Math.random().toString(36).slice(2),
+      id: (forAll ? 'uconf:' : '') + Math.random().toString(36).slice(2),
       name: name || 'My Tunnel',
       status: 'disconnected',
       addresses: ['10.0.0.2/24'],
@@ -70,8 +71,29 @@ export async function importTunnel(name: string, configContent: string): Promise
     MOCK_TUNNELS.push(mock)
     return mock
   }
-  const result = await (await App()).ImportTunnel(name, configContent)
+  const app = await App()
+  const result = await (forAll ? app.ImportSharedTunnel(page, name, configContent) : app.ImportTunnel(name, configContent))
   return result as TunnelInfo
+}
+
+/**
+ * The person wants a profile only here, and it is stored here (id). Deletes the copies of
+ * it that a page (newPage) has sent to the server in vain. The error says that a copy is
+ * still there, or may be, also one of another file that was tried on the page.
+ */
+export async function keepOnlyHere(page: string, id: string): Promise<void> {
+  if (!isWails()) return
+  await (await App()).KeepOnlyHere(page, id)
+}
+
+/** Puts a profile of this device on all of the person's devices. It gets a new ID. page: see keepOnlyHere. */
+export async function shareTunnel(page: string, id: string): Promise<TunnelInfo> {
+  if (!isWails()) {
+    const t = MOCK_TUNNELS.find(t => t.id === id)!
+    t.id = 'uconf:' + id
+    return { ...t }
+  }
+  return await (await App()).ShareTunnel(page, id) as TunnelInfo
 }
 
 export async function deleteTunnel(id: string): Promise<void> {

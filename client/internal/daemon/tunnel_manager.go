@@ -109,15 +109,17 @@ func (m *TunnelManager) ImportTunnel(principal ipc.Principal, name, configConten
 		cfg.Name = "tunnel-" + cfg.ID[:8]
 	}
 
+	// First, or a profile that is gone after the next start would look imported.
+	if err := m.persistConfig(cfg); err != nil {
+		log.Printf("persist config %s: %v", cfg.ID, err)
+		return nil, ipc.ErrNotSaved
+	}
+
 	t := NewTunnel(cfg)
 
 	m.mu.Lock()
 	m.tunnels[cfg.ID] = t
 	m.mu.Unlock()
-
-	if err := m.persistConfig(cfg); err != nil {
-		log.Printf("warn: persist config %s: %v", cfg.ID, err)
-	}
 
 	info := t.Info()
 	m.emitChanged(info)
@@ -153,6 +155,20 @@ func (m *TunnelManager) ImportEphemeralTunnel(principal ipc.Principal, name, con
 	return &info, nil
 }
 
+// ExportTunnel returns a saved tunnel as it can be imported again, with its keys.
+// The app needs that to put the profile on the person's other devices. Only for
+// the user who imported it, and never for one-time tunnels: the keys of a VPN
+// session stay in the service.
+func (m *TunnelManager) ExportTunnel(principal ipc.Principal, id string) (*ipc.ImportParams, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	t, ok := m.tunnels[id]
+	if !ok || t.Ephemeral || t.Config.OwnerID != ownerForPrincipal(principal) {
+		return nil, fmt.Errorf("tunnel %s not found", id)
+	}
+	return &ipc.ImportParams{Name: t.Config.Name, ConfigContent: t.Config.Format()}, nil
+}
+
 func (m *TunnelManager) DeleteTunnel(principal ipc.Principal, id string) error {
 	ownerID := ownerForPrincipal(principal)
 	m.mu.Lock()
@@ -161,11 +177,19 @@ func (m *TunnelManager) DeleteTunnel(principal ipc.Principal, id string) error {
 		m.mu.Unlock()
 		return fmt.Errorf("tunnel %s not found", id)
 	}
+	// First, or a profile that looks deleted would be back, with its private key, after
+	// the next start. If it can't be deleted, it stays as it is.
+	if !t.Ephemeral {
+		if err := m.deletePersistedConfig(t.Config.OwnerID, id); err != nil {
+			m.mu.Unlock()
+			log.Printf("delete config %s: %v", id, err)
+			return ipc.ErrNotDeleted
+		}
+	}
 	delete(m.tunnels, id)
 	m.mu.Unlock()
 
 	_ = t.Stop()
-	_ = m.deletePersistedConfig(t.Config.OwnerID, id)
 	if t.Ephemeral {
 		t.forgetKeys()
 	}
@@ -455,13 +479,28 @@ func (m *TunnelManager) persistConfig(cfg *config.TunnelConfig) error {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return fmt.Errorf("create owner storage dir: %w", err)
 	}
+	// Under another name first: a disk that is full must not leave half a profile,
+	// or half of one that was there before.
 	path := filepath.Join(dir, cfg.ID+".json")
-	return os.WriteFile(path, toWrite, 0600)
+	err = os.WriteFile(path+".tmp", toWrite, 0600)
+	if err == nil {
+		err = os.Rename(path+".tmp", path)
+	}
+	if err != nil {
+		_ = os.Remove(path + ".tmp")
+	}
+	return err
 }
 
+// deletePersistedConfig deletes a profile's file, and the one an old version saved for
+// all users, which stays when it couldn't be moved. It is fine if there is none.
 func (m *TunnelManager) deletePersistedConfig(ownerID, id string) error {
-	path := filepath.Join(m.ownerStorageDir(ownerID), id+".json")
-	return os.Remove(path)
+	for _, dir := range []string{m.ownerStorageDir(ownerID), m.storageDir} {
+		if err := os.Remove(filepath.Join(dir, id+".json")); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	return nil
 }
 
 func (m *TunnelManager) loadPersistedConfigs(ownerID string) error {

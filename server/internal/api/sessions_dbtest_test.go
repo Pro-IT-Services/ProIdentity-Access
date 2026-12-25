@@ -139,7 +139,7 @@ func TestOnlyDevicesInUseAreMarkedAsSeen(t *testing.T) {
 	add := func(owner any) string {
 		id := uuid.New().String()
 		h.db.MustExec(`INSERT INTO installations (id, device_name, client_public_key, server_private_key, server_public_key, user_id, is_active, last_seen)
-			VALUES (?, 'phone', ?, ?, ?, ?, 1, '2020-01-01')`, id, clientPub, serverPriv, serverPub, owner)
+			VALUES (?, 'phone', ?, ?, ?, ?, 1, '2020-01-01')`, id, clientPub, h.sealDevice(id, serverPriv), serverPub, owner)
 		return id
 	}
 	seen := func(id string) bool {

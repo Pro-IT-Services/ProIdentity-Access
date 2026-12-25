@@ -2,7 +2,8 @@
 # Writes a dump of the database to docker/backups. With
 # PROIDENTITY_BACKUP_GPG_KEY set to a file with a GPG public key, it's encrypted.
 set -eu
-# The dump has the VPN keys, the 2FA secrets and the password hashes.
+# The dump has the password hashes and the names, addresses and connections of all
+# users. Its secrets are encrypted with the storage key, which isn't in it.
 umask 077
 . "$(dirname "$0")/common.sh"
 
@@ -39,7 +40,9 @@ if [ -n "$gpg_key" ]; then
   mv "$tmp/db.sql.gz.gpg" "$out"
 else
   mv "$tmp/db.sql.gz" "$out"
-  echo "WARNING: this backup is NOT encrypted. Whoever can read it has the VPN keys and 2FA secrets of all users." >&2
+  echo "WARNING: this backup is NOT encrypted. Whoever can read it has the password hashes and personal data of all users." >&2
   echo "Set PROIDENTITY_BACKUP_GPG_KEY to a file with your GPG public key, or encrypt it before it leaves this machine." >&2
 fi
+echo "This backup can't be used without the storage key. Keep a copy of that apart from it:" >&2
+echo "  docker compose cp proidentity:/var/lib/proidentity/storage.key <other place>/" >&2
 echo "$out"

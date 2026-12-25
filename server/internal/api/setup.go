@@ -11,6 +11,7 @@ import (
 	"proidentity/internal/auth"
 	"proidentity/internal/notify"
 	"proidentity/internal/pushauth"
+	"proidentity/internal/storagekey"
 )
 
 // Account setup, on servers that require 2FA.
@@ -329,7 +330,8 @@ func (s *Server) handleProIdentityConfirm(w http.ResponseWriter, r *http.Request
 	jsonOK(w, map[string]any{"ok": true, "token": token})
 }
 
-// codeOwner is what checking someone's 2FA code needs.
+// codeOwner is what checking someone's 2FA code needs. The secret is as stored:
+// encrypted.
 type codeOwner struct {
 	ID     string  `db:"id"`
 	Email  string  `db:"email"`
@@ -341,11 +343,20 @@ type codeOwner struct {
 // secret, or the one linked in their ProIdentity app. Codes are single-use here
 // (see totpPurposes), and ProIdentity refuses any code used before in its window.
 //
-// An error means that ProIdentity couldn't say whether the code is right: answer
-// with notChecked. It is never a reason to let anyone in.
+// An error means that nobody could say whether the code is right, because
+// ProIdentity didn't or the secret here can't be used: answer with notChecked. It
+// is never a reason to let anyone in.
 func (s *Server) checkCode(u codeOwner, purpose, code string) (right bool, err error) {
 	if u.Method != totpMethodProIdentity {
-		return checkTOTP(u.ID, purpose, u.Secret, code), nil
+		if u.Secret == nil || *u.Secret == "" {
+			return false, nil
+		}
+		secret, err := s.key.Open(storagekey.TOTPSecret, u.ID, *u.Secret)
+		if err != nil {
+			log.Printf("code check for user %s (%s): %v", u.ID, purpose, err)
+			return false, errSecretUnusable
+		}
+		return checkTOTP(u.ID, purpose, string(secret), code), nil
 	}
 	if pc := s.pushAuthClient(); pc != nil {
 		right, err = verifyLinkedCode(pc, u.Email, code)

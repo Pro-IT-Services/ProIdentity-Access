@@ -3,6 +3,8 @@ package secretstore
 import (
 	"bytes"
 	"errors"
+	"maps"
+	"slices"
 	"sync"
 )
 
@@ -66,4 +68,13 @@ func Delete(name string) error {
 		return nil
 	}
 	return remove(name)
+}
+
+// Names lists what is stored for this user of the computer, also what nothing else
+// tells of any more. On macOS a long secret comes with its parts, see keychain.
+func Names() (list []string, err error) {
+	if inMemory(func(m map[string][]byte) { list = slices.Collect(maps.Keys(m)) }) {
+		return list, nil
+	}
+	return names()
 }

@@ -118,6 +118,7 @@ Installed paths:
 | `/opt/proidentity/migrations/` | Database migrations |
 | `/etc/proidentity/config.yaml` | Main config |
 | `/etc/proidentity/proidentity.env` | Secret env file |
+| `/etc/proidentity/storage.key` | Storage key, made by the first start. **Keep a copy** (see "Storage Key") |
 | `/opt/proidentity/VERSION` | Installed server release version |
 | `/opt/proidentity/update-release.sh` | Release updater script |
 | `/etc/systemd/system/proidentity.service` | systemd service |
@@ -155,6 +156,7 @@ Config fields:
 | `server.port` | Yes | Backend HTTP port. |
 | `server.cors_origins` | Yes | Public HTTPS URL allowed by browser clients. |
 | `database.dsn` | Yes | MariaDB DSN. |
+| `database.storage_key_file` | Optional | Path of the storage key. Default: `storage.key` next to `config.yaml`. |
 | `auth.jwt_secret` | Yes | JWT signing secret. `PROIDENTITY_JWT_SECRET` overrides this value when set. |
 
 Env fields:
@@ -163,6 +165,7 @@ Env fields:
 | --- | --- | --- |
 | `PROIDENTITY_JWT_SECRET` | Yes | Long random JWT signing secret. |
 | `PROIDENTITY_DATABASE_DSN` | Optional | Overrides `database.dsn` from `config.yaml`. |
+| `PROIDENTITY_STORAGE_KEY_FILE` | Optional | Overrides `database.storage_key_file` from `config.yaml`. |
 | `PROIDENTITY_DATABASE_NAME` | Optional install input | Used by `install-release.sh` when generating a DSN. |
 | `PROIDENTITY_DATABASE_USER` | Optional install input | Used by `install-release.sh` when generating a DSN. |
 | `PROIDENTITY_DATABASE_PASS` | Optional install input | Used by `install-release.sh` when generating a DSN. |
@@ -186,6 +189,14 @@ sudo chown -R root:root /etc/proidentity
 sudo chmod 0750 /etc/proidentity
 sudo chmod 0640 /etc/proidentity/config.yaml
 sudo chmod 0600 /etc/proidentity/proidentity.env
+```
+
+The server makes `storage.key` with the right owner and mode itself. After you put
+a copy back, set them again:
+
+```sh
+sudo chown root:root /etc/proidentity/storage.key
+sudo chmod 0600 /etc/proidentity/storage.key
 ```
 
 ## Start And Verify
@@ -301,6 +312,26 @@ approval and alerts stop, and people whose 2FA is in the ProIdentity app can't
 sign in, admins included. If that happened, turn the restriction off in the
 ProIdentity panel; nothing has to be changed here.
 
+## Storage Key
+
+2FA secrets, private VPN keys, device keys, assigned VPN profiles and the
+ProIdentity API key are encrypted in the database. The key for that is the file
+`/etc/proidentity/storage.key`. The first start makes it.
+
+**Copy this file once to a safe place, apart from the database backups.** Without
+it nobody can read these secrets any more, and everyone has to set up 2FA and
+devices again. Never send it to anyone.
+
+If the file is missing or belongs to another database, the server doesn't start and
+says in its log what to do. It never makes a second key for an encrypted database.
+
+```sh
+sudo /opt/proidentity/bin/proidentity storage-key check
+```
+
+says whether the key fits the database. `docs/storage-key.md` has the details: what
+is encrypted, how to restore, a lost key, and how to make a new one.
+
 ## Backups
 
 Back up:
@@ -311,6 +342,12 @@ Back up:
 MariaDB database proidentity
 ```
 
+And in another place than the database:
+
+```text
+/etc/proidentity/storage.key
+```
+
 Database backup:
 
 ```sh
@@ -318,9 +355,14 @@ sudo sh -c 'umask 077; f=/root/proidentity-$(date +%Y%m%d-%H%M%S).sql
   mariadb-dump proidentity > "$f" && tail -n 1 "$f" | grep "Dump completed" && gzip "$f"'
 ```
 
-It worked when it shows `Dump completed`. The dump is not encrypted and has the
-VPN keys and 2FA secrets of all users: encrypt it before it leaves the server,
-and keep it apart from `/etc/proidentity`.
+It worked when it shows `Dump completed`. The secrets in it are encrypted with the
+storage key, but the password hashes and personal data of all users aren't: encrypt
+the dump before it leaves the server, and keep it apart from `/etc/proidentity`.
+Dumps from versions before the storage key (0.7.38 and older) have all secrets
+readable. Delete those you don't need any more.
+
+To restore, put `storage.key` and the dump from the same server back, and then start
+the server.
 
 ## Upgrade
 
@@ -347,7 +389,32 @@ sudo sh /tmp/proidentity-update-release.sh
 The updater writes `/opt/proidentity/VERSION`, so future upgrades can use the
 short command above.
 
-Back up the database and `/etc/proidentity` before every upgrade.
+Back up the database and `/etc/proidentity` before every upgrade, the storage key
+apart from the database.
+
+**The upgrade from 0.7.38 or older encrypts the secrets in the database.** Nobody
+has to do anything, and everyone stays signed in. Afterwards copy
+`/etc/proidentity/storage.key` to a safe place.
+
+**Going back to 0.7.38 or older:** those versions can't read encrypted secrets.
+Nobody could sign in with 2FA, no device could connect, WireGuard servers would not
+start, and stored VPN profiles would not open. If you stay on the older version,
+all of that is lost for good. So first make the secrets readable again, with the
+newer version still installed:
+
+```sh
+sudo systemctl stop proidentity
+sudo /opt/proidentity/bin/proidentity storage-key decrypt
+```
+
+Then put the older program and migrations from `/opt/proidentity/backups/` back and
+start the service. Keep `storage.key` for the next upgrade.
+
+If you go back with the database backup from before the upgrade instead, the server
+doesn't start after the next upgrade until you run `storage-key encrypt` once,
+because `storage.key` says that the database is encrypted. If you already started the older
+version without `decrypt`, see "Without `decrypt`" in `docs/storage-key.md`: with the
+newer version it can be repaired.
 
 ## Docker
 

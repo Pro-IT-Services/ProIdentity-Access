@@ -41,12 +41,33 @@ The installer:
 Users do not need to run the desktop app as administrator. The daemon performs
 privileged tunnel operations.
 
-To update, run the new MSI over the installed version. Uninstalling keeps
-`C:\ProgramData\ProIdentity`, where the daemon saves imported tunnels, and
-installing again uses it. If the daemon finds a folder there that it can't tell is
-its own, it moves it to `ProIdentity.untrusted-<number>` next to it and copies the
-saved tunnels to a new one. The Windows event log (Application, source
-`ProIdentity`) then says where the old folder is and how many tunnels were copied.
+To update, run the new MSI over the installed version. An update or a repair deletes
+nothing that a person saved.
+
+To uninstall, use Settings in the app or Windows Settings, Apps. The app itself goes
+either way. What a person saved is in two folders:
+
+| | `%APPDATA%\ProIdentity` | `C:\ProgramData\ProIdentity` |
+| --- | --- | --- |
+| Contents | Sign-in, device keys, saved passwords, imported OpenVPN profiles | Imported WireGuard tunnels, logs |
+| Settings in the app, tunnels kept | Only the imported OpenVPN profiles and the key of the tunnels stay | Everything stays |
+| Settings in the app, tunnels not kept | Deleted | This person's tunnels are deleted |
+| Windows Settings or `msiexec /x` | Everything stays | Everything stays |
+
+Settings in the app asks whether to keep the imported tunnels, and deletes only what
+belongs to the Windows user who uninstalls. Then the app closes, and the service removes
+it with the installer, without a window. While an update is being installed, nothing is
+deleted or removed. The installer can't ask, so on its own it deletes nothing. To remove
+that data afterwards, delete `%APPDATA%\ProIdentity` as each user. The tunnels can't be
+read without the key in it; an administrator can delete `C:\ProgramData\ProIdentity`.
+`%APPDATA%\ProIdentity Access.exe`, the cache of the web view that draws the app's
+window, always stays.
+
+Installing again uses the data that is still there. If the daemon finds a
+`C:\ProgramData\ProIdentity` that it can't tell is its own, it moves it to
+`ProIdentity.untrusted-<number>` next to it and copies the saved tunnels to a new one.
+The Windows event log (Application, source `ProIdentity`) then says where the old folder
+is and how many tunnels were copied.
 
 ### macOS PKG
 
@@ -84,6 +105,33 @@ returns to the setup wizard.
 
 Standalone mode lets users import standard WireGuard `.conf` files. Local
 tunnel data is stored by the daemon and encrypted at rest where supported.
+
+## Imported Profiles
+
+A WireGuard `.conf` file imported while signed in is either on all of the
+person's devices or only on this one; the person chooses. For all devices the
+app encrypts the profile and stores it on the ProIdentity Access server. It is
+fetched again for each connection and never written to disk on the computer.
+Someone with full system rights on the server could still read it. The name is
+not encrypted: administrators of the server see the names of stored profiles,
+whose they are and when they were stored, never the content. Imported OpenVPN
+profiles stay on the computer.
+
+Profiles that are only on this device also stay when the person signs out, when
+someone else signs in, when the server's address is changed, and when an
+administrator removes the device on the server.
+
+"Remember password" of an OpenVPN profile saves the user name, the password and the
+passphrase of its key on the computer, for this user of it: encrypted by Windows, or in
+the login keychain on macOS. The list of connections shows for which profiles it did, and
+deletes it there. For a profile that an administrator assigned it is also deleted when the
+person signs out, when someone else signs in, when the server's address is changed, and
+when an administrator removes the device, but not when the sign-in only runs out. If the
+device is removed after that, the app hears of it at the next sign-in and deletes the
+password then. For an imported profile it stays until the profile is deleted.
+
+Connections to VPN servers, and those of WireGuard and OpenVPN profiles that an
+administrator assigned, end when the sign-in ends, also when it only runs out.
 
 ## Build From Source
 

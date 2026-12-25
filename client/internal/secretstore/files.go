@@ -4,7 +4,28 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 )
+
+// filesMu is held while a secret's file is open: Windows doesn't delete it then.
+var filesMu sync.Mutex
+
+// deletedMark is added to the name of a secret's file for a second, empty one if the
+// secret was to be deleted while another program had its file open. From then on the
+// secret counts as deleted, and deleting the file is tried again whenever it is looked for.
+const deletedMark = ".deleted"
+
+// isDeleted reports whether the secret in a file was deleted before, see deletedMark.
+// Called with filesMu held.
+func isDeleted(path string) bool {
+	if _, err := os.Stat(path + deletedMark); err != nil {
+		return false
+	}
+	if err := os.Remove(path); err == nil || os.IsNotExist(err) {
+		_ = os.Remove(path + deletedMark)
+	}
+	return true
+}
 
 func secretDir() (string, error) {
 	dir, err := os.UserConfigDir()
@@ -45,13 +66,26 @@ func writeSecretFile(name string, data []byte) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return err
 	}
-	return os.WriteFile(path, data, 0600)
+	filesMu.Lock()
+	defer filesMu.Unlock()
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		return err
+	}
+	if err := os.Remove(path + deletedMark); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
 }
 
 func readSecretFile(name string) ([]byte, error) {
 	path, err := secretPath(name)
 	if err != nil {
 		return nil, err
+	}
+	filesMu.Lock()
+	defer filesMu.Unlock()
+	if isDeleted(path) {
+		return nil, ErrNotFound
 	}
 	data, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
@@ -60,14 +94,42 @@ func readSecretFile(name string) ([]byte, error) {
 	return data, err
 }
 
+func listSecretFiles() ([]string, error) {
+	dir, err := secretDir()
+	if err != nil {
+		return nil, err
+	}
+	filesMu.Lock()
+	defer filesMu.Unlock()
+	files, err := os.ReadDir(dir)
+	if err != nil && !os.IsNotExist(err) {
+		return nil, err
+	}
+	var names []string
+	for _, f := range files {
+		if name, ok := strings.CutSuffix(f.Name(), ".bin"); ok && !isDeleted(filepath.Join(dir, f.Name())) {
+			names = append(names, name)
+		}
+	}
+	return names, nil
+}
+
 func deleteSecretFile(name string) error {
 	path, err := secretPath(name)
 	if err != nil {
 		return err
 	}
+	filesMu.Lock()
+	defer filesMu.Unlock()
+	if isDeleted(path) {
+		return nil
+	}
 	err = os.Remove(path)
 	if os.IsNotExist(err) {
 		return nil
+	}
+	if err != nil {
+		_ = os.WriteFile(path+deletedMark, nil, 0600)
 	}
 	return err
 }

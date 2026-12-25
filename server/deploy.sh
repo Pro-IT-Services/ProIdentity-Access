@@ -34,4 +34,5 @@ echo "==> Restarting service..."
 systemctl restart "$SERVICE_NAME"
 sleep 1
 systemctl status "$SERVICE_NAME" --no-pager | head -8
+echo "==> Keep a copy of $APP_DIR/storage.key in a safe place, apart from the database backups"
 echo "==> Deploy complete"

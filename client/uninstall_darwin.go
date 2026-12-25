@@ -2,45 +2,13 @@
 
 package main
 
-/*
-#cgo LDFLAGS: -framework Foundation -framework Security
-#import <Foundation/Foundation.h>
-#import <Security/Security.h>
-
-// The names of a service's items in the keychain, one per line. Only names are
-// read, no secrets, so macOS doesn't ask the user.
-static char *keychainNames(const char *service) {
-	@autoreleasepool {
-		NSDictionary *query = @{
-			(id)kSecClass: (id)kSecClassGenericPassword,
-			(id)kSecAttrService: @(service),
-			(id)kSecMatchLimit: (id)kSecMatchLimitAll,
-			(id)kSecReturnAttributes: @YES,
-		};
-		CFTypeRef items = NULL;
-		if (SecItemCopyMatching((CFDictionaryRef)query, &items) != errSecSuccess) return NULL;
-		NSArray *names = [(NSArray *)items valueForKey:(id)kSecAttrAccount];
-		char *joined = strdup([[names componentsJoinedByString:@"\n"] UTF8String]);
-		CFRelease(items);
-		return joined;
-	}
-}
-*/
-import "C"
-
 import (
 	"fmt"
 	"log"
 	"os"
 	"os/exec"
 	"slices"
-	"strings"
 	"syscall"
-	"unsafe"
-
-	"github.com/wailsapp/wails/v2/pkg/runtime"
-
-	"wg-client/internal/secretstore"
 )
 
 // UninstallApp removes the app from this Mac: the service and the apps with the
@@ -54,19 +22,7 @@ func (a *App) UninstallApp(keepData bool) error {
 		return uninstallError(string(out))
 	}
 
-	forget := func() {
-		if err := removeUserData(keepData, keychainAccounts(secretstore.KeychainService)); err != nil {
-			log.Printf("uninstall: remove the user's data: %v", err)
-		}
-	}
-	forget()
-	a.mMu.Lock()
-	a.atExit = func() {
-		forget() // again: a request still running may have saved something
-		stopLoginItem()
-	}
-	a.mMu.Unlock()
-	runtime.Quit(a.ctx)
+	a.removeDataAndQuit(keepData, stopLoginItem)
 	return nil
 }
 
@@ -84,18 +40,6 @@ func stopLoginItem() {
 	}
 }
 
-// keychainAccounts returns the names of a service's items in the keychain.
-func keychainAccounts(service string) []string {
-	name := C.CString(service)
-	defer C.free(unsafe.Pointer(name))
-	names := C.keychainNames(name)
-	if names == nil {
-		return nil
-	}
-	defer C.free(unsafe.Pointer(names))
-	return strings.Split(C.GoString(names), "\n")
-}
-
 // ranForUninstaller does the user's part for the uninstallers outside the app: as
 // the user, they run "ProIdentity Access --remove-user-data [--keep-tunnels]"
 // before they delete it.
@@ -103,7 +47,7 @@ func ranForUninstaller(args []string) bool {
 	if len(args) == 0 || args[0] != "--remove-user-data" {
 		return false
 	}
-	if err := removeUserData(slices.Contains(args, "--keep-tunnels"), keychainAccounts(secretstore.KeychainService)); err != nil {
+	if err := removeUserData(slices.Contains(args, "--keep-tunnels")); err != nil {
 		log.Print(err)
 	}
 	return true

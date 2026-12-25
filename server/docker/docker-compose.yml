@@ -35,6 +35,7 @@ services:
       - /dev/net/tun:/dev/net/tun
     volumes:
       - /lib/modules:/lib/modules:ro
+      # Has the storage key: without it, the secrets in the database are lost.
       - app_data:/var/lib/proidentity
     environment:
       PROIDENTITY_SERVER_HOST: 0.0.0.0

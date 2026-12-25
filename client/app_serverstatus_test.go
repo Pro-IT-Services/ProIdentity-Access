@@ -35,6 +35,7 @@ func TestCheckServerReportsOutageAndRecovery(t *testing.T) {
 
 	a := &App{mSettings: &managed.Settings{ServerURL: ts.URL}, mUserConfigs: map[string]string{}, pollKick: make(chan struct{}, 1)}
 	mc := managed.NewClient(ts.URL, "tok")
+	a.mClient = mc
 	ctx := context.Background()
 	fails := 0
 	check := func() bool {

@@ -22,10 +22,15 @@ import (
 	"proidentity/internal/flowmeter"
 	"proidentity/internal/retention"
 	"proidentity/internal/session"
+	"proidentity/internal/storagekey"
 	"proidentity/internal/wireguard"
 )
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "storage-key" {
+		os.Exit(storageKeyCommand(os.Args[2:], os.Stdout, os.Stderr))
+	}
+
 	cfgPath := "config.yaml"
 	if len(os.Args) > 1 {
 		cfgPath = os.Args[1]
@@ -36,17 +41,9 @@ func main() {
 		log.Fatalf("config: %v", err)
 	}
 
-	// Run all migrations with a migration-only connection. The runtime
-	// connection below keeps multiStatements disabled.
-	migrationDB, err := db.OpenForMigration(cfg.Database.DSN)
-	if err != nil {
-		log.Fatalf("database: %v", err)
+	if err := migrate(cfg.Database.DSN); err != nil {
+		log.Fatal(err)
 	}
-	if err := db.MigrateDir(migrationDB, migrationsDir()); err != nil {
-		migrationDB.Close()
-		log.Fatalf("migrate: %v", err)
-	}
-	migrationDB.Close()
 	log.Println("migrations applied")
 
 	// Database
@@ -55,6 +52,18 @@ func main() {
 		log.Fatalf("database: %v", err)
 	}
 	defer database.Close()
+
+	// The key that encrypts the secrets in the database, before anything reads one.
+	keyDatabase, err := db.Open(cfg.Database.DSN)
+	if err != nil {
+		log.Fatalf("database: %v", err)
+	}
+	defer keyDatabase.Close()
+	key, err := storagekey.Start(context.Background(), keyDatabase, cfg.Database.StorageKeyFile)
+	if err != nil {
+		log.Fatalf("can't start: %v", err)
+	}
+	defer key.Close()
 
 	// settings helper
 	settings := func(key string) string {
@@ -76,7 +85,7 @@ func main() {
 	}
 
 	// WireGuard registry — starts all active servers from DB
-	registry := wireguard.NewRegistry(database, fwMgr)
+	registry := wireguard.NewRegistry(database, fwMgr, key)
 	if err := registry.Start(); err != nil {
 		log.Fatalf("wireguard registry: %v", err)
 	}
@@ -138,7 +147,7 @@ func main() {
 	}
 
 	// HTTP server
-	srv := api.NewServer(cfg, database, sessMgr, registry, wa)
+	srv := api.NewServer(cfg, database, sessMgr, registry, wa, key)
 	srv.StartBackground(context.Background())
 	addr := fmt.Sprintf("%s:%d", cfg.Server.Host, cfg.Server.Port)
 	log.Printf("listening on http://%s", addr)
@@ -151,9 +160,17 @@ func main() {
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
-	<-sig
+	var gone error
+	select {
+	case <-sig:
+	case gone = <-key.Gone():
+		log.Printf("ERROR: %v", gone)
+	}
 	log.Println("shutting down, terminating all sessions...")
 	sessMgr.TerminateAll()
+	if gone != nil {
+		log.Fatal("ended because of the storage key, see above. Started again, the server checks it")
+	}
 }
 
 // newHTTPServer limits how long a connection may take to say what it wants, so
@@ -169,6 +186,20 @@ func newHTTPServer(addr string, handler http.Handler) *http.Server {
 		IdleTimeout:       120 * time.Second,
 		MaxHeaderBytes:    64 << 10,
 	}
+}
+
+// migrate runs all migrations with a migration-only connection. The runtime
+// connection keeps multiStatements disabled.
+func migrate(dsn string) error {
+	migrationDB, err := db.OpenForMigration(dsn)
+	if err != nil {
+		return fmt.Errorf("database: %w", err)
+	}
+	defer migrationDB.Close()
+	if err := db.MigrateDir(migrationDB, migrationsDir()); err != nil {
+		return fmt.Errorf("migrate: %w", err)
+	}
+	return nil
 }
 
 func migrationsDir() string {

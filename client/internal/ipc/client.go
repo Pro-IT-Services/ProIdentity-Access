@@ -120,6 +120,12 @@ func (c *Client) ImportEphemeralTunnel(name, configContent string) (*TunnelInfo,
 	return &result, c.call(MethodImportEphemeral, ImportParams{Name: name, ConfigContent: configContent}, &result)
 }
 
+// ExportTunnel returns a saved tunnel as it can be imported again, with its keys.
+func (c *Client) ExportTunnel(id string) (*ImportParams, error) {
+	var result ImportParams
+	return &result, c.call(MethodExportTunnel, TunnelIDParam{ID: id}, &result)
+}
+
 func (c *Client) DeleteTunnel(id string) error {
 	return c.call(MethodDeleteTunnel, TunnelIDParam{ID: id}, nil)
 }

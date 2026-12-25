@@ -34,6 +34,7 @@ type Handler interface {
 	ListTunnels(principal Principal) ([]TunnelInfo, error)
 	ImportTunnel(principal Principal, name, configContent string) (*TunnelInfo, error)
 	ImportEphemeralTunnel(principal Principal, name, configContent string) (*TunnelInfo, error)
+	ExportTunnel(principal Principal, id string) (*ImportParams, error)
 	DeleteTunnel(principal Principal, id string) error
 	ConnectTunnel(principal Principal, id string) error
 	DisconnectTunnel(principal Principal, id string) error
@@ -317,6 +318,17 @@ func (s *Server) dispatch(req Request, principal Principal) Response {
 		t, err := s.handler.ImportEphemeralTunnel(principal, p.Name, p.ConfigContent)
 		if err != nil {
 			return errResponse(req.ID, ErrCodeInternal, err.Error())
+		}
+		return okResponse(req.ID, t)
+
+	case MethodExportTunnel:
+		var p TunnelIDParam
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			return errResponse(req.ID, ErrCodeBadParams, "bad params")
+		}
+		t, err := s.handler.ExportTunnel(principal, p.ID)
+		if err != nil {
+			return errResponse(req.ID, ErrCodeTunnelError, err.Error())
 		}
 		return okResponse(req.ID, t)
 

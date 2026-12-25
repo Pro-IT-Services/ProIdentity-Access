@@ -26,14 +26,16 @@ import SetupWizard from './components/SetupWizard'
 import AccountSetupWizard from './components/AccountSetupWizard'
 import { useAccountSetupStore } from './stores/useAccountSetupStore'
 import ErrorBoundary from './components/ErrorBoundary'
-import { ToastContainer, toast } from './components/ui/Toast'
+import { ToastContainer, toast, toastFailure } from './components/ui/Toast'
 import { t } from './i18n'
 import { errorText } from './lib/errorText'
+import { tellHere } from './lib/sharedProfiles'
 import { askPhone, signInEnded, type PushState } from './lib/pushApproval'
 import { isMac } from './lib/platform'
 import {
   getUpdateState,
   isSetupRequiredError,
+  managedCheckServerNow,
   managedConnectServerPush,
   managedCreatePushAuth,
   managedDisconnectByTunnelID,
@@ -94,16 +96,6 @@ function synthFromServer(srv: ServerInfo, status: TunnelInfo['status']): TunnelI
     }],
     is_managed: true,
   }
-}
-
-// A failed connect can be reported twice (the API call's error and the
-// service's status event); show each message once.
-let lastFailure = { msg: '', at: 0 }
-function toastFailure(msg: string) {
-  const now = Date.now()
-  if (msg === lastFailure.msg && now - lastFailure.at < 5000) return
-  lastFailure = { msg, at: now }
-  toast(msg, 'warning', 10_000)
 }
 
 function isSynth(t: TunnelInfo | null): boolean {
@@ -232,6 +224,21 @@ export default function App() {
     }
   }, [settings.logged_in, settings.username])
 
+  // Another device can have imported or deleted a profile: the app asks the server
+  // when its window comes to the front and when the list is opened. The answer
+  // arrives with servers.changed.
+  useEffect(() => {
+    if (!settings.logged_in) return
+    const onFront = () => { if (document.visibilityState !== 'hidden') void managedCheckServerNow() }
+    if (showConns) onFront()
+    window.addEventListener('focus', onFront)
+    document.addEventListener('visibilitychange', onFront)
+    return () => {
+      window.removeEventListener('focus', onFront)
+      document.removeEventListener('visibilitychange', onFront)
+    }
+  }, [settings.logged_in, showConns])
+
   // The last dashboard was taken away: back to the status view.
   useEffect(() => {
     if (!hasDashboards && showDashboard) setShowDashboard(false)
@@ -308,7 +315,8 @@ export default function App() {
       }
     })
     // An assigned WireGuard profile was taken down by the server (another
-    // device took it, or it was unassigned).
+    // device took it, or it was unassigned), or an imported one was deleted,
+    // or is shared now but couldn't be deleted here.
     rt.EventsOn('wgprofile.lost', (...args: unknown[]) => {
       const e = args[0] as { name?: string; reason?: string } | undefined
       if (e?.reason) toastFailure(e.name ? `${e.name}: ${e.reason}` : e.reason)
@@ -318,6 +326,7 @@ export default function App() {
       if (st) useUpdateStore.getState().applyEvent(st)
     })
     rt.EventsOn('servers.changed', () => {
+      refresh()
       if (useManagedStore.getState().settings.logged_in) loadServers()
     })
     rt.EventsOn('server.status', (...args: unknown[]) => {
@@ -354,7 +363,7 @@ export default function App() {
     rt.EventsOn('auth.expired', () => {
       useAccountSetupStore.getState().close()
       toast(t('app.sessionExpired'), 'warning', 8_000)
-      useTunnelStore.setState({ tunnels: [], selectedId: null, stats: {}, loading: false })
+      refresh() // imported profiles that are connected stay up
       // Keep server_url + username + vpn_name so the login sheet is prefilled and
       // the app shell stays put — only the session is gone. Do NOT touch the setup
       // store: setup is still complete, we just need a fresh password/2FA.
@@ -370,6 +379,7 @@ export default function App() {
       useAccountSetupStore.getState().close()
       toast(t('app.installationRevoked'), 'revoked', 0)
       useTunnelStore.setState({ tunnels: [], selectedId: null, stats: {}, loading: false })
+      refresh() // profiles that are only on this device stay
       useManagedStore.setState({
         servers: [],
         settings: { server_url: '', username: '', is_admin: false, logged_in: false, vpn_name: '', totp_enabled: false },
@@ -595,6 +605,7 @@ export default function App() {
         await withConnectTimeout(connect(t.id), CONNECT_TIMEOUT_MS)
       } catch (e: any) {
         console.warn('connect failed', e)
+        if (tellHere(e)) toastFailure(errorText(e))
       }
     }
   }, [focusedTunnel, servers, preferredManagedServer, connectManagedChecked, connect])

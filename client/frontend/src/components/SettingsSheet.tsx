@@ -24,6 +24,7 @@ interface Props {
 export function SettingsSheet({ open, onClose, onReRunSetup, onSignIn }: Props) {
   const { settings, logout, loading, error, clearError } = useManagedStore()
   const [confirmUninstall, setConfirmUninstall] = useState(false)
+  const [keepData, setKeepData] = useState(true)
   const [uninstalling, setUninstalling] = useState(false)
   const [uninstallError, setUninstallError] = useState('')
   const [langPref, setLangPref] = useState<LangPreference>(getLangPreference())
@@ -42,7 +43,7 @@ export function SettingsSheet({ open, onClose, onReRunSetup, onSignIn }: Props) 
   const handleUninstall = async () => {
     setUninstalling(true); setUninstallError('')
     // The app quits when it's done.
-    try { await UninstallApp(true) } catch (e) { setUninstallError(errorText(e, t('wizard.uninstallFailed'))); setUninstalling(false) }
+    try { await UninstallApp(keepData) } catch (e) { setUninstallError(errorText(e, t('wizard.uninstallFailed'))); setUninstalling(false) }
   }
 
   return (
@@ -169,7 +170,7 @@ export function SettingsSheet({ open, onClose, onReRunSetup, onSignIn }: Props) 
               <p className="text-sm text-muted-foreground">
                 {t('settings.uninstallDesc')}
               </p>
-              <Button size="sm" variant="outline" className="text-destructive border-destructive/40 hover:bg-destructive/10" onClick={() => setConfirmUninstall(true)}>
+              <Button size="sm" variant="outline" className="text-destructive border-destructive/40 hover:bg-destructive/10" onClick={() => { setKeepData(true); setConfirmUninstall(true) }}>
                 <Trash2 className="w-3.5 h-3.5" /> {t('settings.uninstallApp')}
               </Button>
             </>
@@ -178,6 +179,9 @@ export function SettingsSheet({ open, onClose, onReRunSetup, onSignIn }: Props) 
               <p className="text-sm text-destructive">
                 {t('settings.uninstallSure')}
               </p>
+              <label className="flex items-center gap-2 text-sm cursor-pointer">
+                <input type="checkbox" checked={keepData} onChange={e => setKeepData(e.target.checked)} disabled={uninstalling} /> {t('wizard.keepData')}
+              </label>
               {uninstallError && <p role="alert" className="text-sm break-words">{uninstallError}</p>}
               <div className="flex items-center gap-2">
                 <Button size="sm" variant="ghost" onClick={() => setConfirmUninstall(false)} disabled={uninstalling}>{t('common.cancel')}</Button>

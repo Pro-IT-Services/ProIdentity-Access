@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/jmoiron/sqlx"
@@ -41,16 +42,63 @@ func dsnWithParams(dsn string, multiStatements bool) string {
 	return fmt.Sprintf("%s%sparseTime=true&charset=utf8mb4&multiStatements=%t", dsn, sep, multiStatements)
 }
 
+// migrationLock keeps servers that start at once from applying a migration twice.
+// Its name has the database in it: such locks are the same for the whole MariaDB.
+const migrationLock = "CONCAT('proidentity-migrations/', DATABASE())"
+
+var (
+	// lockWait is how long a start waits for another server that is migrating.
+	lockWait = 5 * time.Minute
+	// idleLimit is after how many seconds MariaDB ends a connection that says nothing
+	// any more. Its usual limit is 8 hours, and for that long a machine that lost its
+	// power would keep the lock.
+	idleLimit = 60
+)
+
+// lockMigrations waits until no other server migrates this database. The lock ends
+// with the connection, so a server that crashed doesn't keep it, and one that lost
+// it can't change anything any more.
+func lockMigrations(ctx context.Context, conn *sqlx.Conn) error {
+	if _, err := conn.ExecContext(ctx, fmt.Sprintf("SET SESSION wait_timeout=%d", idleLimit)); err != nil {
+		return err
+	}
+	end := time.Now().Add(lockWait)
+	for said := false; ; said = true {
+		// In short turns: a limit for the time of one query would end a long one.
+		var got *int
+		if err := conn.GetContext(ctx, &got, "SELECT GET_LOCK("+migrationLock+", 2)"); err != nil {
+			return err
+		}
+		if got == nil {
+			return errors.New("the database gives no locks")
+		}
+		if *got == 1 {
+			return nil
+		}
+		if time.Now().After(end) {
+			return errors.New("another server is still migrating it. Start again later")
+		}
+		if !said {
+			fmt.Println("waiting for another server that is migrating this database")
+		}
+	}
+}
+
 // MigrateDir applies all .sql files in dir in sorted order, skipping already-applied ones.
 // Tracks applied migrations in schema_migrations table.
 func MigrateDir(db *sqlx.DB, dir string) error {
-	// One connection for all of it: useUsersCollation sets a session variable.
+	// One connection for all of it: useUsersCollation sets a session variable, and
+	// the lock belongs to the connection.
 	ctx := context.Background()
 	conn, err := db.Connx(ctx)
 	if err != nil {
 		return fmt.Errorf("connect: %w", err)
 	}
 	defer conn.Close()
+	if err := lockMigrations(ctx, conn); err != nil {
+		return fmt.Errorf("lock the database: %w", err)
+	}
+	defer conn.ExecContext(ctx, "DO RELEASE_LOCK("+migrationLock+")")
 
 	// Ensure tracking table exists
 	if _, err := conn.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -78,7 +126,9 @@ func MigrateDir(db *sqlx.DB, dir string) error {
 
 	for _, name := range files {
 		var count int
-		conn.GetContext(ctx, &count, "SELECT COUNT(*) FROM schema_migrations WHERE filename=?", name)
+		if err := conn.GetContext(ctx, &count, "SELECT COUNT(*) FROM schema_migrations WHERE filename=?", name); err != nil {
+			return fmt.Errorf("read schema_migrations: %w", err) // never apply it again on a guess
+		}
 		if count > 0 {
 			continue // already applied
 		}
@@ -92,7 +142,9 @@ func MigrateDir(db *sqlx.DB, dir string) error {
 			return fmt.Errorf("apply %s: %w", name, err)
 		}
 
-		conn.ExecContext(ctx, "INSERT INTO schema_migrations (filename) VALUES (?)", name)
+		if _, err := conn.ExecContext(ctx, "INSERT INTO schema_migrations (filename) VALUES (?)", name); err != nil {
+			return fmt.Errorf("write %s to schema_migrations: %w", name, err)
+		}
 		fmt.Printf("applied migration: %s\n", name)
 	}
 	return nil

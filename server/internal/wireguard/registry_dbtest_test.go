@@ -3,8 +3,10 @@
 package wireguard
 
 import (
+	"context"
 	"errors"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -14,6 +16,7 @@ import (
 	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 	"proidentity/internal/db"
 	"proidentity/internal/model"
+	"proidentity/internal/storagekey"
 )
 
 // fakeWG is one WireGuard interface.
@@ -106,7 +109,7 @@ func TestDeletingAnExternalServerRemovesItsPeers(t *testing.T) {
 			t.Errorf("rules removed while %d sessions could still get new ones (%v)", n, err)
 		}
 	}
-	r := NewRegistry(d, nil)
+	r := NewRegistry(d, nil, nil)
 	r.fw = rules
 	r.servers[srv.ID] = &ServerInstance{Server: srv, Manager: &Manager{iface: "office", client: wg}}
 	if err := r.Delete(srv.ID); err != nil {
@@ -137,7 +140,7 @@ func TestFilterStaysWhileClientsMayBeConnected(t *testing.T) {
 		{name: "interface gone", iface: "office"},
 	} {
 		srv, rules := externalServer(d, c.iface), &fakeRules{}
-		r := NewRegistry(d, nil)
+		r := NewRegistry(d, nil, nil)
 		r.fw = rules
 		if c.running {
 			r.servers[srv.ID] = &ServerInstance{Server: srv, Manager: &Manager{iface: c.iface, client: &fakeWG{peers: 3, configErr: c.configErr}}}
@@ -157,7 +160,7 @@ func TestExternalServerStartsBeforeItsInterface(t *testing.T) {
 	d := testDB(t)
 	for _, iface := range []string{"office", "wg77"} {
 		srv, rules := externalServer(d, iface), &fakeRules{}
-		r := NewRegistry(d, nil)
+		r := NewRegistry(d, nil, nil)
 		r.fw = rules
 		if err := r.startServer(&srv); err != nil {
 			t.Errorf("%s: %v", iface, err)
@@ -177,7 +180,7 @@ func TestExternalServerStartsBeforeItsInterface(t *testing.T) {
 func TestNewExternalServerIsFiltered(t *testing.T) {
 	d := testDB(t)
 	rules := &fakeRules{}
-	r := NewRegistry(d, nil)
+	r := NewRegistry(d, nil, nil)
 	r.fw = rules
 	srv, err := r.CreateExternal("new", "192.0.2.1", 51820, "wg78", "pub", "10.79.0.0/24", "")
 	if err != nil {
@@ -220,5 +223,65 @@ func TestInterfaceWithAnotherNameMustBeFiltered(t *testing.T) {
 		if !slices.Equal(rules.calls, c.calls) {
 			t.Errorf("%s: firewall %q, want %q", c.name, rules.calls, c.calls)
 		}
+	}
+}
+
+// The private key of a server is encrypted in the database. Only the one that
+// belongs to a server is ever put on its interface.
+func TestPrivateKeyOfAServer(t *testing.T) {
+	d := testDB(t)
+	// Other tests in this database had a storage key of their own.
+	var tables []string
+	if err := d.Select(&tables, "SHOW TABLES"); err != nil {
+		t.Fatal(err)
+	}
+	d.MustExec("SET FOREIGN_KEY_CHECKS=0; DROP TABLE `" + strings.Join(tables, "`, `") + "`; SET FOREIGN_KEY_CHECKS=1")
+	d = testDB(t)
+	id := uuid.New().String()
+	private, public, err := GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// From a version that stored it readable.
+	d.MustExec("INSERT INTO wg_servers (id, name, endpoint, interface_name, private_key, public_key, subnet) VALUES (?, 'main', '192.0.2.1', 'wg7', ?, ?, '10.79.0.0/24')", id, private, public)
+	defer d.MustExec("DELETE FROM wg_servers WHERE id=?", id)
+	path := filepath.Join(t.TempDir(), "storage.key")
+	defer d.MustExec("DELETE FROM settings WHERE `key`='storage_key_check'")
+	key, err := storagekey.Start(context.Background(), d, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer key.Close()
+
+	r := NewRegistry(d, nil, key)
+	load := func() *model.WGServer {
+		t.Helper()
+		var srv model.WGServer
+		if err := d.Get(&srv, "SELECT * FROM wg_servers WHERE id=?", id); err != nil {
+			t.Fatal(err)
+		}
+		return &srv
+	}
+	if srv := load(); srv.PrivateKey == private {
+		t.Error("it is still readable")
+	} else if got, err := r.privateKey(srv); err != nil || got != private {
+		t.Errorf("the server doesn't get its key back: %v", err)
+	}
+
+	d.MustExec("UPDATE wg_servers SET private_key=? WHERE id=?", private, id)
+	if err := r.startServer(load()); !errors.Is(err, storagekey.ErrReadable) {
+		t.Errorf("started with a readable key: %v", err)
+	}
+	other, err := key.Seal(storagekey.ServerKey, uuid.New().String(), []byte(private))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.MustExec("UPDATE wg_servers SET private_key=? WHERE id=?", other, id)
+	if err := r.startServer(load()); !errors.Is(err, storagekey.ErrDamaged) {
+		t.Errorf("started with the key of another server: %v", err)
+	}
+
+	if got, err := r.privateKey(&model.WGServer{ID: "x", External: true}); got != "" || err != nil {
+		t.Errorf("an external server has no key here: %q %v", got, err)
 	}
 }

@@ -66,9 +66,3 @@ echo "button returned:Remove Data"
 		t.Errorf("ran %d AppleScripts, want 4", strings.Count(string(count), "x"))
 	}
 }
-
-func TestKeychainAccounts(t *testing.T) {
-	if got := keychainAccounts("ProIdentity test, no such service"); got != nil {
-		t.Fatalf("items of a service that doesn't exist: %q", got)
-	}
-}

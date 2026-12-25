@@ -32,12 +32,12 @@ func IsSetupRequired(err error) bool {
 }
 
 // setupRequiredHandler, when set, is told about every setup_required answer,
-// whichever call got it, so the app can open its wizard from one place.
-var setupRequiredHandler func(*SetupRequiredError)
+// whichever call of which client got it, so the app can open its wizard from one place.
+var setupRequiredHandler func(*Client, *SetupRequiredError)
 
 // SetSetupRequiredHandler registers fn to be called (synchronously, from the
 // goroutine that made the request) whenever the server answers setup_required.
-func SetSetupRequiredHandler(fn func(*SetupRequiredError)) { setupRequiredHandler = fn }
+func SetSetupRequiredHandler(fn func(*Client, *SetupRequiredError)) { setupRequiredHandler = fn }
 
 // setupRequiredErr recognises the server's 403 setup_required body.
 func setupRequiredErr(status int, msg string, body []byte) *SetupRequiredError {

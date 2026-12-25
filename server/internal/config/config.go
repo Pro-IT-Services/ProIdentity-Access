@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -33,6 +34,9 @@ type ServerConfig struct {
 
 type DatabaseConfig struct {
 	DSN string `yaml:"dsn"`
+	// StorageKeyFile holds the key that encrypts the secrets in the database.
+	// Default: storage.key next to the config file.
+	StorageKeyFile string `yaml:"storage_key_file"`
 }
 
 type AuthConfig struct {
@@ -52,13 +56,13 @@ type AuthConfig struct {
 }
 
 func Load(path string) (*Config, error) {
-	data, err := os.ReadFile(path)
+	cfg, err := read(path)
 	if err != nil {
-		return nil, fmt.Errorf("read config %q: %w", path, err)
+		return nil, err
 	}
-	var cfg Config
-	if err := yaml.Unmarshal(data, &cfg); err != nil {
-		return nil, fmt.Errorf("parse config: %w", err)
+	cfg.Database, _, err = cfg.Database.inEffect(path)
+	if err != nil {
+		return nil, err
 	}
 	if v := os.Getenv("PROIDENTITY_SERVER_HOST"); v != "" {
 		cfg.Server.Host = v
@@ -69,9 +73,6 @@ func Load(path string) (*Config, error) {
 			return nil, fmt.Errorf("PROIDENTITY_SERVER_PORT must be an integer")
 		}
 		cfg.Server.Port = port
-	}
-	if v := os.Getenv("PROIDENTITY_DATABASE_DSN"); v != "" {
-		cfg.Database.DSN = v
 	}
 	if v := os.Getenv("PROIDENTITY_JWT_SECRET"); v != "" {
 		cfg.Auth.JWTSecret = v
@@ -110,7 +111,62 @@ func Load(path string) (*Config, error) {
 			return nil, fmt.Errorf("database.dsn still uses a placeholder password from the example configuration")
 		}
 	}
+	return cfg, nil
+}
+
+func read(path string) (*Config, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read config %q: %w", path, err)
+	}
+	var cfg Config
+	if err := yaml.Unmarshal(data, &cfg); err != nil {
+		return nil, fmt.Errorf("parse config: %w", err)
+	}
 	return &cfg, nil
+}
+
+// LoadDatabase reads only the database settings. The storage-key commands have to
+// work also where an admin can't see the rest, or it is wrong. otherKeyFiles are
+// paths of the storage key that a setting names but another one overrides, and the
+// default one.
+func LoadDatabase(path string) (cfg DatabaseConfig, otherKeyFiles []string, err error) {
+	all, err := read(path)
+	if err != nil {
+		return DatabaseConfig{}, nil, err
+	}
+	return all.Database.inEffect(path)
+}
+
+// inEffect puts the environment on top of what the config file says.
+func (d DatabaseConfig) inEffect(path string) (DatabaseConfig, []string, error) {
+	if v := os.Getenv("PROIDENTITY_DATABASE_DSN"); v != "" {
+		d.DSN = v
+	}
+	var files []string
+	for _, file := range []string{os.Getenv("PROIDENTITY_STORAGE_KEY_FILE"), d.StorageKeyFile, defaultStorageKey} {
+		if file == "" {
+			continue
+		}
+		file, err := StorageKeyFile(path, file)
+		if err != nil {
+			return DatabaseConfig{}, nil, fmt.Errorf("database.storage_key_file: %w", err)
+		}
+		files = append(files, file)
+	}
+	d.StorageKeyFile = files[0]
+	return d, files[1:], nil
+}
+
+const defaultStorageKey = "storage.key"
+
+// StorageKeyFile is the full path of a storage key: a relative one lies next to the
+// config file, wherever the server is started from.
+func StorageKeyFile(config, file string) (string, error) {
+	if !filepath.IsAbs(file) {
+		file = filepath.Join(filepath.Dir(config), file)
+	}
+	return filepath.Abs(file)
 }
 
 // placeholderSecrets are the values shipped in config.example.yaml and

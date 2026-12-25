@@ -13,6 +13,7 @@ import (
 	"proidentity/internal/firewall"
 	"proidentity/internal/ippool"
 	"proidentity/internal/model"
+	"proidentity/internal/storagekey"
 )
 
 // ServerInstance holds a running WireGuard server.
@@ -34,15 +35,18 @@ type serverRules interface {
 type Registry struct {
 	db *sqlx.DB
 	fw serverRules
+	// key encrypts the servers' private keys in the database.
+	key *storagekey.Key
 
 	mu      sync.RWMutex
 	servers map[string]*ServerInstance // server_id → instance
 }
 
-func NewRegistry(db *sqlx.DB, fw *firewall.Manager) *Registry {
+func NewRegistry(db *sqlx.DB, fw *firewall.Manager, key *storagekey.Key) *Registry {
 	return &Registry{
 		db:      db,
 		fw:      fw,
+		key:     key,
 		servers: make(map[string]*ServerInstance),
 	}
 }
@@ -119,13 +123,17 @@ func (r *Registry) Create(name, endpoint string, port int, iface, subnet, dns st
 		Endpoint:      endpoint,
 		Port:          port,
 		InterfaceName: iface,
-		PrivateKey:    privKey,
 		PublicKey:     pubKey,
 		Subnet:        subnet,
 		DNS:           dnsPtr,
 		External:      false,
 		IsActive:      true,
 	}
+	sealed, err := r.key.Seal(storagekey.ServerKey, srv.ID, []byte(privKey))
+	if err != nil {
+		return nil, fmt.Errorf("encrypt private key: %w", err)
+	}
+	srv.PrivateKey = sealed // here too as it is stored
 
 	// Create the interface on the OS (an existing one is refused, so every
 	// teardown below only removes a link this call created)
@@ -424,6 +432,16 @@ func (r *Registry) unfilterInterface(iface string) {
 	}
 }
 
+// privateKey is the readable private key of a server, "" where someone else
+// manages the interface. In the database and in model.WGServer it is encrypted.
+func (r *Registry) privateKey(srv *model.WGServer) (string, error) {
+	if srv.External || srv.PrivateKey == "" {
+		return "", nil
+	}
+	key, err := r.key.Open(storagekey.ServerKey, srv.ID, srv.PrivateKey)
+	return string(key), err
+}
+
 func interfaceExists(name string) (bool, error) {
 	ifaces, err := net.Interfaces()
 	if err != nil {
@@ -434,8 +452,12 @@ func interfaceExists(name string) (bool, error) {
 
 // startServer brings up a single server (called at Start time).
 func (r *Registry) startServer(srv *model.WGServer) error {
+	privKey, err := r.privateKey(srv)
+	if err != nil {
+		return err
+	}
 	if !srv.External {
-		if err := SetupInterface(srv.InterfaceName, srv.Subnet, srv.Port, srv.PrivateKey); err != nil {
+		if err := SetupInterface(srv.InterfaceName, srv.Subnet, srv.Port, privKey); err != nil {
 			return fmt.Errorf("setup interface: %w", err)
 		}
 	}
@@ -449,8 +471,8 @@ func (r *Registry) startServer(srv *model.WGServer) error {
 		return err
 	}
 
-	if !srv.External && srv.PrivateKey != "" {
-		if err := mgr.ConfigureInterface(srv.PrivateKey, srv.Port); err != nil {
+	if privKey != "" {
+		if err := mgr.ConfigureInterface(privKey, srv.Port); err != nil {
 			log.Printf("warn: configure interface %s: %v", srv.InterfaceName, err)
 		}
 	}

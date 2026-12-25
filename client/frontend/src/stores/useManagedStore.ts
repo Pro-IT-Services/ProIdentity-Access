@@ -3,6 +3,17 @@ import type { ManagedSettings, ServerInfo, ServerStatus } from '../types'
 import * as api from '../wailsbridge'
 import { errorText } from '../lib/errorText'
 import { useAccountSetupStore } from './useAccountSetupStore'
+import { useTunnelStore } from './useTunnelStore'
+
+/** Reads the profiles again: someone else's must not stay on the list. */
+export const refreshProfiles = () => { void useTunnelStore.getState().refresh() }
+
+/** The server's address was saved. If it is another one, the person is signed out of the old one. */
+export async function serverChanged() {
+  refreshProfiles()
+  await useManagedStore.getState().loadSettings()
+  if (!useManagedStore.getState().settings.logged_in) useManagedStore.setState({ servers: [] })
+}
 
 /** Sign-in worked but the account must be set up first: show the setup wizard. */
 function enterAccountSetup(username: string) {
@@ -87,7 +98,7 @@ export const useManagedStore = create<ManagedStore>((set, get) => ({
     try {
       await api.managedSaveServerURL(url)
       // The service stores it normalized ("vpn.example.com" → "https://vpn.example.com").
-      await get().loadSettings()
+      await serverChanged()
     } catch (e) {
       set({ error: errorText(e) })
       throw e
@@ -98,6 +109,7 @@ export const useManagedStore = create<ManagedStore>((set, get) => ({
     set({ loading: true, error: null })
     try {
       const result = await api.managedLogin(username, password, totpCode)
+      refreshProfiles()
       if (result.setup_required) {
         enterAccountSetup(result.username)
         return { requireTOTP: false, pushAuthEnabled: false, pushRequestId: '', pushMessage: '' }
@@ -133,6 +145,7 @@ export const useManagedStore = create<ManagedStore>((set, get) => ({
     set({ loading: true, error: null })
     try {
       const result = await api.managedLoginWithPush(username, password, pushRequestId)
+      refreshProfiles()
       if (result.setup_required) {
         enterAccountSetup(result.username)
         return
@@ -164,6 +177,7 @@ export const useManagedStore = create<ManagedStore>((set, get) => ({
         settings: { ...s.settings, username: '', is_admin: false, logged_in: false, setup_required: false },
       }))
       useAccountSetupStore.getState().close()
+      refreshProfiles()
     } catch (e) {
       set({ loading: false, error: errorText(e) })
     }

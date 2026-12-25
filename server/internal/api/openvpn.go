@@ -2,10 +2,10 @@ package api
 
 import (
 	"crypto/rand"
-	"database/sql"
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"strings"
@@ -15,12 +15,13 @@ import (
 	"proidentity/internal/audit"
 	"proidentity/internal/devcrypto"
 	ovpn "proidentity/internal/openvpn"
+	"proidentity/internal/storagekey"
 )
 
 const (
 	maxOVPNNameBytes   = 255
 	maxOVPNConfigBytes = 512 << 10 // 512 KiB — .ovpn with inline certs is small
-	profileKeySetting  = "openvpn_profile_key"
+	profileKeySetting  = storagekey.ProfileKey
 )
 
 // openvpnProfileKey returns the 32-byte key used to encrypt profile configs at
@@ -36,29 +37,32 @@ func (s *Server) openvpnProfileKey() ([]byte, error) {
 		return b, nil
 	}
 
-	var stored string
-	err := s.db.Get(&stored, "SELECT `value` FROM settings WHERE `key`=?", profileKeySetting)
-	switch {
-	case err == nil && stored != "":
-		return decodeProfileKey(stored)
-	case err != nil && !errors.Is(err, sql.ErrNoRows):
+	stored, err := s.secretSetting(profileKeySetting)
+	if err != nil {
 		// Never make a new key because of a database hiccup: that would replace
 		// the one every stored profile is encrypted with.
 		return nil, fmt.Errorf("read profile key: %w", err)
+	}
+	if stored != "" {
+		return decodeProfileKey(stored)
 	}
 
 	key := make([]byte, 32)
 	if _, err := rand.Read(key); err != nil {
 		return nil, err
 	}
+	sealed, err := s.key.Seal(storagekey.Setting, profileKeySetting, []byte(base64.StdEncoding.EncodeToString(key)))
+	if err != nil {
+		return nil, err
+	}
 	// Only fills in a missing key, and whoever gets there first wins.
 	if _, err := s.db.Exec(
 		"INSERT INTO settings (`key`,`value`) VALUES (?, ?) ON DUPLICATE KEY UPDATE `value`=IF(`value`='', VALUES(`value`), `value`)",
-		profileKeySetting, base64.StdEncoding.EncodeToString(key),
+		profileKeySetting, sealed,
 	); err != nil {
 		return nil, err
 	}
-	if err := s.db.Get(&stored, "SELECT `value` FROM settings WHERE `key`=?", profileKeySetting); err != nil {
+	if stored, err = s.secretSetting(profileKeySetting); err != nil {
 		return nil, fmt.Errorf("read profile key: %w", err)
 	}
 	return decodeProfileKey(stored)
@@ -73,7 +77,9 @@ func decodeProfileKey(stored string) ([]byte, error) {
 }
 
 // encryptProfile encrypts a raw .ovpn config, binding it to the profile id (AAD).
-func (s *Server) encryptProfile(profileID, plaintext string) ([]byte, error) {
+// The storage key goes around that: it binds the profile to its table too, and
+// the profile key alone, which is in the database, opens nothing.
+func (s *Server) encryptProfile(column storagekey.Column, profileID, plaintext string) ([]byte, error) {
 	key, err := s.openvpnProfileKey()
 	if err != nil {
 		return nil, err
@@ -82,20 +88,30 @@ func (s *Server) encryptProfile(profileID, plaintext string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return []byte(ct), nil
+	stored, err := s.key.Seal(column, profileID, []byte(ct))
+	return []byte(stored), err
 }
 
 // decryptProfile reverses encryptProfile.
-func (s *Server) decryptProfile(profileID string, blob []byte) (string, error) {
-	key, err := s.openvpnProfileKey()
+func (s *Server) decryptProfile(column storagekey.Column, profileID string, blob []byte) (string, error) {
+	plain, err := s.openProfile(column, profileID, blob)
 	if err != nil {
-		return "", err
-	}
-	plain, err := devcrypto.Decrypt(key, string(blob), []byte(profileID))
-	if err != nil {
+		log.Printf("assigned profile: %v", err)
 		return "", err
 	}
 	return string(plain), nil
+}
+
+func (s *Server) openProfile(column storagekey.Column, profileID string, blob []byte) ([]byte, error) {
+	ct, err := s.key.Open(column, profileID, string(blob))
+	if err != nil {
+		return nil, err
+	}
+	key, err := s.openvpnProfileKey()
+	if err != nil {
+		return nil, err
+	}
+	return devcrypto.Decrypt(key, string(ct), []byte(profileID))
 }
 
 // openvpnProfileMeta is the metadata clients see for an assigned profile.
@@ -150,7 +166,7 @@ func (s *Server) handleDownloadOpenVPNProfile(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	config, err := s.decryptProfile(row.ID, row.ConfigEncrypted)
+	config, err := s.decryptProfile(storagekey.OpenVPNProfile, row.ID, row.ConfigEncrypted)
 	if err != nil {
 		jsonError(w, http.StatusInternalServerError, "profile decrypt failed")
 		return

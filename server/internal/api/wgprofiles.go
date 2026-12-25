@@ -10,6 +10,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"proidentity/internal/storagekey"
 	"proidentity/internal/wgconf"
 )
 
@@ -217,7 +218,7 @@ func (s *Server) handleClaimWGProfile(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusNotFound, errWGProfileAbsent)
 		return
 	}
-	config, err := s.decryptProfile(id, row.Blob)
+	config, err := s.decryptProfile(storagekey.WireGuardProfile, id, row.Blob)
 	if err != nil {
 		jsonError(w, http.StatusInternalServerError, "profile decrypt failed")
 		return
@@ -384,7 +385,7 @@ func (s *Server) handleAdminCreateWGProfile(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	id := newUUID()
-	blob, err := s.encryptProfile(id, raw)
+	blob, err := s.encryptProfile(storagekey.WireGuardProfile, id, raw)
 	if err != nil {
 		jsonError(w, http.StatusInternalServerError, "profile encrypt failed")
 		return
@@ -442,7 +443,7 @@ func (s *Server) handleAdminUpdateWGProfile(w http.ResponseWriter, r *http.Reque
 			jsonError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		blob, err := s.encryptProfile(id, raw)
+		blob, err := s.encryptProfile(storagekey.WireGuardProfile, id, raw)
 		if err != nil {
 			jsonError(w, http.StatusInternalServerError, "profile encrypt failed")
 			return
@@ -490,7 +491,7 @@ func (s *Server) handleAdminReadWGConfig(w http.ResponseWriter, r *http.Request)
 		jsonError(w, http.StatusNotFound, errWGProfileAbsent)
 		return
 	}
-	s.writeProfileConfigForEditing(w, r, "wireguard.config.read", "wireguard_profile", id, row.Name, row.Blob)
+	s.writeProfileConfigForEditing(w, r, "wireguard.config.read", "wireguard_profile", id, row.Name, storagekey.WireGuardProfile, row.Blob)
 }
 
 // DELETE /api/v1/admin/wireguard/profiles/{id}

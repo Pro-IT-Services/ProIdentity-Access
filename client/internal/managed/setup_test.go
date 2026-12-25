@@ -18,8 +18,8 @@ func TestSetupRequiredClassification(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	var heard int
-	SetSetupRequiredHandler(func(*SetupRequiredError) { heard++ })
+	heard := map[*Client]int{}
+	SetSetupRequiredHandler(func(c *Client, _ *SetupRequiredError) { heard[c]++ })
 	defer SetSetupRequiredHandler(nil)
 
 	for name, c := range map[string]*Client{"plain": NewClient(ts.URL, "tok"), "encrypted": encryptedClient(t, ts.URL)} {
@@ -34,9 +34,9 @@ func TestSetupRequiredClassification(t *testing.T) {
 		if se.Setup.Password || !se.Setup.TwoFactor || se.Setup.Method != "proidentity" {
 			t.Errorf("%s: setup = %+v", name, se.Setup)
 		}
-	}
-	if heard != 2 {
-		t.Errorf("handler called %d times, want 2", heard)
+		if heard[c] != 1 {
+			t.Errorf("%s: handler called %d times, want 1", name, heard[c])
+		}
 	}
 }
 

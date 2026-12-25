@@ -21,11 +21,10 @@ import (
 // connected and releases it on disconnect. The config is imported as a
 // one-time tunnel, never written to disk.
 
-const (
-	wgpPrefix = "wgp:"
-	// Well inside the server's 3-minute claim lifetime.
-	wgpHeartbeatEvery = 45 * time.Second
-)
+const wgpPrefix = "wgp:"
+
+// Well inside the server's 3-minute claim lifetime. A variable so tests can shorten it.
+var wgpHeartbeatEvery = 45 * time.Second
 
 type wgpSession struct {
 	tunnelID string
@@ -56,21 +55,23 @@ func (a *App) ManagedListWireGuardProfiles() ([]WGProfileView, error) {
 	}
 	profiles, err := mc.ListWireGuardProfiles()
 	if err != nil {
-		if handled := a.handleManagedAuthError(err); handled != nil {
+		if handled := a.handleManagedAuthError(mc, err); handled != nil {
 			return nil, handled
 		}
 		if !managed.IsUnavailable(err) {
 			return nil, err
 		}
-		// The server being away doesn't mean the profiles are gone.
-		a.mMu.Lock()
-		profiles = a.mLastWGP
-		a.mMu.Unlock()
-	} else {
-		a.mMu.Lock()
-		a.mLastWGP = profiles
-		a.mMu.Unlock()
 	}
+	a.mMu.Lock()
+	switch {
+	case a.mClient != mc:
+		profiles = nil // of an earlier sign-in
+	case err != nil:
+		profiles = a.mLastWGP // the server being away doesn't mean they're gone
+	default:
+		a.mLastWGP = profiles
+	}
+	a.mMu.Unlock()
 	for _, p := range profiles {
 		views = append(views, WGProfileView{
 			ID: wgpPrefix + p.ID, Name: p.Name, Description: p.Description, Shared: p.Shared,
@@ -118,7 +119,7 @@ func (a *App) connectWGProfile(key string) error {
 		if errors.As(err, &inUse) {
 			return errors.New(wgpInUseText(inUse.Holder))
 		}
-		if handled := a.handleManagedAuthError(err); handled != nil {
+		if handled := a.handleManagedAuthError(mc, err); handled != nil {
 			return handled
 		}
 		return a.serverErr(err)
@@ -133,6 +134,13 @@ func (a *App) connectWGProfile(key string) error {
 	// "connected" right away, and the UI must see them under "wgp:<id>".
 	ctx, cancel := context.WithCancel(context.Background())
 	a.mMu.Lock()
+	if a.mClient != mc { // signed out meanwhile: nothing would end it any more
+		a.mMu.Unlock()
+		cancel()
+		a.tun.remove(tunnel.ID)
+		go releaseWGProfile(mc, id)
+		return errNotSignedIn
+	}
 	a.mWGP[id] = &wgpSession{tunnelID: tunnel.ID, name: name, stop: cancel}
 	a.mMu.Unlock()
 	if err := a.client.ConnectTunnel(tunnel.ID); err != nil {
@@ -168,8 +176,14 @@ func (a *App) teardownWGProfile(id string, release bool) {
 	if s.stop != nil {
 		s.stop()
 	}
-	a.client.DisconnectTunnel(s.tunnelID)
-	a.client.DeleteTunnel(s.tunnelID)
+	a.removeWGTunnel(id, s)
+	if release && mc != nil {
+		go releaseWGProfile(mc, id)
+	}
+}
+
+func (a *App) removeWGTunnel(id string, s *wgpSession) {
+	a.tun.remove(s.tunnelID)
 	if a.ctx != nil {
 		// The service forgot the tunnel; tell the UI under the profile's ID.
 		runtime.EventsEmit(a.ctx, ipc.EventTunnelChanged, ipc.TunnelInfo{
@@ -177,25 +191,16 @@ func (a *App) teardownWGProfile(id string, release bool) {
 			Addresses: []string{}, DNS: []string{}, Peers: []ipc.PeerInfo{},
 		})
 	}
-	if release && mc != nil {
-		go releaseWGProfile(mc, id)
-	}
 }
 
 // releaseWGProfile frees a claim, retrying briefly; if the server stays
 // unreachable the claim lapses on its own.
 func releaseWGProfile(mc *managed.Client, id string) {
-	for i := 0; i < 3; i++ {
-		if err := mc.ReleaseWireGuardProfile(id); err == nil ||
-			errors.Is(err, managed.ErrAuthInvalid) || errors.Is(err, managed.ErrDeviceRevoked) {
-			return
-		}
-		time.Sleep(3 * time.Second)
-	}
+	_ = tellServer(func() error { return mc.ReleaseWireGuardProfile(id) })
 }
 
-// releaseAllWGProfiles takes every profile down (logout, quit). With wait > 0
-// it waits up to that long for the server to free the claims.
+// releaseAllWGProfiles takes every profile down, because the app is quitting. It
+// waits up to wait for the server to free the claims.
 func (a *App) releaseAllWGProfiles(wait time.Duration) {
 	a.mMu.Lock()
 	ids := make([]string, 0, len(a.mWGP))
@@ -217,11 +222,9 @@ func (a *App) releaseAllWGProfiles(wait time.Duration) {
 		}
 		close(done)
 	}()
-	if wait > 0 {
-		select {
-		case <-done:
-		case <-time.After(wait):
-		}
+	select {
+	case <-done:
+	case <-time.After(wait):
 	}
 }
 
@@ -244,6 +247,9 @@ func (a *App) wgProfileHeartbeat(ctx context.Context, mc *managed.Client, id, tu
 			return
 		}
 		err := mc.HeartbeatWireGuardProfile(id)
+		if ctx.Err() != nil {
+			return // disconnected or signed out meanwhile: the answer is about the old connection
+		}
 		if err == nil {
 			continue
 		}
@@ -262,7 +268,7 @@ func (a *App) wgProfileHeartbeat(ctx context.Context, mc *managed.Client, id, tu
 		case errors.Is(err, managed.ErrAuthInvalid) || errors.Is(err, managed.ErrDeviceRevoked):
 			// The claim can't be renewed and would lapse while still up.
 			a.teardownWGProfile(id, false)
-			_ = a.handleManagedAuthError(err)
+			_ = a.handleManagedAuthError(mc, err)
 			return
 		default:
 			log.Printf("heartbeat for assigned WireGuard profile %s failed: %v (keeping it up)", id, err)
@@ -341,7 +347,8 @@ func withPersistentKeepalive(config string) string {
 		t := strings.TrimSpace(line)
 		if strings.HasPrefix(t, "[") {
 			flush()
-			inPeer = strings.EqualFold(strings.Trim(t, "[] "), "peer")
+			header, _, _ := strings.Cut(t, "#") // a comment can follow
+			inPeer = strings.EqualFold(strings.Trim(header, "[] "), "peer")
 			hasKA = false
 		} else if inPeer {
 			if k, _, ok := strings.Cut(t, "="); ok && strings.EqualFold(strings.TrimSpace(k), "persistentkeepalive") {

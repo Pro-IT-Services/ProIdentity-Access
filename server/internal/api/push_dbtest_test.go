@@ -207,9 +207,9 @@ func (f *fakeCloud) set(id, status string) {
 func (h *harness) pushUser(name string, isAdmin bool, password string) string {
 	h.t.Helper()
 	id := h.user(name, isAdmin, password)
-	h.db.MustExec("UPDATE users SET totp_enabled=1, totp_secret='JBSWY3DPEHPK3PXP' WHERE id=?", id)
+	h.db.MustExec("UPDATE users SET totp_enabled=1, totp_secret=? WHERE id=?", h.sealTOTP(id, "JBSWY3DPEHPK3PXP"), id)
 	for k, v := range map[string]string{"push_auth_enabled": "true", "push_auth_api_key": "pi_live_test"} {
-		h.db.MustExec("INSERT INTO settings (`key`,`value`) VALUES (?, ?) ON DUPLICATE KEY UPDATE `value`=VALUES(`value`)", k, v)
+		h.db.MustExec("INSERT INTO settings (`key`,`value`) VALUES (?, ?) ON DUPLICATE KEY UPDATE `value`=VALUES(`value`)", k, h.sealSetting(k, v))
 	}
 	resetPushAuthStateForTest()
 	h.t.Cleanup(resetPushAuthStateForTest)

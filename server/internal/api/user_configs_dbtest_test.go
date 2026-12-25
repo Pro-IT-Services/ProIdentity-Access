@@ -14,6 +14,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"proidentity/internal/auth"
+	"proidentity/internal/storagekey"
 )
 
 // profileCall runs one handler of the stored profiles as this person, without
@@ -51,12 +52,12 @@ func TestDevicesAskingAtOnceGetTheSameProfileKey(t *testing.T) {
 		}
 		close(start)
 		wg.Wait()
-		var stored []byte
-		if err := h.db.Get(&stored, "SELECT config_key FROM users WHERE id=?", u); err != nil || len(stored) != 32 {
-			t.Fatalf("stored key: %d bytes, %v", len(stored), err)
+		stored := h.opened(storagekey.ConfigKey, u, "SELECT encrypted_key FROM user_config_keys WHERE user_id=?")
+		if len(stored) != 32 {
+			t.Fatalf("stored key: %d bytes", len(stored))
 		}
 		for i, k := range keys {
-			if k != base64.StdEncoding.EncodeToString(stored) {
+			if k != base64.StdEncoding.EncodeToString([]byte(stored)) {
 				t.Fatalf("round %d: device %d didn't get the stored key", round, i)
 			}
 		}

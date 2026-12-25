@@ -75,7 +75,7 @@ func (a *App) ManagedGetDashboards(knownVersion string) (*DashboardsResult, erro
 
 	reply, err := mc.GetDashboards()
 	if err != nil {
-		if handled := a.handleManagedAuthError(err); handled != nil {
+		if handled := a.handleManagedAuthError(mc, err); handled != nil {
 			return nil, handled
 		}
 		if managed.IsSetupRequired(err) {
@@ -84,8 +84,11 @@ func (a *App) ManagedGetDashboards(knownVersion string) (*DashboardsResult, erro
 		cached := a.dashStore.Load(serverURL, username)
 		if cached.Reply != nil {
 			a.mMu.Lock()
+			defer a.mMu.Unlock()
+			if a.mClient != mc {
+				return empty, nil
+			}
 			a.mDashboards = cached.Reply
-			a.mMu.Unlock()
 			return dashboardsResult(cached.Reply, knownVersion, true, cached.FetchedAt), nil
 		}
 		return nil, a.serverErr(err)

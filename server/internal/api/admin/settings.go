@@ -7,12 +7,15 @@ import (
 
 	"github.com/jmoiron/sqlx"
 	"proidentity/internal/notify"
+	"proidentity/internal/storagekey"
 )
 
 type SettingsHandler struct {
 	DB *sqlx.DB
 	// Notify may be nil: its methods then do nothing.
 	Notify *notify.Service
+	// Key encrypts the settings that are secrets.
+	Key *storagekey.Key
 	// Confirm checks that a guarded change is really the admin's.
 	Confirm ConfirmFunc
 	// PushTurnedOn is told when push approval is switched on or gets a new key.
@@ -21,8 +24,9 @@ type SettingsHandler struct {
 
 const configuredSecretMarker = "__configured__"
 
+// secretSettings are stored encrypted, and never shown.
 var secretSettings = map[string]bool{
-	"push_auth_api_key":     true,
+	storagekey.PushAPIKey: true,
 }
 
 // guardedSettings decide where sign-in approvals and passkeys are verified.
@@ -182,6 +186,12 @@ func (h *SettingsHandler) Update(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Rollback()
 	for k, v := range values {
+		if secretSettings[k] {
+			if v, err = h.Key.Seal(storagekey.Setting, k, []byte(v)); err != nil {
+				jsonError(w, http.StatusInternalServerError, "failed to update settings")
+				return
+			}
+		}
 		if _, err := tx.Exec("INSERT INTO settings (`key`, `value`) VALUES (?, ?) ON DUPLICATE KEY UPDATE `value`=?", k, v, v); err != nil {
 			jsonError(w, http.StatusInternalServerError, "failed to update settings")
 			return
@@ -220,6 +230,14 @@ func (h *SettingsHandler) Update(w http.ResponseWriter, r *http.Request) {
 func (h *SettingsHandler) currentValue(key string) string {
 	var v string
 	_ = h.DB.Get(&v, "SELECT `value` FROM settings WHERE `key`=?", key)
+	if secretSettings[key] && v != "" {
+		// One that can't be opened isn't what the admin entered, so any is a change.
+		plain, err := h.Key.Open(storagekey.Setting, key, v)
+		if err != nil {
+			return ""
+		}
+		v = string(plain)
+	}
 	if n, err := validateSettingValue(key, v); err == nil {
 		return n
 	}

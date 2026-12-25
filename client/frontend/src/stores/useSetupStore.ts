@@ -1,6 +1,7 @@
 import { create } from 'zustand'
 import * as api from '../wailsbridge'
 import { errorText } from '../lib/errorText'
+import { serverChanged } from './useManagedStore'
 
 type SetupStep = 'mode' | 'server' | 'register' | 'login' | 'done'
 type AppMode = 'standalone' | 'managed' | null
@@ -85,6 +86,7 @@ export const useSetupStore = create<SetupStore>((set, get) => ({
     const { serverURL } = get()
     if (serverURL.trim()) {
       await api.managedSaveServerURL(serverURL)
+      void serverChanged()
     }
     await get().ensureDeviceName()
   },
@@ -110,6 +112,7 @@ export const useSetupStore = create<SetupStore>((set, get) => ({
     try {
       await api.managedSaveServerURL(serverURL)
       await api.managedRegisterDevice(serverURL, deviceName)
+      void serverChanged()
       set({ loading: false, step: 'login' })
     } catch (e) {
       set({ loading: false, error: errorText(e) })

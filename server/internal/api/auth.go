@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"strings"
 	"sync"
@@ -21,6 +22,7 @@ import (
 	"proidentity/internal/auth"
 	"proidentity/internal/model"
 	"proidentity/internal/notify"
+	"proidentity/internal/storagekey"
 )
 
 // WebAuthn pending sessions (stored in memory, expire after 5 min)
@@ -503,11 +505,11 @@ const usedCodeMessage = "invalid 2FA code, or one that was already used: wait fo
 // checkTOTP validates code against the user's active secret and consumes its
 // time step for purpose (see totpPurposes): a later call for the same purpose
 // only accepts a code from a later step, so an observed code can't be replayed.
-func checkTOTP(userID, purpose string, secret *string, code string) bool {
-	if _, known := totpPurposes[purpose]; !known || secret == nil || *secret == "" {
+func checkTOTP(userID, purpose, secret, code string) bool {
+	if _, known := totpPurposes[purpose]; !known || secret == "" {
 		return false
 	}
-	step, ok := auth.MatchTOTPStep(*secret, strings.TrimSpace(code), time.Now())
+	step, ok := auth.MatchTOTPStep(secret, strings.TrimSpace(code), time.Now())
 	if !ok {
 		return false
 	}
@@ -762,7 +764,10 @@ func (s *Server) handleTOTPSetup(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusInternalServerError, "generate totp failed")
 		return
 	}
-	_, err = s.db.Exec("UPDATE users SET totp_pending_secret=? WHERE id=?", secret, claims.UserID)
+	stored, err := s.key.Seal(storagekey.TOTPPendingSecret, claims.UserID, []byte(secret))
+	if err == nil {
+		_, err = s.db.Exec("UPDATE users SET totp_pending_secret=? WHERE id=?", stored, claims.UserID)
+	}
 	if err != nil {
 		jsonError(w, http.StatusInternalServerError, "store secret failed")
 		return
@@ -781,8 +786,8 @@ func (s *Server) handleTOTPConfirm(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	claims := claimsFrom(r)
-	var secret *string
-	if err := s.db.Get(&secret, "SELECT totp_pending_secret FROM users WHERE id=?", claims.UserID); err != nil || secret == nil {
+	var pending *string
+	if err := s.db.Get(&pending, "SELECT totp_pending_secret FROM users WHERE id=?", claims.UserID); err != nil || pending == nil {
 		jsonError(w, http.StatusBadRequest, "no pending TOTP setup")
 		return
 	}
@@ -791,7 +796,18 @@ func (s *Server) handleTOTPConfirm(w http.ResponseWriter, r *http.Request) {
 	if !s.mayAdd2FA(w, claims.UserID, req.Password) {
 		return
 	}
-	step, ok := auth.MatchTOTPStep(*secret, strings.TrimSpace(req.Code), time.Now())
+	// Moved to its new column, it is encrypted for that one.
+	stored := ""
+	secret, err := s.key.Open(storagekey.TOTPPendingSecret, claims.UserID, *pending)
+	if err == nil {
+		stored, err = s.key.Seal(storagekey.TOTPSecret, claims.UserID, secret)
+	}
+	if err != nil {
+		log.Printf("2FA setup of user %s: %v", claims.UserID, err)
+		jsonError(w, http.StatusInternalServerError, "enable totp failed")
+		return
+	}
+	step, ok := auth.MatchTOTPStep(string(secret), strings.TrimSpace(req.Code), time.Now())
 	if !ok {
 		jsonError(w, http.StatusBadRequest, "invalid code")
 		return
@@ -799,7 +815,7 @@ func (s *Server) handleTOTPConfirm(w http.ResponseWriter, r *http.Request) {
 	// The secret the code was checked against, even if another one was begun
 	// since.
 	token, ok := s.changeOwnCredentials(w, claims, "enable totp failed",
-		"totp_secret=?, totp_pending_secret=NULL, totp_enabled=1, totp_method=?, setup_complete=1", *secret, totpMethodLocal)
+		"totp_secret=?, totp_pending_secret=NULL, totp_enabled=1, totp_method=?, setup_complete=1", stored, totpMethodLocal)
 	if !ok {
 		return
 	}

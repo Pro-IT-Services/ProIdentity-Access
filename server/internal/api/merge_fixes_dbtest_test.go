@@ -107,10 +107,10 @@ func TestRequiring2FAEndsOlderSignInsThatStillHaveToSetItUp(t *testing.T) {
 	never := h.user("never", false, "pw")
 	h.db.MustExec("UPDATE users SET setup_complete=0 WHERE id=?", never)
 	off := h.user("turned-off", false, "pw")
-	h.db.MustExec("UPDATE users SET totp_enabled=1, totp_secret=? WHERE id=?", confirmSecret, off)
+	h.db.MustExec("UPDATE users SET totp_enabled=1, totp_secret=? WHERE id=?", h.sealTOTP(off, confirmSecret), off)
 	h.expect(200, "POST", "/api/v1/auth/totp/disable", off, map[string]string{"code": mustCode(t, confirmSecret)})
 	done := h.user("done", false, "pw")
-	h.db.MustExec("UPDATE users SET totp_enabled=1, totp_secret=? WHERE id=?", confirmSecret, done)
+	h.db.MustExec("UPDATE users SET totp_enabled=1, totp_secret=? WHERE id=?", h.sealTOTP(done, confirmSecret), done)
 
 	before := map[string]int{}
 	for _, id := range []string{boss, never, off, done} {
@@ -120,7 +120,7 @@ func TestRequiring2FAEndsOlderSignInsThatStillHaveToSetItUp(t *testing.T) {
 	// and then nobody could turn it off again.
 	on := map[string]string{"require_2fa": "true", "admin_password": "boss-password"}
 	h.expect(409, "PUT", "/api/v1/admin/settings", boss, on)
-	h.db.MustExec("UPDATE users SET totp_enabled=1, totp_secret=?, setup_complete=1 WHERE id=?", confirmSecret, boss)
+	h.db.MustExec("UPDATE users SET totp_enabled=1, totp_secret=?, setup_complete=1 WHERE id=?", h.sealTOTP(boss, confirmSecret), boss)
 	h.expect(200, "PUT", "/api/v1/admin/settings", boss, map[string]string{"require_2fa": "true", "admin_totp_code": mustCode(t, confirmSecret)})
 	for id, want := range map[string]int{boss: 0, never: 1, off: 1, done: 0} {
 		if got := h.tokenVersion(id) - before[id]; got != want {

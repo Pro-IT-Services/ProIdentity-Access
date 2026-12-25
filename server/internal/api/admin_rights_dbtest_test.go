@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"proidentity/internal/auth"
 	"proidentity/internal/devcrypto"
+	"proidentity/internal/storagekey"
 )
 
 // withFields returns body plus more, for a request that also carries a proof.
@@ -322,7 +323,7 @@ func TestProfilesUsingTheComputersCertificates(t *testing.T) {
 	}
 
 	id := uuid.New().String()
-	blob, err := h.srv.encryptProfile(id, old)
+	blob, err := h.srv.encryptProfile(storagekey.OpenVPNProfile, id, old)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -338,7 +339,7 @@ func TestProfilesUsingTheComputersCertificates(t *testing.T) {
 	serverPriv, serverPub, _ := devcrypto.GenerateKeyPair()
 	device := uuid.New().String()
 	h.db.MustExec(`INSERT INTO installations (id, device_name, client_public_key, server_private_key, server_public_key, user_id, is_active)
-		VALUES (?, 'laptop', ?, ?, ?, ?, 1)`, device, clientPub, serverPriv, serverPub, alice)
+		VALUES (?, 'laptop', ?, ?, ?, ?, 1)`, device, clientPub, h.sealDevice(device, serverPriv), serverPub, alice)
 	bound := h.issue(alice, auth.TokenBinding{DeviceID: device})
 	download := func() int {
 		code, _ := h.send("GET", "/api/v1/openvpn/profiles/"+id+"/config", bound, map[string]string{"X-Device-ID": device}, "")

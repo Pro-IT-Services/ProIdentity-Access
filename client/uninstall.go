@@ -2,16 +2,20 @@ package main
 
 import (
 	"errors"
+	"log"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 
+	"github.com/wailsapp/wails/v2/pkg/runtime"
+
 	"wg-client/internal/secretstore"
 )
 
-// What uninstalling on macOS consists of, apart from the calls to macOS itself
-// (uninstall_darwin.go). It has no build tag so that it's tested everywhere.
+// What uninstalling consists of, apart from the calls to macOS and Windows themselves
+// (uninstall_darwin.go, uninstall_windows.go). It has no build tag so that it's tested
+// everywhere. The scripts are for macOS.
 
 // uninstallScript is what root runs. The app's login item isn't stopped here: if
 // macOS started the app at sign-in, that would end the app, and this script with
@@ -66,13 +70,33 @@ func uninstallError(output string) error {
 	return errors.New(tr("err.uninstallFailed") + " " + strings.TrimSpace(output))
 }
 
+// removeDataAndQuit is the end of an uninstall: it deletes what the app keeps for this
+// user and quits the app. last is the very last thing the app does.
+func (a *App) removeDataAndQuit(keepTunnels bool, last func()) {
+	forget := func() {
+		if err := removeUserData(keepTunnels); err != nil {
+			log.Printf("uninstall: remove the user's data: %v", err)
+		}
+	}
+	forget()
+	a.mMu.Lock()
+	a.atExit = func() {
+		forget() // again: a request still running may have saved something
+		last()
+	}
+	a.mMu.Unlock()
+	if a.ctx != nil {
+		runtime.Quit(a.ctx)
+	}
+}
+
 // removeUserData deletes what the app keeps for this user of the computer: its
 // secrets and its folder. With keepTunnels, what imported tunnels need stays: the
 // key of the service's tunnel files and the OpenVPN profiles, but no passwords.
-//
-// listed are the names of the secrets found in the system's store. Passwords saved
-// for assigned profiles can't be found in another way.
-func removeUserData(keepTunnels bool, listed []string) error {
+func removeUserData(keepTunnels bool) error {
+	// Passwords saved for assigned profiles can't be found in another way.
+	listed, err := secretstore.Names()
+	failed := []error{err}
 	names := append([]string{
 		secretstore.ManagedToken, secretstore.ManagedClientPrivKey, secretstore.ManagedServerPublicKey, secretstore.DaemonConfigKey,
 	}, listed...)
@@ -80,7 +104,6 @@ func removeUserData(keepTunnels bool, listed []string) error {
 		names = append(names, ovpnCfgKey(p.ID), ovpnPwKey(p.ID), ovpnUserKey(p.ID), ovpnKeyPassKey(p.ID))
 	}
 	slices.Sort(names)
-	var failed []error
 	for _, name := range slices.Compact(names) {
 		if keepTunnels && (name == secretstore.DaemonConfigKey || strings.HasPrefix(name, ovpnCfgKey(""))) {
 			continue

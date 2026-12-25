@@ -35,8 +35,12 @@ func (t *trouble) write(w http.ResponseWriter) {
 // no key any more to check them with.
 var errNotSetUp = errors.New("no ProIdentity API key")
 
-// askTrouble explains why ProIdentity gave no answer to a question about a
-// person. so is what that means for them ("your code couldn't be checked").
+// errSecretUnusable: the person's stored secret isn't one that this server
+// encrypted for them, so no code can be checked with it.
+var errSecretUnusable = errors.New("the stored secret can't be used")
+
+// askTrouble explains why there is no answer to a question about a person, mostly
+// because ProIdentity gave none. so is what that means for them ("your code couldn't be checked").
 func askTrouble(err error, so string) *trouble {
 	t := &trouble{status: http.StatusServiceUnavailable}
 	wait, limited := pushauth.RateLimited(err)
@@ -49,6 +53,9 @@ func askTrouble(err error, so string) *trouble {
 	case errors.Is(err, errNotSetUp):
 		t.reason = "not_set_up"
 		why, then = "This server isn't connected to ProIdentity", "Ask your administrator."
+	case errors.Is(err, errSecretUnusable):
+		t.reason = "secret_unusable"
+		why, then = "This server can't use what it has stored for your account", "Tell your administrator."
 	case !refused:
 		t.reason = "unreachable"
 		why, then = "ProIdentity can't be reached right now", "Try again in a few minutes."

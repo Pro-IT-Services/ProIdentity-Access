@@ -440,7 +440,7 @@ func (a *App) endUserConfigTunnel(key, tunnelID string) bool {
 	a.tun.remove(tunnelID)
 	if a.ctx != nil {
 		// The service forgot the tunnel; tell the UI under the profile's ID.
-		runtime.EventsEmit(a.ctx, ipc.EventTunnelChanged, ipc.TunnelInfo{
+		emitEvent(a.ctx, ipc.EventTunnelChanged, ipc.TunnelInfo{
 			ID: key, Name: name, Status: ipc.StatusDisconnected,
 			Addresses: []string{}, DNS: []string{}, Peers: []ipc.PeerInfo{},
 		})

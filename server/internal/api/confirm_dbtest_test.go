@@ -119,7 +119,7 @@ func TestOtherApprovalsCannotConfirmAndTheReverse(t *testing.T) {
 func TestSomeoneElsesApprovalCannotConfirm(t *testing.T) {
 	h, cloud, admin := confirmAdminSetup(t)
 	second := h.pushUser("second-admin", true, "pw")
-	h.db.MustExec("UPDATE users SET totp_enabled=1, totp_secret=? WHERE id=?", confirmSecret, admin)
+	h.db.MustExec("UPDATE users SET totp_enabled=1, totp_secret=? WHERE id=?", h.sealTOTP(admin, confirmSecret), admin)
 	id := h.confirmPush(second, "security_settings")
 	cloud.set(id, "approved")
 	h.expect(401, "PUT", "/api/v1/admin/settings", admin, guarded("100", map[string]string{"admin_push_id": id}))
@@ -143,7 +143,7 @@ func TestGuessingTheConfirmationCodeIsLimited(t *testing.T) {
 func TestTheOtherProtectedChangesUseTheSameCheck(t *testing.T) {
 	h, cloud, admin := confirmAdminSetup(t)
 	target := h.user("has-2fa", false, "pw")
-	h.db.MustExec("UPDATE users SET totp_enabled=1, totp_secret=?, notify_login=1 WHERE id=?", confirmSecret, target)
+	h.db.MustExec("UPDATE users SET totp_enabled=1, totp_secret=?, notify_login=1 WHERE id=?", h.sealTOTP(target, confirmSecret), target)
 
 	path := "/api/v1/admin/users/" + target
 	h.expect(401, "PUT", path, admin, map[string]any{"disable_totp": true, "admin_password": "admin-password"})

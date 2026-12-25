@@ -1,12 +1,12 @@
 {
   "platform": "darwin-arm64",
-  "version": "0.7.38",
-  "filename": "ProIdentity-Access-0.7.38.pkg",
-  "url": "/api/v1/client-updates/darwin-arm64/ProIdentity-Access-0.7.38.pkg",
-  "sha256": "ebda31a38dc6456ac7143efc7d62e4f878c2e10fc4389574c59c37d9f0f84732",
-  "size": 10240770,
-  "published_at": "2026-12-25T01:10:40Z",
+  "version": "0.7.39",
+  "filename": "ProIdentity-Access-0.7.39.pkg",
+  "url": "/api/v1/client-updates/darwin-arm64/ProIdentity-Access-0.7.39.pkg",
+  "sha256": "bc4a022b4b4d9feeb5990d9c6b4e1316418d759c7213652d9b167fb155601cfd",
+  "size": 10289922,
+  "published_at": "2026-12-25T11:49:34Z",
   "mandatory": false,
-  "signature": "cCo1wMR6ctHsWpGo/NianwqLMkY77I8toB/Ht1QX8/TfKRR3I8VUEWEmMimby03Fm+YC0pEKSF9F9EpoK8nlAg==",
-  "latest_version": "0.7.38"
+  "signature": "Qu6uYwRsaxSICgMnCJ0DLE83ouFx1Tdg2S1wQtu/F8oL28+yZl7TKFixgMqPiZ5UvfuBaaH2+sdoAjQyWhXPDA==",
+  "latest_version": "0.7.39"
 }

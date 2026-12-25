@@ -511,6 +511,10 @@ func (c *Client) ListUserConfigs() ([]UserConfigInfo, error) {
 	if err := c.getAuth("/user/configs", &configs); err != nil {
 		return nil, err
 	}
+	if configs == nil {
+		// null, not an empty list: what is missing in a list counts as deleted.
+		return nil, &UnavailableError{Status: http.StatusOK}
+	}
 	return configs, nil
 }
 
@@ -528,15 +532,24 @@ func (c *Client) UploadUserConfig(name string, encryptedContent []byte) (string,
 	if err := c.postAuth("/user/configs", body, &resp); err != nil {
 		return "", err
 	}
+	if resp.ID == "" {
+		return "", &UnavailableError{Status: http.StatusOK} // as good as no answer
+	}
 	return resp.ID, nil
 }
 
-// DownloadUserConfig fetches the encrypted content for a config by ID.
+// DownloadUserConfig fetches the encrypted content for a config by ID. A 404 comes
+// back as UnavailableError: servers up to 0.7.37 answer that also when reading failed,
+// so only the list says whether the config was deleted.
 func (c *Client) DownloadUserConfig(id string) ([]byte, error) {
 	var resp struct {
 		EncryptedContent string `json:"encrypted_content"`
 	}
 	if err := c.getAuth("/user/configs/"+id, &resp); err != nil {
+		var apiErr *APIError
+		if errors.As(err, &apiErr) && apiErr.Status == http.StatusNotFound {
+			return nil, &UnavailableError{Status: apiErr.Status}
+		}
 		return nil, err
 	}
 	return base64.StdEncoding.DecodeString(resp.EncryptedContent)
@@ -635,7 +648,7 @@ func (c *Client) do(method, path string, headers map[string]string, body any, ou
 				return &UnavailableError{Status: res.StatusCode}
 			}
 			if json.Unmarshal(respBytes, &plainErr) == nil && plainErr.Error != "" {
-				return classifyHTTPError(res.StatusCode, plainErr.Error, respBytes, authRequest)
+				return c.classifyHTTPError(res.StatusCode, plainErr.Error, respBytes, authRequest)
 			}
 			return fmt.Errorf("decrypt response: %w", err)
 		}
@@ -647,7 +660,7 @@ func (c *Client) do(method, path string, headers map[string]string, body any, ou
 			Error string `json:"error"`
 		}
 		json.Unmarshal(respBytes, &errResp)
-		return classifyHTTPError(res.StatusCode, errResp.Error, respBytes, authRequest)
+		return c.classifyHTTPError(res.StatusCode, errResp.Error, respBytes, authRequest)
 	}
 
 	if out != nil {
@@ -661,11 +674,11 @@ func (c *Client) do(method, path string, headers map[string]string, body any, ou
 // classifyHTTPError turns an error response into what it means for the app.
 // msg is the "error" field of our server's JSON body; it is empty when something
 // else answered, so a proxy's 401 or 403 page can't end a session.
-func classifyHTTPError(status int, msg string, body []byte, authRequest bool) error {
+func (c *Client) classifyHTTPError(status int, msg string, body []byte, authRequest bool) error {
 	if authRequest {
 		if se := setupRequiredErr(status, msg, body); se != nil {
 			if h := setupRequiredHandler; h != nil {
-				h(se)
+				h(c, se)
 			}
 			return se
 		}

@@ -11,13 +11,13 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 	"golang.org/x/crypto/curve25519"
-	wgcrypto "wg-client/internal/crypto"
 	"wg-client/internal/dashboard"
 	"wg-client/internal/ipc"
 	"wg-client/internal/localnet"
@@ -45,13 +45,18 @@ type App struct {
 	mSessions          map[string]*activeSession    // serverID → active session
 	mConfigKey         []byte                       // user's server-side config key (cached in memory)
 	mUserConfigs       map[string]string            // "uconf:{serverID}" → config name
+	mListAsked         int                          // how often the server was asked for the shared profiles
+	mListTaken         int                          // which of these answers the list is from
 	mUserConfigTunnels map[string]string            // "uconf:{serverID}" → ephemeral daemon tunnel ID (connected only)
+	mStoring           map[string]bool              // profiles being shared, imported for all devices or deleted here
+	mSent              map[string][]*sentProfile    // copies that may be on the server although it failed, by the page that sent them
 	mWGP               map[string]*wgpSession       // assigned WireGuard profile ID → its connection (connected only)
 	mWatch             map[string]*tunnelWatch      // one-time daemon tunnel ID → what was last seen of it
 	tun                tunnelAccess                 // how app_sleep.go looks at and removes tunnels
 	mPollCancel        context.CancelFunc           // cancels background poll loop
 	mAllowImport       bool                         // server policy: may the user import personal profiles
 	mConnecting        map[string]bool              // connections being brought up, by server or profile
+	mStarted           map[string]*managed.Client   // tunnels of VPN sessions and assigned OpenVPN connections → the sign-in that started them
 	mServerDownSince   time.Time                    // when the server stopped answering; zero while it answers
 	mServerHTTPStatus  int                          // what answered instead of it, 0 = nothing
 	mLastOVPN          []managed.OpenVPNProfileInfo // last assigned lists, shown while the server can't be reached
@@ -76,9 +81,13 @@ type App struct {
 }
 
 func NewApp() *App {
-	settings, _ := managed.LoadSettings()
-	if settings == nil {
+	settings, err := managed.LoadSettings()
+	if err != nil { // says nothing about who is signed in
 		settings = &managed.Settings{}
+	} else if settings.Username == "" {
+		forgetAssignedPasswords() // up to 0.7.38 signing out left them
+	} else {
+		_, _ = secretstore.Names() // deletes what couldn't be deleted when somebody left
 	}
 	a := &App{
 		client:             ipc.NewClient(),
@@ -87,8 +96,11 @@ func NewApp() *App {
 		mUserConfigs:       make(map[string]string),
 		mUserConfigTunnels: make(map[string]string),
 		mWGP:               make(map[string]*wgpSession),
-		mAllowImport:       true, // allowed until the server says otherwise
+		mAllowImport:       !settings.ImportsOff, // until the server says otherwise
 		mConnecting:        make(map[string]bool),
+		mStoring:           make(map[string]bool),
+		mSent:              make(map[string][]*sentProfile),
+		mStarted:           make(map[string]*managed.Client),
 		pollKick:           make(chan struct{}, 1),
 		dashStore:          dashboard.NewStore(managed.DataDir()),
 		localNetKick:       make(chan struct{}, 1),
@@ -231,6 +243,8 @@ func (a *App) tryConnect() {
 				if mc != nil {
 					go a.syncServerConfigs(mc)
 					a.startPollLoop(mc)
+				} else {
+					a.endAssignedOpenVPN() // the sign-in ended when the service couldn't be asked
 				}
 				return
 			}
@@ -342,6 +356,13 @@ func (a *App) ListTunnels() ([]ipc.TunnelInfo, error) {
 		daemonToWGP[sess.tunnelID] = wgpPrefix + id
 	}
 	mc := a.mClient
+	// One-time tunnels are shown when this app knows them, or while they come up for the
+	// current sign-in. Others are of one that has ended and go in a moment; the next
+	// person must not see their names.
+	tunnels = slices.DeleteFunc(tunnels, func(t ipc.TunnelInfo) bool {
+		known := managedIDs[t.ID] || daemonToUconf[t.ID] != "" || daemonToWGP[t.ID] != ""
+		return t.Ephemeral && !known && !a.ofThisSignInLocked(t.ID)
+	})
 	a.mMu.Unlock()
 
 	// Translate daemon tunnels: replace daemon IDs for user-config tunnels with "uconf:X"
@@ -375,60 +396,32 @@ func (a *App) ListTunnels() ([]ipc.TunnelInfo, error) {
 	return tunnels, nil
 }
 
-// ImportTunnel imports a WireGuard config. In managed mode the config is uploaded
-// to the server (encrypted) and stored only in memory — never written to disk.
-// In standalone mode it is stored permanently in the daemon.
+// ImportTunnel imports a WireGuard config that stays on this device: the daemon
+// stores it. ImportSharedTunnel is for one on all of the person's devices.
 func (a *App) ImportTunnel(name, configContent string) (*ipc.TunnelInfo, error) {
 	if err := a.ensureConnected(); err != nil {
 		return nil, err
 	}
 
+	// The server refuses only what it is asked to store.
 	a.mMu.Lock()
-	mc := a.mClient
+	turnedOff := a.mSettings.ServerURL != "" && !a.mAllowImport
 	a.mMu.Unlock()
-
-	if mc != nil {
-		// Managed mode: upload to server, do NOT store in daemon
-		key, err := a.getOrFetchConfigKey(mc)
-		if err != nil {
-			return nil, fmt.Errorf("get config key: %w", err)
-		}
-		encrypted, err := wgcrypto.EncryptAES256GCM(key, []byte(configContent))
-		if err != nil {
-			return nil, fmt.Errorf("encrypt config: %w", err)
-		}
-		serverID, err := mc.UploadUserConfig(name, encrypted)
-		if err != nil {
-			if handled := a.handleManagedAuthError(err); handled != nil {
-				return nil, handled
-			}
-			if managed.IsUnavailable(err) {
-				return nil, a.serverErr(err)
-			}
-			return nil, fmt.Errorf("upload config to server: %w", err)
-		}
-		uconfKey := "uconf:" + serverID
-		a.mMu.Lock()
-		a.mUserConfigs[uconfKey] = name
-		a.mMu.Unlock()
-		log.Printf("imported config %q → server (id=%s)", name, serverID)
-		// Non-nil slices so the frontend never sees JSON null for these arrays.
-		return &ipc.TunnelInfo{
-			ID:        uconfKey,
-			Name:      name,
-			Status:    ipc.StatusDisconnected,
-			Addresses: []string{},
-			DNS:       []string{},
-			Peers:     []ipc.PeerInfo{},
-		}, nil
+	if turnedOff {
+		return nil, errors.New(tr("err.importsOff"))
+	}
+	if _, err := checkProfile(configContent); err != nil {
+		return nil, err
 	}
 
-	// Standalone mode: store permanently in daemon
 	if err := a.ensureDaemonEncryptionKey(); err != nil {
 		return nil, err
 	}
 	tunnel, err := a.client.ImportTunnel(name, configContent)
 	if err != nil {
+		if err.Error() == ipc.ErrNotSaved.Error() {
+			return nil, errors.New(tr("err.profileNotSaved"))
+		}
 		return nil, err
 	}
 	return sanitizeTunnelInfo(tunnel), nil
@@ -439,37 +432,22 @@ func (a *App) DeleteTunnel(id string) error {
 		return err
 	}
 
-	if strings.HasPrefix(id, "uconf:") {
-		serverID := strings.TrimPrefix(id, "uconf:")
-		a.mMu.Lock()
-		tID := a.mUserConfigTunnels[id]
-		delete(a.mUserConfigs, id)
-		delete(a.mUserConfigTunnels, id)
-		mc := a.mClient
-		a.mMu.Unlock()
-		// Disconnect and delete ephemeral tunnel if connected
-		if tID != "" {
-			a.client.DisconnectTunnel(tID)
-			a.client.DeleteTunnel(tID)
-		}
-		// Delete from server
-		if mc != nil {
-			go func() {
-				if err := mc.DeleteUserConfig(serverID); err != nil {
-					if a.handleManagedAuthError(err) != nil {
-						return
-					}
-					log.Printf("warn: delete server config %s: %v", serverID, err)
-				}
-			}()
-		}
-		return nil
+	if strings.HasPrefix(id, uconfPrefix) {
+		return a.deleteSharedProfile(id)
 	}
 	if strings.HasPrefix(id, wgpPrefix) {
 		return errors.New(tr("err.wgProfileNoDelete"))
 	}
 
-	return a.client.DeleteTunnel(id)
+	done, err := a.claimProfile(id)
+	if err != nil {
+		return err
+	}
+	defer done()
+	if err = a.client.DeleteTunnel(id); err != nil && err.Error() == ipc.ErrNotDeleted.Error() {
+		return errors.New(tr("err.profileNotDeleted"))
+	}
+	return err
 }
 
 // ConnectTunnel connects a tunnel. For "uconf:X" IDs (server-stored configs),
@@ -486,6 +464,9 @@ func (a *App) ConnectTunnel(id string) error {
 		return a.connectWGProfile(id)
 	}
 
+	if err := a.checkNotShared(id); err != nil {
+		return err
+	}
 	return a.client.ConnectTunnel(id)
 }
 
@@ -522,10 +503,7 @@ func (a *App) connectUserConfig(uconfKey string) error {
 		return err
 	})
 	if err != nil {
-		if managed.IsUnavailable(err) {
-			return a.serverErr(err)
-		}
-		return fmt.Errorf("get config key: %w", err)
+		return a.sharedProfileErr(mc, err)
 	}
 
 	// Download and decrypt config from server
@@ -534,35 +512,55 @@ func (a *App) connectUserConfig(uconfKey string) error {
 		encrypted, err = mc.DownloadUserConfig(serverID)
 		return err
 	})
-	if err != nil {
-		if handled := a.handleManagedAuthError(err); handled != nil {
-			return handled
-		}
-		if managed.IsUnavailable(err) {
-			return a.serverErr(err)
-		}
-		return fmt.Errorf("download config: %w", err)
+	var notGiven *managed.UnavailableError
+	if errors.As(err, &notGiven) && notGiven.Status == http.StatusNotFound {
+		return a.whyNotGiven(mc, uconfKey, name, err)
 	}
-	plain, err := wgcrypto.DecryptAES256GCM(key, encrypted)
 	if err != nil {
-		return fmt.Errorf("decrypt config: %w", err)
+		return a.sharedProfileErr(mc, err)
+	}
+	plain, err := openProfile(key, encrypted)
+	if err != nil && !oldAndroidFormat(encrypted) {
+		// The key kept here can be out of date. Only a profile that doesn't open with
+		// the one the server has now can't be opened.
+		if key, err = a.fetchConfigKey(mc); err != nil {
+			return a.sharedProfileErr(mc, err)
+		}
+		plain, err = openProfile(key, encrypted)
+	}
+	if err != nil {
+		return err
 	}
 
-	// Import as ephemeral tunnel (not saved to disk)
-	tunnel, err := a.client.ImportEphemeralTunnel(name, string(plain))
+	// Import as ephemeral tunnel (not saved to disk). Those are dropped after some
+	// minutes without a packet, see withPersistentKeepalive.
+	tunnel, err := a.client.ImportEphemeralTunnel(name, withPersistentKeepalive(string(plain)))
 	if err != nil {
 		return fmt.Errorf("import ephemeral tunnel: %w", err)
 	}
 
-	// Connect
-	if err := a.client.ConnectTunnel(tunnel.ID); err != nil {
-		a.client.DeleteTunnel(tunnel.ID)
-		return fmt.Errorf("connect tunnel: %w", err)
+	// Known before it connects: signing out, or deleting the profile on another
+	// device, has to find it from now on. What happened until now shows here.
+	a.mMu.Lock()
+	_, listed := a.mUserConfigs[uconfKey]
+	if listed {
+		a.mUserConfigTunnels[uconfKey] = tunnel.ID
+	}
+	signedOut := a.mClient != mc
+	a.mMu.Unlock()
+	if !listed {
+		a.tun.remove(tunnel.ID)
+		if signedOut {
+			return fmt.Errorf("not logged in")
+		}
+		return a.goneErr(name)
 	}
 
-	a.mMu.Lock()
-	a.mUserConfigTunnels[uconfKey] = tunnel.ID
-	a.mMu.Unlock()
+	// Connect
+	if err := a.client.ConnectTunnel(tunnel.ID); err != nil {
+		a.endUserConfigTunnel(uconfKey, tunnel.ID)
+		return err
+	}
 
 	log.Printf("connected user config %q (server=%s → daemon=%s)", name, serverID, tunnel.ID)
 	return nil
@@ -687,41 +685,61 @@ func (a *App) refreshManagedInfo() {
 		return
 	}
 	a.mMu.Lock()
+	defer a.mMu.Unlock()
+	if a.mSettings.ServerURL != url {
+		return // about a server the app no longer uses
+	}
 	if info.VPNName != "" {
 		a.mSettings.VPNName = info.VPNName
 	}
-	a.mAllowImport = info.PersonalImportAllowed()
-	a.mMu.Unlock()
+	a.setImportPolicyLocked(info.PersonalImportAllowed())
+}
+
+// setImportPolicyLocked takes in whether the administrator allows imports. It is
+// saved: at the next start the server can be away. Called with mMu held.
+func (a *App) setImportPolicyLocked(allowed bool) {
+	a.mAllowImport = allowed
+	if a.mSettings.ImportsOff != allowed {
+		return // saved like this already
+	}
+	a.mSettings.ImportsOff = !allowed
+	if err := a.mSettings.Save(); err != nil {
+		log.Printf("save the import policy: %v", err)
+	}
 }
 
 // ManagedSaveServerURL updates the management server URL and fetches the VPN name.
 func (a *App) ManagedSaveServerURL(serverURL string) error {
 	serverURL = managed.NormalizeServerURL(serverURL)
 	a.mMu.Lock()
-	if a.mClient != nil && a.mClient.BaseURL != serverURL {
-		a.forgetDashboardsLocked() // the old account's, so before the URL changes
-	}
-	a.mSettings.ServerURL = serverURL
-	if a.mClient != nil && a.mClient.BaseURL != serverURL {
-		a.mSettings.Token = ""
-		a.mSettings.Username = ""
-		a.mSettings.IsAdmin = false
-		a.mClient = nil
-	}
+	finish := a.setServerLocked(serverURL)
 	a.mMu.Unlock()
+	finish()
 
 	if info, err := managed.NewClient(serverURL, "").GetInfo(); err == nil {
 		a.mMu.Lock()
 		if info.VPNName != "" {
 			a.mSettings.VPNName = info.VPNName
 		}
-		a.mAllowImport = info.PersonalImportAllowed()
+		a.setImportPolicyLocked(info.PersonalImportAllowed())
 		a.mMu.Unlock()
 	}
 
 	a.mMu.Lock()
 	defer a.mMu.Unlock()
 	return a.mSettings.Save()
+}
+
+// setServerLocked changes the server's address. That signs the person out of the old
+// server, also when the sign-in had already run out. Called with mMu held; finish is
+// for when it is free again, see endSignInLocked.
+func (a *App) setServerLocked(serverURL string) (finish func()) {
+	finish = func() {}
+	if managed.NormalizeServerURL(a.mSettings.ServerURL) != serverURL {
+		finish = a.signOutLocked()
+	}
+	a.mSettings.ServerURL = serverURL
+	return finish
 }
 
 // ManagedLogin authenticates with the management server.
@@ -752,7 +770,7 @@ func (a *App) ManagedLogin(username, password, totpCode string) (*ManagedLoginRe
 
 	resp, err := loginClient.Login(username, password, totpCode)
 	if err != nil {
-		return nil, a.serverErr(err)
+		return nil, a.loginErr(err, serverURL, deviceID)
 	}
 
 	if resp.RequireTOTP {
@@ -764,29 +782,7 @@ func (a *App) ManagedLogin(username, password, totpCode string) (*ManagedLoginRe
 		}, nil
 	}
 
-	a.mMu.Lock()
-	a.mSettings.Token = resp.Token
-	a.mSettings.Username = resp.Username
-	a.mSettings.IsAdmin = resp.IsAdmin
-	a.mSettings.TOTPEnabled = resp.TOTPEnabled
-	if err := a.mSettings.Save(); err != nil {
-		a.mMu.Unlock()
-		return nil, err
-	}
-
-	var mc *managed.Client
-	if a.mSettings.DeviceID != "" && a.mSettings.ClientPrivateKey != "" && a.mSettings.ServerPublicKey != "" {
-		// Authenticated client MUST use encryption
-		ec, err := managed.NewEncryptedClient(serverURL, resp.Token, a.mSettings.DeviceID, a.mSettings.ClientPrivateKey, a.mSettings.ServerPublicKey)
-		if err != nil {
-			a.mMu.Unlock()
-			return nil, fmt.Errorf("could not create encrypted client: %w", err)
-		}
-		mc = ec
-	}
-	// mc is nil (unregistered device) — managed features unavailable
-	a.mClient = mc
-	return a.finishLoginLocked(resp, password, mc), nil
+	return a.completeLogin(serverURL, resp, password)
 }
 
 // ManagedLoginWithPush completes login using an approved push auth request.
@@ -815,14 +811,34 @@ func (a *App) ManagedLoginWithPush(username, password, pushAuthID string) (*Mana
 
 	resp, err := loginClient.LoginWithPush(username, password, pushAuthID)
 	if err != nil {
-		return nil, a.serverErr(err)
+		return nil, a.loginErr(err, serverURL, deviceID)
 	}
 
+	return a.completeLogin(serverURL, resp, password)
+}
+
+// loginErr is serverErr for a sign-in on the server at serverURL. Once the sign-in ran
+// out, this is where the app hears that an administrator removed the device: then the
+// passwords saved for assigned profiles go, as in handleRevoked.
+func (a *App) loginErr(err error, serverURL, deviceID string) error {
+	if errors.Is(err, managed.ErrDeviceRevoked) {
+		a.mMu.Lock()
+		if a.mSettings.ServerURL == serverURL && a.mSettings.DeviceID == deviceID { // not changed meanwhile
+			forgetAssignedPasswords()
+		}
+		a.mMu.Unlock()
+	}
+	return a.serverErr(err)
+}
+
+// completeLogin takes in who signed in on the server at serverURL.
+func (a *App) completeLogin(serverURL string, resp *managed.LoginResponse, password string) (*ManagedLoginResult, error) {
 	a.mMu.Lock()
-	a.mSettings.Token = resp.Token
-	a.mSettings.Username = resp.Username
-	a.mSettings.IsAdmin = resp.IsAdmin
-	a.mSettings.TOTPEnabled = resp.TOTPEnabled
+	if a.mSettings.ServerURL != serverURL { // it was changed meanwhile
+		a.mMu.Unlock()
+		return nil, errNotSignedIn
+	}
+	a.signedInLocked(resp)
 	if err := a.mSettings.Save(); err != nil {
 		a.mMu.Unlock()
 		return nil, err
@@ -830,6 +846,7 @@ func (a *App) ManagedLoginWithPush(username, password, pushAuthID string) (*Mana
 
 	var mc *managed.Client
 	if a.mSettings.DeviceID != "" && a.mSettings.ClientPrivateKey != "" && a.mSettings.ServerPublicKey != "" {
+		// Authenticated client MUST use encryption
 		ec, err := managed.NewEncryptedClient(serverURL, resp.Token, a.mSettings.DeviceID, a.mSettings.ClientPrivateKey, a.mSettings.ServerPublicKey)
 		if err != nil {
 			a.mMu.Unlock()
@@ -837,8 +854,22 @@ func (a *App) ManagedLoginWithPush(username, password, pushAuthID string) (*Mana
 		}
 		mc = ec
 	}
+	// mc is nil (unregistered device) — managed features unavailable
 	a.mClient = mc
 	return a.finishLoginLocked(resp, password, mc), nil
+}
+
+// signedInLocked takes in who signed in. What someone else left connected when their
+// sign-in ran out isn't theirs, so it ends. Called with mMu held.
+func (a *App) signedInLocked(resp *managed.LoginResponse) {
+	if resp.Username != a.mSettings.Username {
+		go a.endSignInLocked(false)() // the first part happens now
+	}
+	a.mConfigKey = nil // can be another server's
+	a.mSettings.Token = resp.Token
+	a.mSettings.Username = resp.Username
+	a.mSettings.IsAdmin = resp.IsAdmin
+	a.mSettings.TOTPEnabled = resp.TOTPEnabled
 }
 
 // finishLoginLocked ends a successful sign-in: the normal signed-in work
@@ -871,43 +902,136 @@ func (a *App) finishLoginLocked(resp *managed.LoginResponse, password string, mc
 	return result
 }
 
-// ManagedLogout clears the stored token and disconnects all active sessions.
+// ManagedLogout signs the person out, here and on the server.
 func (a *App) ManagedLogout() error {
-	a.disconnectAll()
-	a.stopPollLoop()
-	a.releaseAllWGProfiles(2 * time.Second)
-
-	// Disconnect and delete all active user-config ephemeral tunnels
 	a.mMu.Lock()
-	for _, tID := range a.mUserConfigTunnels {
-		if tID != "" {
-			a.client.DisconnectTunnel(tID)
-			a.client.DeleteTunnel(tID)
+	finish := a.signOutLocked()
+	err := a.mSettings.Save()
+	a.mMu.Unlock()
+	finish()
+	return err
+}
+
+// signOutLocked is endSignInLocked for signing out and for changing the server: who
+// was signed in is forgotten too.
+func (a *App) signOutLocked() (finish func()) {
+	a.forgetDashboardsLocked() // the cache goes with the account, so before its name
+	a.mSettings.Username = ""
+	a.mSettings.TOTPEnabled = false
+	return a.endSignInLocked(false)
+}
+
+// endSignInLocked takes what came with the sign-in out of the app: VPN sessions,
+// assigned and shared profiles, and the background check. An answer that is still on
+// its way finds another mClient and is ignored. ranOut: only the sign-in ran out, so
+// the shared profiles that are connected stay. The assigned ones never do, but then
+// the passwords saved for them stay.
+//
+// Called with mMu held. finish is for when it is free again: it takes the tunnels
+// down, and tells the server in the background, which can be down for good.
+func (a *App) endSignInLocked(ranOut bool) (finish func()) {
+	mc, sessions, assigned := a.mClient, a.mSessions, a.mWGP
+	for _, s := range sessions {
+		if s.stopKA != nil {
+			s.stopKA()
 		}
 	}
-	a.mUserConfigs = make(map[string]string)
-	a.mUserConfigTunnels = make(map[string]string)
-	a.mConfigKey = nil
+	for _, s := range assigned {
+		if s.stop != nil {
+			s.stop()
+		}
+	}
+	if a.mPollCancel != nil {
+		a.mPollCancel()
+	}
+	var shared []string
+	if ranOut {
+		a.mUserConfigs = connectedProfiles(a.mUserConfigs, a.mUserConfigTunnels)
+		a.mConfigKey = nil
+	} else {
+		shared = a.forgetSharedProfilesLocked()
+		forgetAssignedPasswords()
+	}
+	a.mSessions = make(map[string]*activeSession)
+	a.mWGP = make(map[string]*wgpSession)
 	a.mLastOVPN, a.mLastWGP = nil, nil
-	a.forgetDashboardsLocked() // the cache goes with the account
-	mc := a.mClient
+	a.mDashboards = nil
+	a.clearAccountSetupLocked()
 	a.mClient = nil
 	a.mSettings.Token = ""
-	a.mSettings.Username = ""
 	a.mSettings.IsAdmin = false
-	a.mSettings.TOTPEnabled = false
-	a.clearAccountSetupLocked()
-	settings := a.mSettings
-	a.mMu.Unlock()
-	if mc != nil {
-		// Best effort, and not in the way: the server may be down.
-		go func() {
-			if err := mc.Logout(); err != nil {
-				log.Printf("logout: server not told: %v", err)
-			}
-		}()
+
+	return func() {
+		a.setServerUp() // nothing is checking it any more, so don't keep warning
+		a.endAssignedOpenVPN()
+		var sessionIDs, profileIDs []string
+		for _, s := range sessions {
+			a.tun.remove(s.tunnelID)
+			sessionIDs = append(sessionIDs, s.sessionID)
+		}
+		for id, s := range assigned {
+			a.removeWGTunnel(id, s)
+			profileIDs = append(profileIDs, id)
+		}
+		for _, tunnelID := range shared {
+			a.tun.remove(tunnelID)
+		}
+		if mc != nil && !ranOut {
+			go leaveServer(mc, sessionIDs, profileIDs)
+		}
 	}
-	return settings.Save()
+}
+
+// started remembers that the sign-in mc starts a connection, see mStarted.
+func (a *App) started(mc *managed.Client, id string) {
+	a.mMu.Lock()
+	defer a.mMu.Unlock()
+	a.mStarted[id] = mc
+}
+
+// ofThisSignInLocked reports whether who is signed in now started a connection. Called
+// with mMu held.
+func (a *App) ofThisSignInLocked(id string) bool {
+	return a.mClient != nil && a.mStarted[id] == a.mClient
+}
+
+func (a *App) ofThisSignIn(id string) bool {
+	a.mMu.Lock()
+	defer a.mMu.Unlock()
+	return a.ofThisSignInLocked(id)
+}
+
+// leaveServer ends on the server what a sign-in has there, and the sign-in last,
+// because after that the server ends nothing for it. What the server doesn't hear
+// about it ends by itself, so it isn't asked forever: it can be gone for good.
+func leaveServer(mc *managed.Client, sessionIDs, profileIDs []string) {
+	var wg sync.WaitGroup
+	for _, id := range sessionIDs {
+		wg.Go(func() { _ = tellServer(func() error { return mc.DeleteSession(id) }) })
+	}
+	for _, id := range profileIDs {
+		wg.Go(func() { _ = tellServer(func() error { return mc.ReleaseWireGuardProfile(id) }) })
+	}
+	wg.Wait()
+	if err := tellServer(mc.Logout); err != nil {
+		log.Printf("logout: server not told: %v", err)
+	}
+}
+
+// tellAgain is a variable so tests can shorten it.
+var tellAgain = 3 * time.Second
+
+// tellServer makes a call up to three times, until the server answers.
+func tellServer(call func() error) (err error) {
+	for i := range 3 {
+		if i > 0 {
+			time.Sleep(tellAgain)
+		}
+		if err = call(); !managed.IsUnavailable(err) {
+			break
+		}
+	}
+	return err
 }
 
 // --- Managed mode multi-server connections ---
@@ -922,10 +1046,13 @@ func (a *App) ManagedListServers() ([]managed.ServerInfo, error) {
 	}
 	servers, err := mc.ListServers()
 	if err != nil {
-		if handled := a.handleManagedAuthError(err); handled != nil {
+		if handled := a.handleManagedAuthError(mc, err); handled != nil {
 			return nil, handled
 		}
 		return nil, err
+	}
+	if !a.signedIn(mc) {
+		return nil, errNotSignedIn
 	}
 	return servers, nil
 }
@@ -945,7 +1072,7 @@ func (a *App) ManagedCreatePushAuth(context string) (map[string]any, error) {
 		return err
 	})
 	if err != nil {
-		if handled := a.handleManagedAuthError(err); handled != nil {
+		if handled := a.handleManagedAuthError(mc, err); handled != nil {
 			return nil, handled
 		}
 		return nil, a.serverErr(err)
@@ -974,7 +1101,7 @@ func (a *App) ManagedPollPushAuth(requestID string) (string, error) {
 		if err == nil {
 			return st.Status, nil
 		}
-		if handled := a.handleManagedAuthError(err); handled != nil {
+		if handled := a.handleManagedAuthError(mc, err); handled != nil {
 			return "", handled
 		}
 		if managed.IsUnavailable(err) {
@@ -1061,7 +1188,7 @@ func (a *App) managedConnectInternal(serverID, serverName, totpCode, pushAuthID 
 	// Create session on management server
 	sess, err := a.requestSession(mc, serverID, pubKey, totpCode, pushAuthID)
 	if err != nil {
-		if handled := a.handleManagedAuthError(err); handled != nil {
+		if handled := a.handleManagedAuthError(mc, err); handled != nil {
 			return nil, handled
 		}
 		if managed.IsUnavailable(err) {
@@ -1088,7 +1215,7 @@ func (a *App) managedConnectInternal(serverID, serverName, totpCode, pushAuthID 
 		}
 	}
 
-	tunnel, err := a.connectManagedEndpointCandidates(tunnelName, wgConfig, sess.Endpoints)
+	tunnel, err := a.connectManagedEndpointCandidates(mc, tunnelName, wgConfig, sess.Endpoints)
 	if err != nil {
 		mc.DeleteSession(sess.SessionID)
 		return nil, err
@@ -1097,6 +1224,13 @@ func (a *App) managedConnectInternal(serverID, serverName, totpCode, pushAuthID 
 	kaCtx, cancel := context.WithCancel(context.Background())
 
 	a.mMu.Lock()
+	if a.mClient != mc { // signed out meanwhile: nothing would end it any more
+		a.mMu.Unlock()
+		cancel()
+		a.tun.remove(tunnel.ID)
+		go func() { _ = tellServer(func() error { return mc.DeleteSession(sess.SessionID) }) }()
+		return nil, errNotSignedIn
+	}
 	a.mSessions[serverID] = newActiveSession(sess, tunnel.ID, createdAt, cancel)
 	a.mMu.Unlock()
 
@@ -1106,7 +1240,7 @@ func (a *App) managedConnectInternal(serverID, serverName, totpCode, pushAuthID 
 	return sanitizeTunnelInfo(tunnel), nil
 }
 
-func (a *App) connectManagedEndpointCandidates(tunnelName, wgConfig string, endpoints []managed.EndpointCandidate) (*ipc.TunnelInfo, error) {
+func (a *App) connectManagedEndpointCandidates(mc *managed.Client, tunnelName, wgConfig string, endpoints []managed.EndpointCandidate) (*ipc.TunnelInfo, error) {
 	configs := endpointConfigs(wgConfig, endpoints)
 	deadline := time.Now().Add(connectCandidatesTimeout)
 	var lastErr error
@@ -1123,6 +1257,7 @@ func (a *App) connectManagedEndpointCandidates(tunnelName, wgConfig string, endp
 			lastErr = fmt.Errorf("tunnel import failed: %w", err)
 			continue
 		}
+		a.started(mc, tunnel.ID) // no session has it until it is up
 		if err := a.client.ConnectTunnel(tunnel.ID); err != nil {
 			a.client.DeleteTunnel(tunnel.ID)
 			lastErr = fmt.Errorf("tunnel connect failed: %w", err)
@@ -1316,40 +1451,28 @@ func (a *App) ManagedDisconnectByTunnelID(tunnelID string) error {
 // --- Installation revocation ---
 
 // handleRevoked is called when the server reports this installation as revoked.
-// It wipes all credentials and local state, then notifies the frontend.
-func (a *App) handleRevoked() {
-	log.Println("Installation revoked by server — wiping all local credentials and state")
-
-	a.stopPollLoop()
-	a.disconnectAll()
-	a.wipeAllDaemonTunnels()
-
-	// Disconnect and delete all ephemeral user-config tunnels
+// It wipes all credentials and local state, then notifies the frontend. Profiles
+// that are only on this device stay, also connected ones: they belong to the
+// person, and there may be no other copy.
+func (a *App) handleRevoked(mc *managed.Client) {
 	a.mMu.Lock()
-	for _, tID := range a.mUserConfigTunnels {
-		if tID != "" {
-			a.client.DisconnectTunnel(tID)
-			a.client.DeleteTunnel(tID)
-		}
+	if a.mClient != mc {
+		a.mMu.Unlock()
+		return
 	}
-	a.mUserConfigs = make(map[string]string)
-	a.mUserConfigTunnels = make(map[string]string)
-	a.mConfigKey = nil
-	a.mLastOVPN, a.mLastWGP = nil, nil
-	a.mClient = nil
-	a.mDashboards = nil
+	log.Println("Installation revoked by server — wiping all local credentials and state")
+	finish := a.endSignInLocked(false)
 	if err := a.dashStore.DeleteAll(); err != nil {
 		log.Printf("revoked: delete dashboards cache: %v", err)
 	}
 
-	a.clearAccountSetupLocked()
-
-	// Replace settings with a blank struct so in-memory state is clean
+	// Replace settings with a blank struct so in-memory state is clean, and delete
+	// the settings file entirely — no stale data left on disk
 	a.mSettings = &managed.Settings{}
-	a.mMu.Unlock()
-
-	// Delete the settings file entirely — no stale data left on disk
 	a.mSettings.Delete()
+	a.mMu.Unlock()
+	finish()
+	a.removeOneTimeTunnels()
 
 	// Notify the frontend so it can show the setup wizard
 	if a.ctx != nil {
@@ -1357,48 +1480,24 @@ func (a *App) handleRevoked() {
 	}
 }
 
-// --- Online config sync (metadata only — no daemon imports) ---
-
-// syncServerConfigs fetches the list of user configs from the server and updates
-// the in-memory mUserConfigs map. Config content is NEVER pre-fetched or stored on disk.
-// Configs are only downloaded when the user explicitly connects to them.
-func (a *App) handleAuthInvalid() {
-	a.softLogout("Login expired — password/2FA required")
-}
-
-// softLogout clears the session token and tears down live tunnels, but keeps
-// the server URL, username, and device registration on disk. The user can sign
-// back in with just their password/2FA — no full re-setup. Use this for expired
-// or otherwise invalid tokens; use handleRevoked when the server has actually
-// deregistered this device.
-func (a *App) softLogout(reason string) {
-	log.Printf("%s: clearing session, keeping server + device registration", reason)
-
-	a.stopPollLoop()
-	a.disconnectAll()
-
+// softLogout is called when only the sign-in ran out or is otherwise invalid; see
+// handleRevoked for when the server has actually deregistered this device. It keeps
+// what the person has connected with a profile of their own, and the server URL,
+// username, and device registration on disk. The user can sign back in with just
+// their password/2FA — no full re-setup.
+func (a *App) softLogout(mc *managed.Client) {
 	a.mMu.Lock()
-	for _, tID := range a.mUserConfigTunnels {
-		if tID != "" {
-			a.client.DisconnectTunnel(tID)
-			a.client.DeleteTunnel(tID)
-		}
+	if a.mClient != mc {
+		a.mMu.Unlock()
+		return
 	}
-	a.mUserConfigs = make(map[string]string)
-	a.mUserConfigTunnels = make(map[string]string)
-	a.mConfigKey = nil
-	a.mLastOVPN, a.mLastWGP = nil, nil
-	a.mClient = nil
-	a.mDashboards = nil // the cache on disk stays: same person signs back in
-	// Clear only the session; keep ServerURL, Username, VPNName, TOTPEnabled,
-	// DeviceID, keys, Mode and SetupDone so re-login needs password/2FA only.
-	a.mSettings.Token = ""
-	a.mSettings.IsAdmin = false
-	a.clearAccountSetupLocked()
-	settings := a.mSettings
+	log.Println("Login expired — password/2FA required: clearing session, keeping server + device registration")
+	finish := a.endSignInLocked(true)
+	err := a.mSettings.Save()
 	a.mMu.Unlock()
+	finish()
 
-	if err := settings.Save(); err != nil {
+	if err != nil {
 		log.Printf("softLogout: persist settings: %v", err)
 	}
 
@@ -1407,70 +1506,79 @@ func (a *App) softLogout(reason string) {
 	}
 }
 
-func (a *App) handleManagedAuthError(err error) error {
+// handleManagedAuthError ends the sign-in when the server said to mc that it is over.
+// The caller stops then, also when mc belongs to an earlier sign-in: that says nothing
+// about the one there is now, which may be on another server.
+func (a *App) handleManagedAuthError(mc *managed.Client, err error) error {
 	if errors.Is(err, managed.ErrDeviceRevoked) {
-		a.handleRevoked()
+		a.handleRevoked(mc)
 		return err
 	}
 	if errors.Is(err, managed.ErrAuthInvalid) {
-		a.handleAuthInvalid()
+		a.softLogout(mc)
 		return err
 	}
 	return nil
 }
 
-func (a *App) wipeAllDaemonTunnels() {
+// removeOneTimeTunnels removes every tunnel this app got from the server. The
+// saved ones and their key (key.bin, from an old version) are the person's own.
+func (a *App) removeOneTimeTunnels() {
 	if err := a.ensureConnected(); err != nil {
-		log.Printf("warn: wipe daemon tunnels: %v", err)
+		log.Printf("warn: remove one-time tunnels: %v", err)
 		return
 	}
 	tunnels, err := a.client.ListTunnels()
 	if err != nil {
-		log.Printf("warn: list daemon tunnels for wipe: %v", err)
+		log.Printf("warn: list tunnels to remove the one-time ones: %v", err)
 		return
 	}
 	for _, tunnel := range tunnels {
-		a.client.DisconnectTunnel(tunnel.ID)
-		a.client.DeleteTunnel(tunnel.ID)
-	}
-	if dir, err := os.UserConfigDir(); err == nil {
-		_ = os.Remove(filepath.Join(dir, "ProIdentity", "key.bin"))
+		if tunnel.Ephemeral {
+			a.tun.remove(tunnel.ID)
+		}
 	}
 }
 
+// --- Online config sync (metadata only — no daemon imports) ---
+
+// syncServerConfigs fetches the list of user configs from the server and updates
+// the in-memory mUserConfigs map. Config content is NEVER pre-fetched or stored on disk.
+// Configs are only downloaded when the user explicitly connects to them.
 func (a *App) syncServerConfigs(mc *managed.Client) error {
+	a.mMu.Lock()
+	a.mListAsked++
+	asked := a.mListAsked
+	a.mMu.Unlock()
 	serverConfigs, err := mc.ListUserConfigs()
 	if err != nil {
 		return err
 	}
 
 	a.mMu.Lock()
-	defer a.mMu.Unlock()
-
-	// Build set of server IDs we know about
-	serverIDSet := make(map[string]bool, len(serverConfigs))
+	// Signed out, or the list is newer than this answer, or the answer may have a
+	// profile that isn't checked yet.
+	if a.mClient != mc || asked < a.mListTaken || len(a.mStoring) > 0 {
+		a.mMu.Unlock()
+		return nil
+	}
+	a.mListTaken = asked
+	gone := make(map[string]string) // all off the list first: one can have the name of another
+	for _, key := range deletedProfiles(a.mUserConfigs, serverConfigs) {
+		gone[key] = a.mUserConfigs[key]
+		delete(a.mUserConfigs, key)
+	}
 	for _, cfg := range serverConfigs {
-		key := "uconf:" + cfg.ID
-		serverIDSet[key] = true
+		key := uconfPrefix + cfg.ID
 		if _, exists := a.mUserConfigs[key]; !exists {
 			a.mUserConfigs[key] = cfg.Name
 			log.Printf("sync: discovered config %q (id=%s)", cfg.Name, cfg.ID)
 		}
 	}
-
-	// Remove configs that no longer exist on the server
-	for key := range a.mUserConfigs {
-		if !serverIDSet[key] {
-			log.Printf("sync: removing deleted config (key=%s)", key)
-			if tID := a.mUserConfigTunnels[key]; tID != "" {
-				a.client.DisconnectTunnel(tID)
-				a.client.DeleteTunnel(tID)
-			}
-			delete(a.mUserConfigs, key)
-			delete(a.mUserConfigTunnels, key)
-		}
+	a.mMu.Unlock()
+	for key, name := range gone {
+		a.profileGone(key, name)
 	}
-
 	return nil
 }
 
@@ -1482,15 +1590,19 @@ func (a *App) getOrFetchConfigKey(mc *managed.Client) ([]byte, error) {
 	if len(key) == 32 {
 		return key, nil
 	}
+	return a.fetchConfigKey(mc)
+}
+
+// fetchConfigKey gets the config key from the server and keeps it.
+func (a *App) fetchConfigKey(mc *managed.Client) ([]byte, error) {
 	key, err := mc.GetUserConfigKey()
 	if err != nil {
-		if handled := a.handleManagedAuthError(err); handled != nil {
-			return nil, handled
-		}
 		return nil, err
 	}
 	a.mMu.Lock()
-	a.mConfigKey = key
+	if a.mClient == mc { // the next person has another key
+		a.mConfigKey = key
+	}
 	a.mMu.Unlock()
 	return key, nil
 }
@@ -1566,13 +1678,14 @@ func (a *App) ManagedRegisterDevice(serverURL, deviceName string) error {
 		return fmt.Errorf("registration failed: %w", err)
 	}
 	a.mMu.Lock()
-	a.mSettings.ServerURL = serverURL
+	finish := a.setServerLocked(serverURL)
 	a.mSettings.DeviceID = resp.DeviceID
 	a.mSettings.ClientPrivateKey = privKey
 	a.mSettings.ServerPublicKey = resp.ServerPublicKey
 	a.mSettings.Mode = "managed"
 	err = a.mSettings.Save()
 	a.mMu.Unlock()
+	finish()
 	return err
 }
 
@@ -1597,19 +1710,11 @@ func (a *App) ensureConnected() error {
 	return err
 }
 
-// disconnectAll tears down every active managed session.
-// Tunnels are torn down immediately; server DELETE calls are retried in background.
-func (a *App) disconnectAll() { a.endAllSessions(0) }
-
-// endAllSessions tears down every managed session tunnel and ends the
-// sessions on the server: with wait > 0 before returning (at most wait),
-// otherwise in the background with retries.
+// endAllSessions tears down every managed session tunnel and ends the sessions on
+// the server, waiting at most wait: the app is quitting.
 func (a *App) endAllSessions(wait time.Duration) {
 	a.mMu.Lock()
-	sessions := make(map[string]*activeSession, len(a.mSessions))
-	for k, v := range a.mSessions {
-		sessions[k] = v
-	}
+	sessions := a.mSessions
 	a.mSessions = make(map[string]*activeSession)
 	mc := a.mClient
 	a.mMu.Unlock()
@@ -1619,30 +1724,16 @@ func (a *App) endAllSessions(wait time.Duration) {
 		if sess.stopKA != nil {
 			sess.stopKA()
 		}
-		if sess.tunnelID != "" {
-			a.client.DisconnectTunnel(sess.tunnelID)
-			a.client.DeleteTunnel(sess.tunnelID)
+		a.tun.remove(sess.tunnelID)
+		if mc != nil {
+			wg.Go(func() { _ = mc.DeleteSession(sess.sessionID) })
 		}
-		if sess.sessionID == "" || mc == nil {
-			continue
-		}
-		if wait <= 0 {
-			go retryDeleteSession(mc, sess.sessionID)
-			continue
-		}
-		wg.Add(1)
-		go func(id string) {
-			defer wg.Done()
-			_ = mc.DeleteSession(id)
-		}(sess.sessionID)
 	}
-	if wait > 0 {
-		done := make(chan struct{})
-		go func() { wg.Wait(); close(done) }()
-		select {
-		case <-done:
-		case <-time.After(wait):
-		}
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(wait):
 	}
 }
 
@@ -1666,6 +1757,10 @@ func retryDeleteSession(mc *managed.Client, sessionID string) {
 
 func (a *App) startPollLoop(mc *managed.Client) {
 	a.mMu.Lock()
+	if a.mClient != mc { // signed out meanwhile
+		a.mMu.Unlock()
+		return
+	}
 	if a.mPollCancel != nil {
 		a.mPollCancel()
 	}
@@ -1675,16 +1770,6 @@ func (a *App) startPollLoop(mc *managed.Client) {
 	go a.refreshManagedInfo() // refresh VPN name + personal-import policy on each session start
 	go a.pollLoop(ctx, mc)
 	a.kickLocalNet() // sign-in or app start with a saved session
-}
-
-func (a *App) stopPollLoop() {
-	a.mMu.Lock()
-	if a.mPollCancel != nil {
-		a.mPollCancel()
-		a.mPollCancel = nil
-	}
-	a.mMu.Unlock()
-	a.setServerUp() // nothing is checking it any more, so don't keep warning
 }
 
 // pollLoop syncs server config metadata, checks for revocation and token validity
@@ -1740,7 +1825,8 @@ func (a *App) keepaliveLoop(ctx context.Context, mc *managed.Client, serverID, s
 		case err == nil:
 			gone = false
 			a.sessionAccepted(serverID, sessionID, tunnelID)
-		case a.handleManagedAuthError(err) != nil:
+		case a.handleManagedAuthError(mc, err) != nil:
+			a.endSession(serverID, sessionID, tunnelID) // of a sign-in before this one
 			return
 		case !keepaliveEndsSession(err):
 			log.Printf("Keepalive failed for session %s (server %s): %v — keeping the tunnel up", sessionID, serverID, err)

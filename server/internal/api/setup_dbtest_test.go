@@ -29,7 +29,7 @@ func require2FA(h *harness, admin string, on bool) {
 	h.db.MustExec("UPDATE users SET totp_enabled=1 WHERE id=?", admin)
 	defer h.db.MustExec("UPDATE users SET totp_enabled=0 WHERE id=?", admin)
 	proof := map[string]string{"require_2fa": v, "admin_totp_code": mustCode(h.t, confirmSecret)}
-	h.db.MustExec("UPDATE users SET totp_secret=? WHERE id=?", confirmSecret, admin)
+	h.db.MustExec("UPDATE users SET totp_secret=? WHERE id=?", h.sealTOTP(admin, confirmSecret), admin)
 	resetTOTPUse()
 	h.expect(200, "PUT", "/api/v1/admin/settings", admin, proof)
 }
@@ -173,7 +173,7 @@ func TestTurning2FAOffAsksForSetupWhenRequired(t *testing.T) {
 	h := newHarness(t)
 	admin := setupAdmin(h)
 	user := h.user("onoff", false, "pw")
-	h.db.MustExec("UPDATE users SET setup_complete=1, totp_enabled=1, totp_secret=? WHERE id=?", confirmSecret, user)
+	h.db.MustExec("UPDATE users SET setup_complete=1, totp_enabled=1, totp_secret=? WHERE id=?", h.sealTOTP(user, confirmSecret), user)
 	h.expect(200, "POST", "/api/v1/auth/totp/disable", user, map[string]string{"code": mustCode(t, confirmSecret)})
 	h.expect(200, "GET", "/api/v1/servers", user, nil)
 
@@ -192,7 +192,7 @@ func TestAdminResetOf2FAAsksForSetupAgain(t *testing.T) {
 	h := newHarness(t)
 	admin := setupAdmin(h)
 	dave := h.user("dave", false, "daves-password")
-	h.db.MustExec("UPDATE users SET setup_complete=1, totp_enabled=1, totp_secret='JBSWY3DPEHPK3PXP' WHERE id=?", dave)
+	h.db.MustExec("UPDATE users SET setup_complete=1, totp_enabled=1, totp_secret=? WHERE id=?", h.sealTOTP(dave, "JBSWY3DPEHPK3PXP"), dave)
 	require2FA(h, admin, true)
 	h.expect(200, "GET", "/api/v1/servers", dave, nil)
 
@@ -351,7 +351,7 @@ func TestNewEmailUnlinksProIdentity2FA(t *testing.T) {
 
 	// Our own authenticator stays, but sign-in approvals follow the email:
 	// that change needs the proof too, even when only the case differs.
-	h.db.MustExec("UPDATE users SET setup_complete=1, totp_enabled=1, totp_method='local', totp_secret='JBSWY3DPEHPK3PXP' WHERE id=?", frank)
+	h.db.MustExec("UPDATE users SET setup_complete=1, totp_enabled=1, totp_method='local', totp_secret=? WHERE id=?", h.sealTOTP(frank, "JBSWY3DPEHPK3PXP"), frank)
 	h.expect(401, "PUT", path, admin, map[string]any{"email": "FRANK2@example.test"})
 	h.expect(200, "PUT", path, admin, map[string]any{"email": "frank3@example.test", "admin_password": "admin-password"})
 	h.db.Get(&on, "SELECT totp_enabled FROM users WHERE id=?", frank)

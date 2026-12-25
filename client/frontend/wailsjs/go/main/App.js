@@ -42,6 +42,10 @@ export function ImportOpenVPNProfile(arg1, arg2, arg3) {
   return window['go']['main']['App']['ImportOpenVPNProfile'](arg1, arg2, arg3);
 }
 
+export function ImportSharedTunnel(arg1, arg2, arg3) {
+  return window['go']['main']['App']['ImportSharedTunnel'](arg1, arg2, arg3);
+}
+
 export function ImportTunnel(arg1, arg2) {
   return window['go']['main']['App']['ImportTunnel'](arg1, arg2);
 }
@@ -52,6 +56,10 @@ export function InstallUpdate() {
 
 export function IsDaemonRunning() {
   return window['go']['main']['App']['IsDaemonRunning']();
+}
+
+export function KeepOnlyHere(arg1, arg2) {
+  return window['go']['main']['App']['KeepOnlyHere'](arg1, arg2);
 }
 
 export function ListTunnels() {
@@ -200,6 +208,10 @@ export function ManagedSetupEnrollProIdentity() {
 
 export function SetUILanguage(arg1) {
   return window['go']['main']['App']['SetUILanguage'](arg1);
+}
+
+export function ShareTunnel(arg1, arg2) {
+  return window['go']['main']['App']['ShareTunnel'](arg1, arg2);
 }
 
 export function SnoozeUpdate(arg1) {

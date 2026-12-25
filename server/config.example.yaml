@@ -7,6 +7,11 @@ server:
 
 database:
   dsn: "proidentity:change-this-db-password@tcp(127.0.0.1:3306)/proidentity"
+  # File with the key that encrypts the secrets in the database. The first start
+  # makes it. Keep a copy apart from the database backups: without it, everyone
+  # has to set up 2FA and devices again. Default: storage.key next to this file.
+  # Override with PROIDENTITY_STORAGE_KEY_FILE.
+  # storage_key_file: "/etc/proidentity/storage.key"
 
 auth:
   jwt_secret: "set-with-PROIDENTITY_JWT_SECRET"

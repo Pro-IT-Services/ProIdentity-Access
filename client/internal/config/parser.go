@@ -2,6 +2,7 @@ package config
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"strconv"
@@ -11,7 +12,14 @@ import (
 // Parse reads a WireGuard .conf file and returns a TunnelConfig.
 // It supports multiple [Peer] sections.
 func Parse(r io.Reader) (*TunnelConfig, error) {
-	cfg := &TunnelConfig{}
+	cfg, _, err := parse(r)
+	return cfg, err
+}
+
+// parse also returns where a number is that it couldn't read and left out.
+func parse(r io.Reader) (cfg *TunnelConfig, unread []string, err error) {
+	cfg = &TunnelConfig{}
+	var badNumber *strconv.NumError
 	var currentSection string
 	var currentPeer *PeerConfig
 
@@ -27,31 +35,42 @@ func Parse(r io.Reader) (*TunnelConfig, error) {
 			continue
 		}
 
+		// A comment can follow a section header, too. With a "=" in it, the header
+		// would count as a key and its peer would be lost.
+		if strings.HasPrefix(line, "[") {
+			line, _, _ = strings.Cut(line, "#")
+			line = strings.TrimSpace(line)
+		}
+
 		// Section header
 		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
+			// Save previous peer if any: every section can follow it
+			if currentPeer != nil {
+				cfg.Peers = append(cfg.Peers, *currentPeer)
+				currentPeer = nil
+			}
 			section := strings.ToLower(line[1 : len(line)-1])
 			switch section {
 			case "interface":
 				currentSection = "interface"
-				currentPeer = nil
 			case "peer":
-				// Save previous peer if any
-				if currentPeer != nil {
-					cfg.Peers = append(cfg.Peers, *currentPeer)
-				}
 				currentPeer = &PeerConfig{}
 				currentSection = "peer"
 			default:
 				currentSection = "unknown"
-				currentPeer = nil
 			}
 			continue
+		}
+
+		// No key starts like this. As one, it would leave out a peer without a word.
+		if strings.HasPrefix(line, "[") {
+			return nil, nil, &Problem{Line: lineNum}
 		}
 
 		// Key = Value
 		parts := strings.SplitN(line, "=", 2)
 		if len(parts) != 2 {
-			return nil, fmt.Errorf("line %d: invalid syntax %q", lineNum, line)
+			return nil, nil, &Problem{Line: lineNum}
 		}
 		key := strings.TrimSpace(parts[0])
 		val := strings.TrimSpace(parts[1])
@@ -62,12 +81,18 @@ func Parse(r io.Reader) (*TunnelConfig, error) {
 
 		switch currentSection {
 		case "interface":
-			parseInterfaceKey(&cfg.Interface, key, val) // unknown keys silently ignored
+			// unknown keys silently ignored
+			if errors.As(parseInterfaceKey(&cfg.Interface, key, val), &badNumber) {
+				unread = append(unread, "[Interface] "+key)
+			}
 		case "peer":
 			if currentPeer == nil {
 				currentPeer = &PeerConfig{}
 			}
-			parsePeerKey(currentPeer, key, val) // unknown keys silently ignored
+			// unknown keys silently ignored
+			if errors.As(parsePeerKey(currentPeer, key, val), &badNumber) {
+				unread = append(unread, "[Peer] "+key)
+			}
 		default:
 			// key before any section — ignore (e.g. Name = ...)
 		}
@@ -79,14 +104,14 @@ func Parse(r io.Reader) (*TunnelConfig, error) {
 	}
 
 	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("read error: %w", err)
+		return nil, nil, fmt.Errorf("read error: %w", err)
 	}
 
 	if cfg.Interface.PrivateKey == "" {
-		return nil, fmt.Errorf("[Interface] PrivateKey is required")
+		return nil, nil, &Problem{Place: "[Interface] PrivateKey"}
 	}
 	if len(cfg.Interface.Addresses) == 0 {
-		return nil, fmt.Errorf("[Interface] Address is required")
+		return nil, nil, &Problem{Place: "[Interface] Address"}
 	}
 
 	// Default MTU
@@ -94,7 +119,7 @@ func Parse(r io.Reader) (*TunnelConfig, error) {
 		cfg.Interface.MTU = 1420
 	}
 
-	return cfg, nil
+	return cfg, unread, nil
 }
 
 // ParseString parses a WireGuard config from a string.

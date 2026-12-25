@@ -32,6 +32,8 @@ func remove(name string) error {
 	return deleteSecretFile(name)
 }
 
+func names() ([]string, error) { return listSecretFiles() }
+
 func protect(name string, value []byte) ([]byte, error) {
 	var out windows.DataBlob
 	desc, err := windows.UTF16PtrFromString("ProIdentity " + name)

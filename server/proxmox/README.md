@@ -44,6 +44,12 @@ Setup logs inside the VM:
 /root/proidentity-install-summary.txt
 ```
 
+The first start of the server makes `/etc/proidentity/storage.key`, which encrypts
+the secrets in the database. Copy it to a safe place outside the VM, apart from
+the database backups: without it, everyone has to set up 2FA and devices again. A
+backup or snapshot of the whole VM has the database and the key in it, so protect
+it like the VM itself. See "Storage Key" in `server/README.md`.
+
 The script always offers the newest release. It stops when it can't find out
 which one that is.
 

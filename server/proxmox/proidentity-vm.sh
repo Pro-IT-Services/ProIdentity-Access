@@ -620,6 +620,10 @@ write_files:
       Config: /etc/proidentity/config.yaml
       Env: /etc/proidentity/proidentity.env
 
+      Storage key: /etc/proidentity/storage.key
+      Copy this file to a safe place outside this VM, apart from the database
+      backups. Without it, everyone has to set up 2FA and devices again.
+
       Check status:
         systemctl status proidentity --no-pager
         journalctl -u proidentity -n 100 --no-pager
@@ -875,7 +879,7 @@ main() {
   if [[ "$SERVER_HOST" == "127.0.0.1" ]]; then
     next_step="\n\nNext: install Nginx with a certificate in the VM. Until then nobody can open the admin panel. See the README, section Reverse Proxy."
   fi
-  msg "VM $VMID has been created and started.${next_step}\n\nFirst boot will install MariaDB, WireGuard tools, ProIdentity Access $VERSION, write all config/env values, and start the service.\n\nGuest setup log:\n/root/proidentity-firstboot.log\n\nSummary file:\n/root/proidentity-install-summary.txt\n\nInitial admin: $ADMIN_USER\nInitial admin password: $ADMIN_PASS\n\nSSH user: $CI_USER\nSSH password: $CI_PASSWORD"
+  msg "VM $VMID has been created and started.${next_step}\n\nFirst boot will install MariaDB, WireGuard tools, ProIdentity Access $VERSION, write all config/env values, and start the service.\n\nGuest setup log:\n/root/proidentity-firstboot.log\n\nSummary file:\n/root/proidentity-install-summary.txt\n\nStorage key, made by the first start: /etc/proidentity/storage.key\nCopy it to a safe place outside the VM, apart from the database backups.\n\nInitial admin: $ADMIN_USER\nInitial admin password: $ADMIN_PASS\n\nSSH user: $CI_USER\nSSH password: $CI_PASSWORD"
 }
 
 if [[ "${1:-}" == "--self-test" ]]; then

@@ -10,9 +10,11 @@ import { Button } from './ui/Button'
 import type { Status } from './ui/StatusDot'
 import { managedDisconnectByTunnelID, managedListWireGuardProfiles, type WGProfileView } from '../wailsbridge'
 import { ConnRow, ConnGroupCard, ProtocolHeader, RowTag } from './ConnRow'
-import { toast } from './ui/Toast'
+import { DeleteButton, ProfileDialog, ProfilePlace, type ProfileQuestion } from './ImportedProfile'
+import { toast, toastFailure } from './ui/Toast'
 import { useOpenVPN, OpenVPNRow, OpenVPNImport, ovpnSessionId } from './OpenVPNPanel'
 import { errorText } from '../lib/errorText'
+import { byName, canShare, isShared, tellHere } from '../lib/sharedProfiles'
 import { t, tNode } from '../i18n'
 
 type WgRow =
@@ -36,7 +38,7 @@ interface Props {
 
 /**
  * Every connection, grouped by where it comes from: "ProIdentity Access"
- * (assigned by the organization) and "Imported" (added on this device), each
+ * (assigned by the organization) and "Imported" (added by the person), each
  * split by protocol. Connections run side by side; the daemon refuses only
  * ones whose networks overlap, and says why.
  */
@@ -50,6 +52,7 @@ export function ConnectionsList({ onConnected, onConnectIntent, onConnectManaged
   const wgp = useWGProfiles(settings.logged_in)
   const [busyKey, setBusyKey] = useState<string | null>(null)
   const [query, setQuery] = useState('')
+  const [ask, setAsk] = useState<ProfileQuestion | null>(null)
 
   const wgRows = buildRows(tunnels, servers)
   const q = query.trim().toLocaleLowerCase()
@@ -76,6 +79,8 @@ export function ConnectionsList({ onConnected, onConnectIntent, onConnectManaged
       onConnected?.()
     } catch (e: any) {
       console.warn('connect failed', e)
+      // For the servers App.tsx says why.
+      if (row.kind === 'imported' && tellHere(e)) toastFailure(errorText(e))
     } finally {
       setBusyKey(null)
     }
@@ -100,6 +105,7 @@ export function ConnectionsList({ onConnected, onConnectIntent, onConnectManaged
     const status = rowStatus(row)
     const live = status === 'connected' || status === 'connecting'
     const tunnelId = row.kind === 'managed-available' ? null : row.tunnel.id
+    const profile = row.kind === 'imported' ? row.tunnel : null
     return (
       <ConnRow
         key={row.key}
@@ -116,7 +122,16 @@ export function ConnectionsList({ onConnected, onConnectIntent, onConnectManaged
         onSelect={tunnelId ? () => setSelected(tunnelId) : undefined}
         onConnect={() => handleConnect(row)}
         onDisconnect={() => handleDisconnect(row)}
-      />
+        actions={profile && !live && !busy ? <DeleteButton onClick={() => setAsk({ kind: 'delete', profile })} /> : undefined}
+      >
+        {profile && (
+          <ProfilePlace
+            shared={isShared(profile.id)}
+            onShare={!busy && canShare(profile, settings) ? () => setAsk({ kind: 'share', profile }) : undefined}
+          />
+        )}
+        {ask && ask.profile.id === profile?.id && <ProfileDialog ask={ask} onClose={() => setAsk(null)} />}
+      </ConnRow>
     )
   }
 
@@ -194,7 +209,7 @@ export function ConnectionsList({ onConnected, onConnectIntent, onConnectManaged
         formOpen={ovpn.openForm === id}
         onToggleForm={() => ovpn.setOpenForm(cur => (cur === id ? null : id))}
         onFormDone={() => ovpn.setOpenForm(null)}
-        onDeleted={ovpn.reload}
+        onChanged={ovpn.reload}
       />
     )
   }
@@ -358,7 +373,7 @@ function buildRows(allTunnels: TunnelInfo[], servers: ServerStatus[]): WgRow[] {
     }
     rows.push({ key: `m-${ss.server.id}`, kind: 'managed-available', server: ss })
   }
-  for (const t of tunnels) {
+  for (const t of [...tunnels].sort(byName)) {
     if (managedTunnelIds.has(t.id)) continue
     if (t.is_managed) continue
     rows.push({ key: `t-${t.id}`, kind: 'imported', tunnel: t })

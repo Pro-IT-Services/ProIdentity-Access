@@ -60,7 +60,7 @@ docker compose version
 | `up.sh` | Creates `.env` if missing, builds, and starts the stack. |
 | `down.sh` | Stops the stack. |
 | `logs.sh` | Follows container logs. |
-| `backup.sh` | Creates database backup output from the Docker database. |
+| `backup.sh` | Creates database backup output from the Docker database. The storage key isn't in it. |
 | `build.sh` | Builds the server image. |
 
 ## First Run
@@ -183,14 +183,66 @@ Back up:
 - Docker volumes `docker_db_data` and `docker_app_data`
 - Database dump from `./backup.sh`
 
-The dump has the VPN keys and 2FA secrets of all users. `backup.sh` encrypts it
-when you give it a file with your GPG public key, and warns otherwise:
+- The storage key, apart from the dump
+
+The storage key encrypts the secrets in the database. The first start makes it, in
+the volume `app_data`. Without it the dump can't be used: everyone has to set up
+2FA and devices again. Copy it once to a safe place, not into the same folder as
+the dumps:
+
+```sh
+docker compose cp proidentity:/var/lib/proidentity/storage.key /media/usb-stick/
+```
+
+`./down.sh -v` deletes the volumes, and with them the database **and** the key.
+
+The dump still has the password hashes and personal data of all users. `backup.sh`
+encrypts it when you give it a file with your GPG public key, and warns otherwise:
 
 ```sh
 PROIDENTITY_BACKUP_GPG_KEY=/root/backup-public.asc ./backup.sh
 ```
 
-Keep backups encrypted and off the Docker host, and `.env` apart from the dump.
+Keep backups encrypted and off the Docker host, and `.env` and the storage key
+apart from the dump. Whoever has the volumes `docker_db_data` and
+`docker_app_data` has both, the database and its key.
+
+To restore, put the key back before the server starts:
+
+```sh
+docker compose up -d --wait db
+docker compose create proidentity
+docker compose cp /media/usb-stick/storage.key proidentity:/var/lib/proidentity/storage.key
+gunzip -c proidentity-db-DATE.sql.gz | docker compose exec -T db sh -c 'mariadb -uroot -p"$MARIADB_ROOT_PASSWORD" "$MARIADB_DATABASE"'
+./up.sh
+```
+
+## Storage Key
+
+Check that key and database belong together, also while the server is running:
+
+```sh
+docker compose run --rm --no-deps proidentity storage-key check
+```
+
+**Before you go back to an image without the storage key** (server 0.7.38 and
+older), make the secrets readable again. That version can't use encrypted ones:
+nobody could sign in with 2FA, no device could connect, WireGuard servers would not
+start, and stored VPN profiles would not open. If you stay on that version, all of
+that is lost for good.
+
+```sh
+docker compose stop proidentity
+docker compose run --rm --no-deps proidentity storage-key decrypt
+```
+
+If you go back with a database dump from before the encryption instead, the next
+image with the storage key doesn't start until you run `storage-key encrypt` once.
+
+If you use a Compose file of your own, `/var/lib/proidentity` must be a volume.
+Otherwise the key would be lost with the container, so the server doesn't start.
+`PROIDENTITY_STORAGE_KEY_FILE` changes the path. More, also about a lost key, is in
+`server/docs/storage-key.md`.
 
 ## Troubleshooting
 
