@@ -105,6 +105,7 @@ To restore, set up the new machine with the same line as the old one, put the ba
 - **Apps that need no administrator rights,** in 8 languages. They know when somebody is in the office and needs no VPN.
 - **A dashboard** with links, programs and shares for people or roles.
 - **Roles, audit log, connection history** and alerts to the phones of your admins.
+- **Every VPN connection gets new WireGuard keys and a new preshared key,** which the apps for Windows and Mac receive over a post-quantum key exchange (X25519 with ML-KEM-768; not measured yet with the phone apps). So traffic that is recorded today stays unreadable, also for a quantum computer. Older web proxies in front of the server can't do this yet, see below.
 - **Secrets in the database are encrypted,** and each release has two signatures, one of them post-quantum.
 
 ### Remote management (beta)
@@ -123,7 +124,7 @@ under Remote management.
 ### What it can't do yet
 
 - The server doesn't run on ARM.
-- The VPN itself isn't post-quantum yet. Updates and remote management are.
+- Behind an older web proxy (OpenSSL before 3.5) the VPN's preshared key travels without post-quantum protection. The server's own HTTPS and newer proxies have it. Imported profiles and OpenVPN keep the keys of their maker.
 - The web panel speaks only English.
 - Remote management works from the apps for Windows and Mac, not from phones. Other security keys than YubiKeys with firmware 5.7
   or newer aren't accepted.
