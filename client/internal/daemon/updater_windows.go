@@ -26,6 +26,18 @@ func prepareUpdateDir(dir string) error {
 	return ensurePrivateDir(dir)
 }
 
+// osVersion returns the version of Windows as min-os has it: "10.0.26100".
+func osVersion() (string, error) {
+	v := windows.RtlGetVersion()
+	return fmt.Sprintf("%d.%d.%d", v.MajorVersion, v.MinorVersion, v.BuildNumber), nil
+}
+
+// onServer reports whether this is a Windows Server, also as a domain controller.
+func onServer() bool {
+	const workstation = 1 // VER_NT_WORKSTATION
+	return windows.RtlGetVersion().ProductType != workstation
+}
+
 const (
 	msiSuccessReboot     = 3010
 	msiSuccessRebootInit = 1641

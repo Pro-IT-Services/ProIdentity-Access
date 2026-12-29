@@ -3,19 +3,25 @@
 // (in frontend; Node 22.18 or later, with Chrome or Edge installed, or BROWSER set).
 //   --only <regex>  only the tests with such a name
 //   --shots <dir>   also saves pictures there, to look at
+//   --cases <file>  other tests, for a part of the app that isn't in every build
 import http from 'node:http'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
+import { pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
-import { cases } from './cases.mjs'
+import { problems } from '../dist.mjs'
 import { openPage, sleep } from './page.mjs'
 
 const { values: options, positionals: [dist = 'dist'] } = parseArgs({
   allowPositionals: true,
-  options: { only: { type: 'string', default: '' }, shots: { type: 'string', default: '' } },
+  options: {
+    only: { type: 'string', default: '' }, shots: { type: 'string', default: '' },
+    cases: { type: 'string', default: path.join(import.meta.dirname, 'cases.mjs') },
+  },
 })
+const { cases, standIn } = await import(pathToFileURL(path.resolve(options.cases)))
 
 const browser = [
   process.env.BROWSER,
@@ -39,7 +45,7 @@ await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
 
 const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'page-tests-'))
 const child = spawn(browser, [
-  '--headless=new', '--disable-gpu', '--no-first-run', '--remote-debugging-port=0', `--user-data-dir=${profile}`, 'about:blank',
+  '--headless=new', '--incognito', '--disable-sync', '--disable-gpu', '--no-first-run', '--remote-debugging-port=0', `--user-data-dir=${profile}`, 'about:blank',
 ], { stdio: ['ignore', 'ignore', 'pipe'] })
 const address = await new Promise((resolve, reject) => {
   let output = ''
@@ -67,6 +73,10 @@ const send = (method, params = {}, sessionId) => new Promise(resolve => {
 })
 
 let failed = 0
+for (const problem of problems(dist)) {
+  failed++
+  console.log('FAIL  the built page:', problem)
+}
 for (const [name, { scenario = {}, run }] of Object.entries(cases)) {
   if (!new RegExp(options.only).test(name)) continue
   const { browserContextId } = await send('Target.createBrowserContext')
@@ -76,11 +86,14 @@ for (const [name, { scenario = {}, run }] of Object.entries(cases)) {
     send: (method, params) => send(method, params, sessionId),
     url: `http://127.0.0.1:${server.address().port}/`,
     scenario,
+    more: standIn,
     picture: options.shots && (what => path.join(options.shots, `${name} ${what}`.trim().replace(/[^a-z0-9]+/gi, '-') + '.png')),
   })
   try {
     await page.ready()
     await run(page)
+    const blocked = await page.evaluate('window.__blocked.join()')
+    page.check(!blocked, `the content policy has blocked something: ${blocked}`)
     console.log('ok   ', name)
   } catch (e) {
     failed++

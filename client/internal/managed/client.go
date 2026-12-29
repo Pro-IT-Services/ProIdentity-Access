@@ -83,10 +83,11 @@ var httpTransport = func() *http.Transport {
 // computer sleeps: a request on one would wait for its timeout.
 func CloseIdleConnections() {
 	httpTransport.CloseIdleConnections()
+	confirmed.Range(func(_, t any) bool { t.(*http.Transport).CloseIdleConnections(); return true })
 }
 
 func newHTTPClient() *http.Client {
-	return &http.Client{Timeout: 15 * time.Second, Transport: httpTransport}
+	return &http.Client{Timeout: 15 * time.Second, Transport: Transport}
 }
 
 // Client is an HTTP client for the ProIdentity management API.
@@ -574,6 +575,15 @@ func (c *Client) postAuth(path string, body any, out any) error {
 func (c *Client) getAuth(path string, out any) error {
 	headers := map[string]string{"Authorization": "Bearer " + c.Token}
 	return c.do("GET", path, headers, nil, out)
+}
+
+// Ask calls the server as the person who is signed in: with body it is a POST, with nil a
+// GET. For parts of the app that aren't in every build.
+func (c *Client) Ask(path string, body, out any) error {
+	if body == nil {
+		return c.getAuth(path, out)
+	}
+	return c.postAuth(path, body, out)
 }
 
 func (c *Client) deleteAuth(path string) error {

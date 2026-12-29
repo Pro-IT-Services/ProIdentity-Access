@@ -186,6 +186,10 @@ export function ManagedSetMode(arg1) {
   return window['go']['main']['App']['ManagedSetMode'](arg1);
 }
 
+export function ManagedTrustCertificate(arg1, arg2) {
+  return window['go']['main']['App']['ManagedTrustCertificate'](arg1, arg2);
+}
+
 export function ManagedSetupBeginTOTP() {
   return window['go']['main']['App']['ManagedSetupBeginTOTP']();
 }

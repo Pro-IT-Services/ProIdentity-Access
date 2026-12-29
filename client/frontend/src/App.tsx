@@ -27,6 +27,7 @@ import AccountSetupWizard from './components/AccountSetupWizard'
 import { useAccountSetupStore } from './stores/useAccountSetupStore'
 import ErrorBoundary from './components/ErrorBoundary'
 import { ToastContainer, toast, toastFailure } from './components/ui/Toast'
+import { useRemote } from '@remote'
 import { t } from './i18n'
 import { errorText } from './lib/errorText'
 import { tellHere } from './lib/sharedProfiles'
@@ -121,6 +122,8 @@ export default function App() {
   const [wizardFromSettings, setWizardFromSettings] = useState(false)
   const [showDashboard, setShowDashboard] = useState(false)
   const hasDashboards = useDashboardStore(s => s.dashboards.length > 0)
+  const [showRemote, setShowRemote] = useState(false)
+  const remote = useRemote(settings.logged_in ? settings.username : '')
 
   // TOTP prompt for connect-time 2FA. Stores the server pending verification.
   const [totpForServer, setTotpForServer] = useState<ServerInfo | null>(null)
@@ -696,6 +699,7 @@ export default function App() {
     )
   }
 
+  const remoteShown = !!remote && showRemote
   return (
     <div className="flex flex-col h-full bg-background">
       <Topbar
@@ -707,15 +711,17 @@ export default function App() {
         onOpenConnections={() => setShowConns(true)}
         onOpenConfig={() => setShowConfig(true)}
         configEnabled={!!focusedTunnel && !isSynth(focusedTunnel) && !isOpenVPNTunnel(focusedTunnel) && !focusedTunnel.id.startsWith('wgp:')}
-        onToggleDashboard={settings.logged_in && hasDashboards ? () => setShowDashboard(v => !v) : undefined}
-        dashboardActive={showDashboard}
+        onToggleDashboard={settings.logged_in && hasDashboards ? () => { setShowDashboard(v => remoteShown || !v); setShowRemote(false) } : undefined}
+        dashboardActive={showDashboard && !remoteShown}
+        remote={remote ? { title: remote.title, icon: remote.icon, active: remoteShown, onToggle: () => setShowRemote(v => !v) } : undefined}
       />
 
       <ServerStatusBanner className="mx-4 mt-3 flex-shrink-0" />
 
       <main className="relative flex-1 overflow-hidden flex">
         <ErrorBoundary>
-          {showDashboard && hasDashboards ? (
+          {remote?.page(remoteShown, () => setShowRemote(false))}
+          {!remoteShown && (showDashboard && hasDashboards ? (
             <DashboardView onConnectManaged={connectManaged} onClose={() => setShowDashboard(false)} />
           ) : (
             <MissionControl
@@ -725,8 +731,8 @@ export default function App() {
               onConnect={handleConnect}
               onDisconnect={handleDisconnect}
             />
-          )}
-          <ActiveConnections focusedId={focusedTunnel?.id} onDisconnect={disconnectById} />
+          ))}
+          {!remoteShown && <ActiveConnections focusedId={focusedTunnel?.id} onDisconnect={disconnectById} />}
         </ErrorBoundary>
       </main>
 

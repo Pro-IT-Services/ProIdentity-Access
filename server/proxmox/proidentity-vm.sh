@@ -1,8 +1,16 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
+# The release this script belongs to, written here before every release. The
+# installer comes from exactly this one.
+release_version="0.8.0"
+
 TITLE="ProIdentity Access VM Installer"
 DEFAULT_REPO="Pro-IT-Services/ProIdentity-Access"
+# Another place only for tests, as in install-release.sh.
+RELEASE_BASE="${PROIDENTITY_RELEASE_BASE:-https://github.com/${DEFAULT_REPO}/releases/download}"
+WORK_DIR=""
+INSTALLER=""
 DEFAULT_IMAGE_URL="https://cloud.debian.org/images/cloud/trixie/latest/debian-13-generic-amd64.qcow2"
 DEFAULT_SNIPPET_STORAGE="local"
 SNIPPET_STORAGE=""
@@ -48,6 +56,7 @@ on_error() {
 }
 
 cleanup_dialog() {
+  [[ -z "$WORK_DIR" ]] || rm -rf "$WORK_DIR"
   stty sane >/dev/null 2>&1 || true
   echo ""
   echo "ProIdentity Access VM installer log: $LOG_FILE"
@@ -279,17 +288,25 @@ run_self_test() {
   ADMIN_PASS="testAdmin123"
   ADMIN_EMAIL="admin@localhost"
   JWT_SECRET="testJwtSecret1234567890"
-  PUBLIC_URL="http://192.0.2.10:8080"
+  PUBLIC_URL="https://192.0.2.10"
   REPO="$DEFAULT_REPO"
   VERSION="0.0.0"
-  SERVER_HOST="0.0.0.0"
+  SERVER_HOST="127.0.0.1"
   SERVER_PORT="8080"
+  HTTPS_PORT="443"
   TRUST_LOOPBACK_PROXY=""
   CORS_EXTRA=""
   CI_USER="proidentity"
   CI_PASSWORD="testLogin123"
+  INSTALLER="$tmp/install-release.sh"
+  printf '#!/bin/sh\necho "installer"\n' > "$INSTALLER"
 
   write_firstboot_snippet "$snippet"
+  if ! awk '$1 == "encoding:" { b64 = 1 } b64 && $1 == "content:" { print $2; exit }' "$snippet" |
+    base64 -d | cmp -s - "$INSTALLER"; then
+    echo "Self-test failed: the firstboot file doesn't contain the installer." >&2
+    return 1
+  fi
   awk '
     /^  - path: \/root\/proidentity-firstboot.sh$/ { found = 1 }
     found && /^    content: \|$/ { capture = 1; next }
@@ -300,21 +317,26 @@ run_self_test() {
     }
   ' "$snippet" > "$firstboot"
   bash -n "$firstboot"
-  grep -q "install_proidentity_release" "$firstboot"
-  if grep -q "raw.githubusercontent.com" "$firstboot"; then
-    echo "Self-test failed: firstboot still depends on raw main install script." >&2
-    return 1
-  fi
+  grep -q "/root/proidentity-install-release.sh" "$firstboot"
 
   echo "Self-test passed: outer script and generated firstboot script syntax look OK."
 }
 
-# Empty when the newest release can't be found: an older one could lack security
-# fixes, so there is no fallback.
-latest_release_version() {
-  curl -fsSL "https://api.github.com/repos/${DEFAULT_REPO}/releases/latest" 2>>"$LOG_FILE" |
-    sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"v\{0,1\}\([^"]*\)".*/\1/p' |
-    head -n 1 || true
+# The installer downloads the package and checks its signature, here on the host
+# already: in the VM, the reason for a refusal would only stand in a file.
+check_release() {
+  local said="$WORK_DIR/said.txt"
+  INSTALLER="$WORK_DIR/install-release.sh"
+  echo "Loading ProIdentity Access $VERSION and checking its signature"
+  curl -fsSL "$RELEASE_BASE/v$release_version/install-release.sh" -o "$INSTALLER" 2>>"$LOG_FILE" ||
+    die "Version $release_version isn't public yet, or this host has no connection to it. Try again in a few minutes."
+  if ! sh "$INSTALLER" --fetch "$WORK_DIR" "$REPO" "$VERSION" 2>"$said"; then
+    cat "$said" >>"$LOG_FILE"
+    local reason
+    reason="$(sed -n '/^ERROR: /,$p' "$said" | sed 's/^ERROR: //')"
+    # Without a reason of its own, its last lines have to do.
+    die "${reason:-the installer of version $release_version ended early: $(tail -n 3 "$said")}"
+  fi
 }
 
 storage_content_list() {
@@ -388,8 +410,8 @@ choose_snippets_storage() {
 write_firstboot_snippet() {
   local snippet="$1"
   local db_name_q db_user_q db_pass_q admin_user_q admin_pass_q admin_email_q
-  local jwt_secret_q public_url_q repo_q version_q server_host_q server_port_q trust_loopback_proxy_q cors_extra_q
-  local hostname_q ci_user_q ci_password_q
+  local jwt_secret_q public_url_q repo_q version_q server_host_q server_port_q https_port_q trust_loopback_proxy_q cors_extra_q
+  local hostname_q ci_user_q ci_password_q release_base_q installer_b64
   hostname_q="$(shell_quote "$HOSTNAME")"
   db_name_q="$(shell_quote "$DB_NAME")"
   db_user_q="$(shell_quote "$DB_USER")"
@@ -403,10 +425,13 @@ write_firstboot_snippet() {
   version_q="$(shell_quote "$VERSION")"
   server_host_q="$(shell_quote "$SERVER_HOST")"
   server_port_q="$(shell_quote "$SERVER_PORT")"
+  https_port_q="$(shell_quote "$HTTPS_PORT")"
   trust_loopback_proxy_q="$(shell_quote "$TRUST_LOOPBACK_PROXY")"
   cors_extra_q="$(shell_quote "$CORS_EXTRA")"
   ci_user_q="$(shell_quote "$CI_USER")"
   ci_password_q="$(shell_quote "$CI_PASSWORD")"
+  release_base_q="$(shell_quote "${PROIDENTITY_RELEASE_BASE:-}")"
+  installer_b64="$(base64 -w 0 "$INSTALLER")"
 
   cat >"$snippet" <<EOF
 #cloud-config
@@ -433,6 +458,11 @@ packages:
   - openssh-server
   - sudo
 write_files:
+  - path: /root/proidentity-install-release.sh
+    owner: root:root
+    permissions: '0700'
+    encoding: b64
+    content: ${installer_b64}
   - path: /root/proidentity-firstboot.sh
     owner: root:root
     permissions: '0700'
@@ -455,15 +485,18 @@ write_files:
       ADMIN_EMAIL=${admin_email_q}
       JWT_SECRET=${jwt_secret_q}
       PUBLIC_URL=${public_url_q}
+      PUBLIC_URL="\${PUBLIC_URL/<vm-ip>/\$(hostname -I | cut -d ' ' -f 1)}"
       REPO=${repo_q}
       VERSION=${version_q}
       SERVER_HOST=${server_host_q}
       SERVER_PORT=${server_port_q}
+      HTTPS_PORT=${https_port_q}
       TRUST_LOOPBACK_PROXY=${trust_loopback_proxy_q}
       CORS_EXTRA=${cors_extra_q}
       HOSTNAME=${hostname_q}
       CI_USER=${ci_user_q}
       CI_PASSWORD=${ci_password_q}
+      RELEASE_BASE=${release_base_q}
 
       sql_escape() {
         printf "%s" "\$1" | sed "s/'/''/g"
@@ -500,79 +533,14 @@ write_files:
       FLUSH PRIVILEGES;
       SQL
 
-      install_proidentity_release() {
-        local target_os="linux"
-        local target_arch="amd64"
-        local install_dir="/opt/proidentity"
-        local config_dir="/etc/proidentity"
-        local asset="ProIdentity-Access-Server-\$VERSION-\$target_os-\$target_arch.tar.gz"
-        local sums="ProIdentity-Access-\$VERSION-SHA256SUMS.txt"
-        local base_url="https://github.com/\$REPO/releases/download/v\$VERSION"
-        local tmp
-
-        command -v curl >/dev/null 2>&1 || { echo "curl is required" >&2; exit 1; }
-        command -v sha256sum >/dev/null 2>&1 || { echo "sha256sum is required" >&2; exit 1; }
-        command -v tar >/dev/null 2>&1 || { echo "tar is required" >&2; exit 1; }
-
-        tmp="\$(mktemp -d)"
-        echo "Downloading \$asset"
-        curl -fL "\$base_url/\$asset" -o "\$tmp/\$asset"
-        curl -fL "\$base_url/\$sums" -o "\$tmp/\$sums"
-
-        (
-          cd "\$tmp"
-          tr -d '\r' < "\$sums" > "\$sums.lf"
-          if ! awk -v file="\$asset" '
-            \$1 ~ /^[0-9a-fA-F]{64}\$/ && (\$2 == file || \$2 == "*" file) {
-              print
-              found = 1
-            }
-            END { exit found ? 0 : 1 }
-          ' "\$sums.lf" > "\$asset.sha256"; then
-            echo "ERROR: checksum file does not contain an entry for \$asset" >&2
-            echo "Downloaded checksum file contents:" >&2
-            cat "\$sums.lf" >&2
-            exit 1
-          fi
-          sha256sum -c "\$asset.sha256"
-        )
-
-        mkdir -p "\$tmp/package"
-        tar -xzf "\$tmp/\$asset" -C "\$tmp/package"
-
-        install -d -m 0755 "\$install_dir/bin" "\$install_dir/migrations" "\$config_dir"
-        install -m 0755 "\$tmp/package/bin/proidentity" "\$install_dir/bin/proidentity"
-        printf "%s\n" "\$VERSION" > "\$install_dir/VERSION"
-
-        rm -rf "\$install_dir/migrations"
-        install -d -m 0755 "\$install_dir/migrations"
-        cp -R "\$tmp/package/migrations/." "\$install_dir/migrations/"
-
-        if [ -f "\$tmp/package/install-release.sh" ]; then
-          install -m 0755 "\$tmp/package/install-release.sh" "\$install_dir/install-release.sh"
-        fi
-        if [ -f "\$tmp/package/update-release.sh" ]; then
-          install -m 0755 "\$tmp/package/update-release.sh" "\$install_dir/update-release.sh"
-        fi
-
-        if [ ! -f "\$config_dir/config.yaml" ]; then
-          install -m 0640 "\$tmp/package/config.example.yaml" "\$config_dir/config.yaml"
-        fi
-
-        install -m 0644 "\$tmp/package/systemd/proidentity.service" /etc/systemd/system/proidentity.service
-        systemctl daemon-reload
-        systemctl enable proidentity >/dev/null
-        rm -rf "\$tmp"
-      }
-
-      install_proidentity_release
-
+      # The installer keeps settings that are already there.
       install -d -m 0750 /etc/proidentity
       cat >/etc/proidentity/proidentity.env <<ENV
       PROIDENTITY_JWT_SECRET=\$JWT_SECRET
       PROIDENTITY_DATABASE_DSN=\$DB_USER:\$DB_PASS@tcp(127.0.0.1:3306)/\$DB_NAME
       PROIDENTITY_SERVER_HOST=\$SERVER_HOST
       PROIDENTITY_SERVER_PORT=\$SERVER_PORT
+      PROIDENTITY_HTTPS_PORT=\$HTTPS_PORT
       PROIDENTITY_TRUST_LOOPBACK_PROXY=\$TRUST_LOOPBACK_PROXY
       WG_ADMIN_USER=\$ADMIN_USER
       WG_ADMIN_PASS=\$ADMIN_PASS
@@ -599,20 +567,30 @@ write_files:
         jwt_secret: "\$JWT_SECRET"
       CONFIG
 
+      if [ -n "\$RELEASE_BASE" ]; then
+        export PROIDENTITY_RELEASE_BASE="\$RELEASE_BASE"
+      fi
+      sh /root/proidentity-install-release.sh "\$REPO" "\$VERSION"
+
       chown -R root:root /etc/proidentity
       chmod 0750 /etc/proidentity
       chmod 0640 /etc/proidentity/config.yaml
       chmod 0600 /etc/proidentity/proidentity.env
 
-      systemctl daemon-reload
-      systemctl enable proidentity
       systemctl restart proidentity
+
+      https_code=""
+      if [ "\$HTTPS_PORT" != 0 ]; then
+        https_code="The server makes its certificate itself, so the browser warns you. The code
+      that the app shows: \$(/opt/proidentity/bin/proidentity https-code)"
+      fi
 
       cat >/root/proidentity-install-summary.txt <<SUMMARY
       ProIdentity Access setup complete.
 
       URL: \$PUBLIC_URL
       Server bind: \$SERVER_HOST:\$SERVER_PORT
+      \$https_code
       Admin user: \$ADMIN_USER
       Admin password: \$ADMIN_PASS
       SSH user: \$CI_USER
@@ -638,13 +616,30 @@ final_message: "ProIdentity Access VM setup finished. See /root/proidentity-inst
 EOF
 }
 
+image_is() {
+  [[ -f "$1" && "$(sha512sum "$1" | cut -d ' ' -f 1)" == "$2" ]]
+}
+
+# Debian's list of checksums comes from the same place as the image. So it finds
+# damaged and half-loaded files, but no false ones.
 download_image() {
+  local sums="$WORK_DIR/SHA512SUMS" want
   mkdir -p "$IMAGE_DIR"
   DOWNLOADED_IMAGE_PATH="$IMAGE_DIR/proidentity-debian-13-generic-amd64.qcow2"
-  if [[ ! -s "$DOWNLOADED_IMAGE_PATH" ]]; then
-    msg "The Debian 13 cloud image will be downloaded now. This can take a few minutes."
-    curl -fL "$IMAGE_URL" -o "$DOWNLOADED_IMAGE_PATH" 2>&1 | tee -a "$LOG_FILE"
+  curl -fsSL "${IMAGE_URL%/*}/SHA512SUMS" -o "$sums" 2>>"$LOG_FILE" ||
+    die "there is no list of checksums (SHA512SUMS) beside the image $IMAGE_URL"
+  want="$(awk -v file="${IMAGE_URL##*/}" '$2 == file || $2 == "*" file { print $1; exit }' "$sums")"
+  [[ -n "$want" ]] || die "the list of checksums beside the image doesn't name ${IMAGE_URL##*/}"
+  if image_is "$DOWNLOADED_IMAGE_PATH" "$want"; then
+    return
   fi
+  msg "The Debian 13 cloud image will be downloaded now. This can take a few minutes."
+  run_logged curl -fL "$IMAGE_URL" -o "$DOWNLOADED_IMAGE_PATH.part"
+  if ! image_is "$DOWNLOADED_IMAGE_PATH.part" "$want"; then
+    rm -f "$DOWNLOADED_IMAGE_PATH.part"
+    die "the Debian image was damaged on the way: its checksum is wrong. Run the installer again."
+  fi
+  mv -f "$DOWNLOADED_IMAGE_PATH.part" "$DOWNLOADED_IMAGE_PATH"
 }
 
 create_vm() {
@@ -744,34 +739,26 @@ collect_inputs() {
   validate_required "DNS server" "$DNS_SERVER"
 
   REPO="$DEFAULT_REPO"
-  VERSION="$(latest_release_version)"
-  [[ -n "$VERSION" ]] || die "could not find the newest ProIdentity Access release on GitHub. Check this host's internet connection and run the installer again."
-  msg "Using public GitHub repository:\nhttps://github.com/${REPO}\n\nLatest release detected:\nv${VERSION}\n\nNo GitHub username, password, or SSH key is needed."
+  VERSION="$release_version"
+  msg "Using public GitHub repository:\nhttps://github.com/${REPO}\n\nThis script belongs to release:\nv${VERSION}\n\nNo GitHub username, password, or SSH key is needed."
   SERVER_PORT="$(input "ProIdentity HTTP port" "8080")"
   validate_number "ProIdentity HTTP port" "$SERVER_PORT"
   VERSION="$(input "ProIdentity release version" "$VERSION")"
   IMAGE_URL="$(input "Debian 13 cloud image URL" "$DEFAULT_IMAGE_URL")"
 
   LISTEN_MODE="$(menu "How will the server be reached?" \
-    "proxy" "HTTPS through a web proxy in this VM (recommended)" \
-    "direct" "Without encryption, only for a test")"
-  if [[ "$LISTEN_MODE" == "direct" ]] &&
-    ! yesno "WARNING: without HTTPS, everyone on the network between you and this VM can read the admin password and take over the admin panel.\n\nThe desktop and Android apps refuse to connect to such a server.\n\nContinue without encryption?\n\nNo = use a web proxy instead."; then
-    LISTEN_MODE="proxy"
-  fi
-  if [[ "$LISTEN_MODE" == "direct" ]]; then
-    SERVER_HOST="0.0.0.0"
-    TRUST_LOOPBACK_PROXY=""
-  else
-    SERVER_HOST="127.0.0.1"
-    TRUST_LOOPBACK_PROXY="1"
-  fi
+    "proxy" "HTTPS with a domain, through a web proxy in this VM" \
+    "direct" "HTTPS at the IP address, with the server's own certificate")"
+  SERVER_HOST="127.0.0.1"
   if [[ "$LISTEN_MODE" == "proxy" ]]; then
+    HTTPS_PORT="0"
+    TRUST_LOOPBACK_PROXY="1"
     DEFAULT_PUBLIC_URL="https://vpn.example.com"
-  elif [[ "$IP_MODE" == "static" ]]; then
-    DEFAULT_PUBLIC_URL="http://$(ip_without_cidr "$IP_CIDR"):${SERVER_PORT}"
   else
-    DEFAULT_PUBLIC_URL="http://<vm-ip>:${SERVER_PORT}"
+    HTTPS_PORT="443"
+    TRUST_LOOPBACK_PROXY=""
+    DEFAULT_PUBLIC_URL="https://<vm-ip>"
+    [[ "$IP_MODE" != "static" ]] || DEFAULT_PUBLIC_URL="https://$(ip_without_cidr "$IP_CIDR")"
   fi
   PUBLIC_URL="$(input "Address people will open. With a web proxy: https:// and your own name." "$DEFAULT_PUBLIC_URL")"
   CORS_EXTRA="$(input "Extra CORS origin. Leave empty if not needed." "")"
@@ -826,7 +813,7 @@ Disk: ${DISK_GB}G
 CPU/RAM: ${CORES} cores / ${MEMORY_MB} MB
 Release: https://github.com/$REPO/releases/tag/v$VERSION
 URL: $PUBLIC_URL
-Listen: $SERVER_HOST:$SERVER_PORT
+Listen: $SERVER_HOST:$SERVER_PORT, own HTTPS: $HTTPS_PORT
 Database: $DB_NAME as $DB_USER
 Initial admin: $ADMIN_USER
 
@@ -844,6 +831,8 @@ main() {
   require_cmd openssl
 
   collect_inputs
+  WORK_DIR="$(mktemp -d)"
+  check_release
 
   require_collected_value VMID
   require_collected_value SNIPPET_STORAGE
@@ -876,8 +865,8 @@ main() {
   fi
 
   local next_step=""
-  if [[ "$SERVER_HOST" == "127.0.0.1" ]]; then
-    next_step="\n\nNext: install Nginx with a certificate in the VM. Until then nobody can open the admin panel. See the README, section Reverse Proxy."
+  if [[ "$HTTPS_PORT" == "0" ]]; then
+    next_step="\n\nNext: install Nginx with a certificate in the VM. Until then nobody can open the admin panel. See the guide \"A domain and a web proxy\"."
   fi
   msg "VM $VMID has been created and started.${next_step}\n\nFirst boot will install MariaDB, WireGuard tools, ProIdentity Access $VERSION, write all config/env values, and start the service.\n\nGuest setup log:\n/root/proidentity-firstboot.log\n\nSummary file:\n/root/proidentity-install-summary.txt\n\nStorage key, made by the first start: /etc/proidentity/storage.key\nCopy it to a safe place outside the VM, apart from the database backups.\n\nInitial admin: $ADMIN_USER\nInitial admin password: $ADMIN_PASS\n\nSSH user: $CI_USER\nSSH password: $CI_PASSWORD"
 }

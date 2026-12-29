@@ -17,6 +17,7 @@ export function UpdatePrompt() {
   const busy = status.state === 'downloading' || status.state === 'installing' || installing
   const failed = status.state === 'failed' || (!!error && !busy)
   const mandatory = !!status.mandatory
+  const systemTooOld = status.state === 'system_too_old' && !failed
 
   return (
     <div className="fixed inset-0 z-[60] flex items-center justify-center p-6" role="alertdialog" aria-modal="true"
@@ -26,15 +27,16 @@ export function UpdatePrompt() {
       <div className="relative w-full max-w-sm rounded-xl border border-border bg-card shadow-2xl p-6 no-drag animate-fade-in">
         <div className="flex items-start gap-3">
           <div className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-full ${failed ? 'bg-destructive/15 text-destructive' : 'bg-primary/15 text-primary'}`}>
-            {failed ? <AlertTriangle className="h-5 w-5" /> : busy ? <Loader2 className="h-5 w-5 animate-spin" /> : <Download className="h-5 w-5" />}
+            {failed || systemTooOld ? <AlertTriangle className="h-5 w-5" /> : busy ? <Loader2 className="h-5 w-5 animate-spin" /> : <Download className="h-5 w-5" />}
           </div>
           <div className="min-w-0">
             <h2 id="update-title" className="text-base font-semibold leading-tight">
-              {failed ? t('update.failedTitle') : busy ? (status.state === 'installing' ? t('update.installingTitle') : t('update.downloadingTitle')) : t('update.availableTitle')}
+              {failed ? t('update.failedTitle') : systemTooOld ? t('update.systemTitle') : busy ? (status.state === 'installing' ? t('update.installingTitle') : t('update.downloadingTitle')) : t('update.availableTitle')}
             </h2>
             <p id="update-body" className="mt-1 text-sm text-muted-foreground">
               {failed
                 ? (error || status.error || t('update.couldNotInstall'))
+                : systemTooOld ? t('update.systemBody', { version: status.latest_version ?? '', system: status.needs_system ?? '' })
                 : status.state === 'installing'
                   ? t('update.closingNow')
                   : busy
@@ -51,7 +53,7 @@ export function UpdatePrompt() {
           </div>
         )}
 
-        {!busy && !failed && (
+        {!busy && !failed && !systemTooOld && (
           <>
             {status.notes && <p className="mt-4 text-sm">{status.notes}</p>}
             {mandatory && (
@@ -65,7 +67,12 @@ export function UpdatePrompt() {
           </>
         )}
 
-        {!busy && (
+        {systemTooOld && (
+          <div className="mt-6 flex justify-end">
+            <Button onClick={later}>{t('common.close')}</Button>
+          </div>
+        )}
+        {!busy && !systemTooOld && (
           <div className="mt-6 flex justify-end gap-2">
             {(!mandatory || failed) && (
               <Button variant="ghost" onClick={later}>{failed ? t('common.close') : t('update.later')}</Button>

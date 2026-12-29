@@ -71,8 +71,8 @@ is and how many tunnels were copied.
 
 ### macOS PKG
 
-Run `ProIdentity-Access-<version>.pkg` (Apple silicon). It isn't signed by Apple yet,
-so allow it under System Settings, Privacy & Security the first time.
+Run `ProIdentity-Access-<version>.pkg` (Apple silicon, macOS 13 or newer). It isn't
+signed by Apple yet, so allow it under System Settings, Privacy & Security the first time.
 
 The package installs:
 
@@ -139,13 +139,8 @@ Common requirements:
 
 - Go 1.22 or newer
 - Node.js 18 or newer
-- Wails v2
 
-Install Wails:
-
-```sh
-go install github.com/wailsapp/wails/v2/cmd/wails@latest
-```
+The build scripts load Wails themselves, in the version of `go.mod`.
 
 ### Windows MSI Build
 
@@ -159,8 +154,15 @@ dotnet tool install --global wix --version "4.*"
 wix extension add WixToolset.UI.wixext/4.0.6 --global
 wix extension add WixToolset.Util.wixext/4.0.6 --global
 cd client
-powershell -ExecutionPolicy Bypass -File .\build.ps1
+powershell -ExecutionPolicy Bypass -File .\build.ps1 -SkipSign
 ```
+
+The part that shows a Remote Desktop is built by itself on a Debian 13, see
+`internal/remote/rdphelper/build.sh`. `-RDPHelper FILE` puts it into the installer. Without it the app has no
+Remote Desktop, and says so. On a Mac `build.sh` makes it, too.
+
+Without `-SkipSign` the build needs our company's signing account. Updates that an
+unsigned build accepts still need the signature of the release key.
 
 Output:
 
@@ -174,7 +176,7 @@ Additional requirements:
 
 - macOS
 - Xcode Command Line Tools
-- `pkgbuild`
+- `pkgbuild` and `productbuild`
 
 ```sh
 cd client

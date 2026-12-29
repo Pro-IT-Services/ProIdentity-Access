@@ -135,6 +135,12 @@
         <File Id="LicenseFile"
               Source="..\LICENSE" />
       </Component>
+      <!-- Shows a Remote Desktop, in a closed box (internal/remote/rdphelper). It has to lie beside the app. -->
+      <?if $(var.RDPHelper) = yes ?>
+      <Component Id="RemoteDesktop" Directory="INSTALLDIR" Guid="*">
+        <File Id="RDPHelperExe" Source="..\build\bin\rdphelper.exe" KeyPath="yes" />
+      </Component>
+      <?endif?>
 
       <!-- ── Daemon + Windows Service ─────────── -->
       <!--

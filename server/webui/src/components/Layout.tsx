@@ -3,11 +3,12 @@ import { useAuthStore } from '../stores/useAuthStore'
 import { api } from '../api/client'
 import {
   LayoutDashboard, Globe, Settings, LogOut,
-  Activity, User, Users, Network, History, FileKey, FileLock2, Boxes, Server, KeyRound, LayoutGrid, LayoutTemplate,
+  Activity, BookOpen, ExternalLink, User, Users, Network, History, FileKey, FileLock2, Boxes, Server, KeyRound, LayoutGrid, LayoutTemplate,
 } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { cn } from '@/lib/utils'
 import { ThemeToggle } from './ThemeToggle'
+import type { RemotePage } from '@remote'
 
 interface NavGroup {
   label?: string
@@ -109,10 +110,12 @@ function SubNavItem({ to, label, icon: Icon }: { to: string; label: string; icon
   )
 }
 
-export default function Layout() {
+export default function Layout({ remotePages }: { remotePages: RemotePage[] }) {
   const { user, logout } = useAuthStore()
   const navigate = useNavigate()
   const [hasDashboard, setHasDashboard] = useState(false)
+  const nav: NavGroup[] = remotePages.length === 0 ? NAV
+    : [...NAV, { label: remotePages[0].group, items: remotePages.map(p => ({ to: `/${p.path}`, label: p.label, icon: p.icon })) }]
   useEffect(() => {
     if (!user) return
     api.myDashboards().then(p => setHasDashboard(p.dashboards.length > 0)).catch(() => setHasDashboard(false))
@@ -145,7 +148,7 @@ export default function Layout() {
         </Link>
 
         <nav className="flex-1 overflow-y-auto px-3 py-3 scrollbar-thin">
-          {NAV.map((group, gi) => {
+          {nav.map((group, gi) => {
             const items = group.items.filter(it => visible(user, it) && (!it.needsDashboard || hasDashboard))
             if (items.length === 0) return null
             return (
@@ -175,6 +178,12 @@ export default function Layout() {
         <div className="px-3 pb-2">
           <p className="px-3 mb-1 text-[10px] font-semibold uppercase tracking-widest text-muted-foreground/70">Account</p>
           <NavItem to="/profile" label="Profile & 2FA" icon={User} />
+          <a href="https://access.proidentity.cloud/wiki/" target="_blank" rel="noopener noreferrer"
+            className="group flex items-center gap-3 px-3 py-2 rounded-md text-sm text-muted-foreground hover:text-foreground hover:bg-secondary transition-colors duration-150">
+            <BookOpen className="w-4 h-4 shrink-0" />
+            <span className="flex-1">Guide</span>
+            <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+          </a>
         </div>
 
         <div className="border-t border-border p-3">

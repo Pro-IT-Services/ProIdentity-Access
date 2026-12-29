@@ -1,0 +1,81 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  The installer of the agent for Windows, the same signed file for every customer. What belongs to one of them stands in one
+  word (papers.Word): in the name of the file, or in JOIN=WORD behind msiexec. It asks nothing and needs no server yet.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs" xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
+  <Package Name="ProIdentity Agent" Manufacturer="PRO IT SERVICES s.r.o." Version="$(Version)"
+           UpgradeCode="1A613B06-ABA4-4C78-9263-2305FDB08773" Language="1033" Scope="perMachine">
+    <SummaryInformation Description="ProIdentity Agent: connects this computer with the company's server of ProIdentity Access" />
+
+    <!-- Everything happens in one step, so if a new version can't be installed, the old one is there as before. -->
+    <MajorUpgrade Schedule="afterInstallInitialize" AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer version of the ProIdentity Agent is already installed." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <Property Id="ARPNOMODIFY" Value="1" />
+    <Property Id="ARPNOREPAIR" Value="1" />
+    <!-- Windows would end programs that use our files. Only the service does, and that is ended below. -->
+    <Property Id="MSIRESTARTMANAGERCONTROL" Value="Disable" />
+    <!-- Whoever has no administrator rights can't use it: it counts only for the first installation, and Windows asks for these. No log shows
+         it, nor what "setup" gets of it: a secret may stand in it (papers.WithSecret). -->
+    <Property Id="JOIN" Secure="yes" Hidden="yes" />
+    <Property Id="Setup" Hidden="yes" />
+    <Property Id="BUILD">
+      <RegistrySearch Id="Build" Root="HKLM" Key="SOFTWARE\Microsoft\Windows NT\CurrentVersion" Name="CurrentBuildNumber" Type="raw" />
+    </Property>
+
+    <Launch Condition="Installed OR (BUILD &gt;= 14393 AND NOT Arm64)"
+            Message="The ProIdentity Agent needs Windows 10 or 11, or Windows Server 2016 or newer, with an Intel or AMD processor." />
+    <Launch Condition="Installed OR JOIN OR WIX_UPGRADE_DETECTED OR OriginalDatabase ~&gt;&lt; &quot;ProIdentity-Agent_&quot;"
+            Message="This installer has another name than the one it came with, so it doesn't know its server. Download it once more, or give it JOIN=... as the panel shows." />
+    <!-- On a Windows without the updates since September 2024 everybody may start a repair, which would replace our files while they
+         run, and restart the computer for that. The starter repairs the agent by itself. -->
+    <Launch Condition="NOT REINSTALL" Message="The ProIdentity Agent repairs itself. If it doesn't run any more, take it away in &quot;Installed apps&quot; and install it again." />
+    <!-- Assigned with Group Policy and not installed yet: then everybody at the computer could start it with our rights, and with a server
+         of his own in JOIN or in the name. Only the start of the computer or an administrator does. -->
+    <Launch Condition="Installed OR ProductState &lt;&gt; 1 OR MsiTrueAdminUser"
+            Message="The ProIdentity Agent is assigned to this computer and is installed when it starts. Before that only an administrator can do it." />
+    <!-- UILevel 5: somebody has clicked it. A script that runs at each start of the computer goes on quietly. -->
+    <Launch Condition="NOT Installed OR REMOVE OR UILevel &lt; 5"
+            Message="This version of the ProIdentity Agent is already installed. If the server has a new address, run the line for a single computer from the panel here, or take the agent away in &quot;Installed apps&quot; and install it again." />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="AgentFolder" Name="ProIdentity Agent">
+        <Component Id="Agent" Guid="*">
+          <File Id="AgentExe" Name="agent.exe" Source="$(Files)\agent.exe" KeyPath="yes" />
+          <ServiceInstall Id="AgentService" Name="ProIdentityAgent" DisplayName="ProIdentity Agent" Arguments="starter"
+                          Description="Connects this computer with the company's server of ProIdentity Access, so that support can help here. Every connection is shown on the screen."
+                          Type="ownProcess" Start="auto" ErrorControl="normal" Account="LocalSystem" />
+          <ServiceControl Id="AgentControl" Name="ProIdentityAgent" Start="install" Stop="both" Remove="uninstall" Wait="yes" />
+        </Component>
+        <Component Id="Helper" Guid="*">
+          <File Id="HelperExe" Name="rdphelper.exe" Source="$(Files)\rdphelper.exe" KeyPath="yes" />
+        </Component>
+        <Component Id="Notices" Guid="*">
+          <File Id="NoticesFile" Name="THIRD-PARTY-NOTICES.txt" Source="$(Files)\THIRD-PARTY-NOTICES.txt" KeyPath="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <Feature Id="All" Level="1">
+      <ComponentRef Id="Agent" />
+      <ComponentRef Id="Helper" />
+      <ComponentRef Id="Notices" />
+    </Feature>
+
+    <!-- "setup" stores the word, as SYSTEM and without a window. If somebody has clicked the installer (UILevel 5), and its server has no permit, it
+         shows the warning about that first. Only a first installation or another version runs it, and for these
+         Windows asks for administrator rights. "leaving" takes away what the agent has made itself. -->
+    <SetProperty Id="Setup" Value="&quot;[#AgentExe]&quot; setup -msi &quot;[OriginalDatabase]&quot; &quot;[JOIN]&quot; [UILevel]" Before="Setup" Sequence="execute" />
+    <SetProperty Id="Undo" Value="&quot;[#AgentExe]&quot; leaving" Before="Undo" Sequence="execute" />
+    <SetProperty Id="Leaving" Value="&quot;[#AgentExe]&quot; leaving" Before="Leaving" Sequence="execute" />
+    <CustomAction Id="Setup" DllEntry="WixQuietExec64" BinaryRef="Wix4UtilCA_X64" Execute="deferred" Impersonate="no" Return="check" HideTarget="yes" />
+    <CustomAction Id="Undo" DllEntry="WixQuietExec64" BinaryRef="Wix4UtilCA_X64" Execute="rollback" Impersonate="no" Return="ignore" />
+    <CustomAction Id="Leaving" DllEntry="WixQuietExec64" BinaryRef="Wix4UtilCA_X64" Execute="deferred" Impersonate="no" Return="ignore" />
+    <InstallExecuteSequence>
+      <Custom Action="Undo" After="InstallServices" Condition="NOT Installed AND NOT WIX_UPGRADE_DETECTED" />
+      <Custom Action="Setup" After="Undo" Condition="NOT Installed" />
+      <Custom Action="Leaving" After="StopServices" Condition="REMOVE = &quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+    </InstallExecuteSequence>
+  </Package>
+</Wix>

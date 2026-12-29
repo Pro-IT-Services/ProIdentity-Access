@@ -74,6 +74,14 @@ func prepareUpdateDir(dir string) error {
 	return os.Chmod(dir, 0o700)
 }
 
+// osVersion returns the version of macOS as min-os has it: "15.7.3".
+func osVersion() (string, error) {
+	out, err := exec.Command("/usr/bin/sw_vers", "-productVersion").Output()
+	return strings.TrimSpace(string(out)), err
+}
+
+func onServer() bool { return false }
+
 // holdPackage has nothing to add on macOS: the package is in a folder only root
 // can open, and it has no signature of Apple's to check.
 func holdPackage(path, _ string) (*heldPackage, error) { return &heldPackage{path: path}, nil }

@@ -17,11 +17,13 @@ import (
 	"github.com/go-webauthn/webauthn/webauthn"
 	"github.com/google/uuid"
 	"github.com/jmoiron/sqlx"
+	"proidentity"
 	"proidentity/internal/api/admin"
 	"proidentity/internal/audit"
 	"proidentity/internal/auth"
 	"proidentity/internal/config"
 	"proidentity/internal/notify"
+	"proidentity/internal/remotehook"
 	"proidentity/internal/requestip"
 	"proidentity/internal/session"
 	"proidentity/internal/storagekey"
@@ -33,7 +35,7 @@ var uiFS embed.FS
 
 // Server is the HTTP API server.
 type Server struct {
-	notify *notify.Service
+	notify   *notify.Service
 	cfg      *config.Config
 	db       *sqlx.DB
 	sessions *session.Manager
@@ -42,11 +44,12 @@ type Server struct {
 	audit    *audit.Recorder
 	// key encrypts the secrets in the database.
 	key    *storagekey.Key
+	remote remotehook.Hook
 	router *chi.Mux
 }
 
-func NewServer(cfg *config.Config, db *sqlx.DB, sessions *session.Manager, registry *wireguard.Registry, wa *webauthn.WebAuthn, key *storagekey.Key) *Server {
-	s := &Server{cfg: cfg, db: db, sessions: sessions, registry: registry, wa: wa, audit: audit.New(db), key: key}
+func NewServer(cfg *config.Config, db *sqlx.DB, sessions *session.Manager, registry *wireguard.Registry, wa *webauthn.WebAuthn, key *storagekey.Key, remote remotehook.Hook) *Server {
+	s := &Server{cfg: cfg, db: db, sessions: sessions, registry: registry, wa: wa, audit: audit.New(db), key: key, remote: remote}
 	if db != nil {
 		s.notify = notify.New(db, s.setting, func() notify.Sender {
 			// A nil *Client must not become a non-nil Sender.
@@ -77,10 +80,12 @@ func (s *Server) buildRouter() *chi.Mux {
 
 	// API v1
 	r.Route("/api/v1", func(r chi.Router) {
+		open := r
 		// Registration is always plaintext (key exchange hasn't happened yet)
 		r.With(rateLimit(10, time.Minute)).Post("/register", s.handleRegister)
-		r.Get("/client-updates/{platform}/latest", s.handleClientUpdateManifest)
-		r.Get("/client-updates/{platform}/{file}", s.handleClientUpdateDownload)
+		updates := newClientUpdates(clientUpdateFS)
+		r.Get("/client-updates/{platform}/latest", updates.manifest)
+		r.Get("/client-updates/{platform}/{file}", updates.download)
 
 		// Public routes — decrypt if device-encrypted, but no auth required
 		r.Group(func(r chi.Router) {
@@ -167,7 +172,7 @@ func (s *Server) buildRouter() *chi.Mux {
 				},
 			}
 			ih := &admin.InstallationHandler{
-				DB:             s.db,
+				DB:                s.db,
 				EndDeviceSessions: func(deviceID string) { _ = s.sessions.TerminateDeviceSessions(deviceID) },
 			}
 			r.With(RequirePerm(auth.PermUsersManage), s.resyncSessions).Group(func(r chi.Router) {
@@ -339,6 +344,12 @@ func (s *Server) buildRouter() *chi.Mux {
 				r.With(rateLimit(5, time.Minute)).Post("/admin/notifications/test", s.handleAdminTestNotification)
 			})
 
+			// Which release this is. Not in the public /info: it would tell strangers
+			// which servers are out of date.
+			r.With(RequireAdmin).Get("/admin/version", func(w http.ResponseWriter, r *http.Request) {
+				jsonOK(w, map[string]string{"version": proidentity.Version, "date": proidentity.Date})
+			})
+
 			// How an admin confirms a protected change. Open to any signed-in
 			// account: it only ever asks about, and asks, the caller.
 			r.Get("/admin/confirm", s.handleConfirmMethods)
@@ -354,6 +365,8 @@ func (s *Server) buildRouter() *chi.Mux {
 				r.Get("/admin/settings", sth.List)
 				r.Put("/admin/settings", sth.Update)
 			})
+
+			s.remote.Routes(open, r, remoteCaller)
 		})
 	})
 
@@ -383,6 +396,13 @@ func (s *Server) buildRouter() *chi.Mux {
 	}
 
 	return r
+}
+
+func remoteCaller(r *http.Request) remotehook.Caller {
+	c := claimsFrom(r)
+	raw := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	return remotehook.Caller{Person: c.UserID, Username: c.Username, Admin: c.IsAdmin, TokenVersion: c.TokenVersion,
+		Session: sessionHash(c.SessionID, raw), Until: c.ExpiresAt.Unix(), SignedInOn: c.DeviceID, Installation: verifiedDeviceID(r)}
 }
 
 // resyncSessions re-applies every live session's access after an admin change
@@ -486,9 +506,9 @@ func securityHeaders(next http.Handler) http.Handler {
 		w.Header().Set("X-Frame-Options", "DENY")
 		// Scripts only from this origin (no inline), images only from here or
 		// data: URLs (the locally drawn TOTP QR code), API calls only to here.
-		// Styles allow inline attributes (React Flow) and Google Fonts.
+		// Styles allow inline attributes (React Flow).
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; "+
-			"style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; "+
+			"style-src 'self' 'unsafe-inline'; font-src 'self'; "+
 			"img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'self'; "+
 			"form-action 'self'; frame-ancestors 'none'")
 		if strings.HasPrefix(r.URL.Path, "/api/") {

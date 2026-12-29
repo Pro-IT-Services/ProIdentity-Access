@@ -1,63 +1,93 @@
 package daemon
 
 import (
-	"crypto/ed25519"
-	"crypto/rand"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"wg-client/internal/ipc"
+	"wg-client/internal/testrelease"
 	"wg-client/internal/update"
+	"wg-client/relsig"
 )
 
+// testKeys returns the public test keys of relsig: "release", "offline",
+// "next-release" and "next-offline".
+var testKeys = sync.OnceValue(func() map[string]testrelease.Key {
+	keys, err := testrelease.Keys()
+	if err != nil {
+		panic(err)
+	}
+	return keys
+})
+
+// feed is what a management server has: releases, and their packages by file name.
 type feed struct {
-	manifest update.Manifest
-	pkg      []byte
+	old      map[string]any // the part for apps before 0.7.40
+	releases []relsig.Entry
+	files    map[string][]byte
 }
 
-func newFeed(t *testing.T, version string, pkg []byte, priv ed25519.PrivateKey) *feed {
+// newFeed returns a feed with one release, signed with this test key, or not at all.
+func newFeed(t *testing.T, version string, pkg []byte, key string) *feed {
 	t.Helper()
-	sum := sha256.Sum256(pkg)
-	ext := map[string]string{"windows": ".msi", "darwin": ".pkg"}[strings.SplitN(update.CurrentPlatform(), "-", 2)[0]]
+	f := &feed{files: map[string][]byte{}}
+	f.add(t, key, version, pkg, nil)
+	return f
+}
+
+// add puts one more release at the end. change may change its text before it's signed.
+func (f *feed) add(t *testing.T, key, version string, pkg []byte, change func(*relsig.Release)) *relsig.Entry {
+	t.Helper()
+	ext := map[string]string{"windows": ".msi", "darwin": ".pkg"}[runtime.GOOS]
 	if ext == "" {
 		t.Skip("updates are not supported on this platform")
 	}
-	name := "ProIdentity-Access-" + version + ext
-	m := update.Manifest{
-		Platform: update.CurrentPlatform(),
-		Version:  version,
-		FileName: name,
-		URL:      "/api/v1/client-updates/" + update.CurrentPlatform() + "/" + name,
-		SHA256:   hex.EncodeToString(sum[:]),
-		Size:     int64(len(pkg)),
+	r := testrelease.Describe(relsig.AppRelease, update.CurrentPlatform(), version, "ProIdentity-Access-"+version+ext, pkg, feedDate)
+	if change != nil {
+		change(&r)
 	}
-	if priv != nil {
-		m.Sign(priv)
+	text, err := r.Text()
+	e := relsig.Entry{Text: text, URL: "/api/v1/client-updates/" + r.System + "/" + r.File}
+	if key != "" {
+		e, err = testKeys()[key].Entry(r)
 	}
-	return &feed{manifest: m, pkg: pkg}
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.files[r.File] = pkg
+	f.releases = append(f.releases, e)
+	return &f.releases[len(f.releases)-1]
+}
+
+// feedDate is the date of the releases that tests make.
+var feedDate = time.Date(2027, 1, 15, 10, 0, 0, 0, time.UTC)
+
+func (f *feed) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	name := path.Base(r.URL.Path)
+	if name == "latest" {
+		all := map[string]any{"releases": f.releases}
+		maps.Copy(all, f.old)
+		json.NewEncoder(w).Encode(all)
+	} else if pkg, ok := f.files[name]; ok {
+		w.Write(pkg)
+	} else {
+		http.NotFound(w, r)
+	}
 }
 
 func (f *feed) serve(t *testing.T) *httptest.Server {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case strings.HasSuffix(r.URL.Path, "/latest"):
-			json.NewEncoder(w).Encode(f.manifest)
-		case strings.HasSuffix(r.URL.Path, f.manifest.FileName):
-			w.Write(f.pkg)
-		default:
-			http.NotFound(w, r)
-		}
-	}))
+	srv := httptest.NewServer(f)
 	t.Cleanup(srv.Close)
 	return srv
 }
@@ -72,7 +102,7 @@ type harness struct {
 	doneOne sync.Once
 }
 
-func newHarness(t *testing.T, pub ed25519.PublicKey) *harness {
+func newHarness(t *testing.T) *harness {
 	t.Helper()
 	old := update.Version
 	update.Version = "0.7.2"
@@ -90,9 +120,12 @@ func newHarness(t *testing.T, pub ed25519.PublicKey) *harness {
 			h.doneOne.Do(func() { close(h.done) })
 		}
 	}, func() []ipc.Principal { return []ipc.Principal{{UserID: "S-1-5-21-test"}} })
-	h.u.verify = func(m *update.Manifest) error { return m.VerifyWith(pub) }
-	h.u.notesKey = func() ed25519.PublicKey { return pub }
+	h.u.keys = func() *relsig.Keys {
+		return &relsig.Keys{Release: testKeys()["release"].Public(), Offline: testKeys()["offline"].Public()}
+	}
+	h.u.now = func() time.Time { return feedDate.AddDate(0, 0, 1) }
 	h.u.prepare = func(dir string) error { return os.MkdirAll(dir, 0o700) }
+	h.u.onServer = func() bool { return false }
 	h.u.pause = 0
 	h.u.run = func(pkg *heldPackage, version, dir string, _ []ipc.Principal, _ func(error)) error {
 		defer pkg.release()
@@ -113,13 +146,20 @@ func (h *harness) wait(t *testing.T) ipc.UpdateState {
 	}
 	// Let the install goroutine publish its final state.
 	time.Sleep(50 * time.Millisecond)
-	return h.u.UpdateStatus()
+	return h.status()
+}
+
+func (h *harness) status() ipc.UpdateState { return h.u.UpdateStatus(ipc.Principal{}) }
+
+func (h *harness) installs() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.ran)
 }
 
 func TestCheckReportsSignedNewerUpdate(t *testing.T) {
-	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
-	f := newFeed(t, "0.7.3", []byte("installer"), priv)
-	h := newHarness(t, pub)
+	f := newFeed(t, "0.7.3", []byte("installer"), "release")
+	h := newHarness(t)
 
 	st, err := h.u.CheckUpdate(ipc.Principal{}, f.serve(t).URL)
 	if err != nil {
@@ -130,10 +170,19 @@ func TestCheckReportsSignedNewerUpdate(t *testing.T) {
 	}
 }
 
-func TestCheckTreatsOlderOrUnsignedOldAsUpToDate(t *testing.T) {
-	pub, _, _ := ed25519.GenerateKey(rand.Reader)
-	f := newFeed(t, "0.7.0", []byte("installer"), nil) // unsigned, like pre-0.7.2 servers
-	h := newHarness(t, pub)
+// Servers before 0.7.40 have no releases. Whatever version they name, with whatever
+// signature: this app takes nothing that only the old key signed.
+func TestOldPartOfTheFeedIsNeverLookedAt(t *testing.T) {
+	r := testrelease.Describe(relsig.AppRelease, update.CurrentPlatform(), "9.9.9", "ProIdentity-Access-9.9.9.msi", []byte("installer"), feedDate)
+	data, err := testrelease.Feed(r, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &feed{files: map[string][]byte{r.File: []byte("installer")}}
+	if err := json.Unmarshal(data, &f.old); err != nil || f.old["signature"] == "" {
+		t.Fatalf("%v %v", f.old, err)
+	}
+	h := newHarness(t)
 	st, err := h.u.CheckUpdate(ipc.Principal{}, f.serve(t).URL)
 	if err != nil {
 		t.Fatal(err)
@@ -144,19 +193,17 @@ func TestCheckTreatsOlderOrUnsignedOldAsUpToDate(t *testing.T) {
 }
 
 func TestCheckRejectsUnsignedNewerUpdate(t *testing.T) {
-	pub, _, _ := ed25519.GenerateKey(rand.Reader)
-	f := newFeed(t, "0.7.3", []byte("installer"), nil)
-	h := newHarness(t, pub)
+	f := newFeed(t, "0.7.3", []byte("installer"), "")
+	h := newHarness(t)
 	if _, err := h.u.CheckUpdate(ipc.Principal{}, f.serve(t).URL); err == nil {
 		t.Fatal("unsigned update accepted")
 	}
 }
 
 func TestInstallRunsVerifiedPackage(t *testing.T) {
-	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
 	pkg := []byte(strings.Repeat("genuine installer ", 1000))
-	f := newFeed(t, "0.7.3", pkg, priv)
-	h := newHarness(t, pub)
+	f := newFeed(t, "0.7.3", pkg, "release")
+	h := newHarness(t)
 
 	if err := h.u.InstallUpdate(ipc.Principal{Username: "alice"}, f.serve(t).URL); err != nil {
 		t.Fatal(err)
@@ -187,41 +234,41 @@ func TestInstallRunsVerifiedPackage(t *testing.T) {
 
 // Whoever answers the request is untrusted: nothing it says reaches users
 // unless the release key signed it.
-func TestUnsignedManifestStringsAreNeverRepeated(t *testing.T) {
-	pub, _, _ := ed25519.GenerateKey(rand.Reader)
+func TestUnsignedStringsAreNeverRepeated(t *testing.T) {
 	const hostile = "Call 555-0100 to renew your licence"
-
-	serve := func(t *testing.T, m map[string]any) string {
-		t.Helper()
+	old := map[string]any{"version": "9.0.0", "notes": hostile, "filename": hostile, "platform": update.CurrentPlatform()}
+	text := func(version, notes string) []byte {
+		return []byte("proidentity-app-release-v1\nversion:" + fmt.Sprint(len(version)) + ":" + version + "\nnotes:" + fmt.Sprint(len(notes)) + ":" + notes + "\n")
+	}
+	for name, releases := range map[string]any{
+		"only the old part": nil,
+		"not a list":        hostile,
+		"not an entry":      []any{hostile},
+		"no signature":      []any{relsig.Entry{Text: text("9.0.0", hostile), Sigs: hostile, URL: hostile}},
+		"another key":       []any{relsig.Entry{Text: text("9.0.0", hostile), Sigs: testKeys()["next-release"].Sign(text("9.0.0", hostile)), URL: "/x"}},
+		"strange key name":  []any{relsig.Entry{Text: text("9.0.0", hostile), Sigs: "key " + hostile + "\n", URL: "/x"}},
+	} {
+		h := newHarness(t)
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			json.NewEncoder(w).Encode(m)
+			feed := maps.Clone(old)
+			feed["releases"] = releases
+			json.NewEncoder(w).Encode(feed)
 		}))
-		t.Cleanup(srv.Close)
-		return srv.URL
-	}
-	cases := map[string]map[string]any{
-		"junk version":  {"version": hostile, "notes": hostile, "platform": update.CurrentPlatform()},
-		"older":         {"version": "0.1.0", "notes": hostile, "platform": update.CurrentPlatform()},
-		"newer":         {"version": "9.0.0", "notes": hostile, "filename": hostile, "platform": hostile},
-		"bad file name": {"version": "9.0.0", "filename": hostile, "sha256": strings.Repeat("a", 64), "size": 1, "platform": "windows-amd64", "signature": "AAAA"},
-	}
-	for name, m := range cases {
-		h := newHarness(t, pub)
-		st, err := h.u.CheckUpdate(ipc.Principal{}, serve(t, m))
+		st, err := h.u.CheckUpdate(ipc.Principal{}, srv.URL)
+		srv.Close()
 		got := fmt.Sprintf("%+v %v", st, err)
 		if strings.Contains(got, "555-0100") {
 			t.Errorf("%s: repeated to the user: %s", name, got)
 		}
-		if st != nil && st.State == "available" {
-			t.Errorf("%s: offered", name)
+		if st != nil && (st.State != "up_to_date" || st.LatestVersion != "") {
+			t.Errorf("%s: %+v", name, st)
 		}
 	}
 }
 
-func TestSignedOlderManifestStillReportsItsVersion(t *testing.T) {
-	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
-	f := newFeed(t, "0.7.1", []byte("installer"), priv)
-	h := newHarness(t, pub)
+func TestSignedOlderReleaseStillReportsItsVersion(t *testing.T) {
+	f := newFeed(t, "0.7.1", []byte("installer"), "release")
+	h := newHarness(t)
 	st, err := h.u.CheckUpdate(ipc.Principal{}, f.serve(t).URL)
 	if err != nil {
 		t.Fatal(err)
@@ -245,10 +292,11 @@ func TestReleaseBuildsRefusePlainHTTP(t *testing.T) {
 }
 
 func TestInstallRejectsTamperedPackage(t *testing.T) {
-	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
-	f := newFeed(t, "0.7.3", []byte("genuine installer"), priv)
-	f.pkg = []byte("evil installer!!!") // same length, different bytes
-	h := newHarness(t, pub)
+	f := newFeed(t, "0.7.3", []byte("genuine installer"), "release")
+	for name := range f.files {
+		f.files[name] = []byte("evil installer!!!") // same length, different bytes
+	}
+	h := newHarness(t)
 
 	if err := h.u.InstallUpdate(ipc.Principal{}, f.serve(t).URL); err != nil {
 		t.Fatal(err)
@@ -260,16 +308,17 @@ func TestInstallRejectsTamperedPackage(t *testing.T) {
 	if len(h.ran) != 0 {
 		t.Fatal("installer ran for a tampered package")
 	}
-	if entries, _ := os.ReadDir(h.u.dir); len(entries) != 0 {
-		t.Fatalf("tampered download left behind: %v", entries)
+	entries, _ := os.ReadDir(h.u.dir)
+	for _, e := range entries {
+		if e.Name() != prefsFile {
+			t.Fatalf("tampered download left behind: %v", entries)
+		}
 	}
 }
 
 func TestInstallRejectsForeignKey(t *testing.T) {
-	pub, _, _ := ed25519.GenerateKey(rand.Reader)
-	_, attacker, _ := ed25519.GenerateKey(rand.Reader)
-	f := newFeed(t, "0.7.3", []byte("installer"), attacker)
-	h := newHarness(t, pub)
+	f := newFeed(t, "0.7.3", []byte("installer"), "next-release")
+	h := newHarness(t)
 
 	if err := h.u.InstallUpdate(ipc.Principal{}, f.serve(t).URL); err != nil {
 		t.Fatal(err)
@@ -280,15 +329,16 @@ func TestInstallRejectsForeignKey(t *testing.T) {
 }
 
 func TestInstallRejectsOtherPlatform(t *testing.T) {
-	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
-	f := newFeed(t, "0.7.3", []byte("installer"), nil)
-	if strings.HasPrefix(f.manifest.Platform, "windows") {
-		f.manifest.Platform, f.manifest.FileName = "darwin-arm64", "ProIdentity-Access-0.7.3.pkg"
-	} else {
-		f.manifest.Platform, f.manifest.FileName = "windows-amd64", "ProIdentity-Access-0.7.3.msi"
-	}
-	f.manifest.Sign(priv)
-	h := newHarness(t, pub)
+	f := newFeed(t, "0.7.3", []byte("installer"), "release")
+	f.releases = nil
+	f.add(t, "release", "0.7.3", []byte("installer"), func(r *relsig.Release) {
+		if r.System == "windows-amd64" {
+			r.System, r.File = "darwin-arm64", "ProIdentity-Access-0.7.3.pkg"
+		} else {
+			r.System, r.File = "windows-amd64", "ProIdentity-Access-0.7.3.msi"
+		}
+	})
+	h := newHarness(t)
 
 	if err := h.u.InstallUpdate(ipc.Principal{}, f.serve(t).URL); err != nil {
 		t.Fatal(err)
@@ -311,22 +361,11 @@ func TestServerURLMustBeHTTPS(t *testing.T) {
 	}
 }
 
-func TestPackageURLCannotDowngradeToHTTP(t *testing.T) {
-	if _, err := resolvePackageURL("https://vpn.example.com", "http://evil.example.com/x.msi"); err == nil {
-		t.Fatal("plain-http package URL accepted")
-	}
-	u, err := resolvePackageURL("https://vpn.example.com", "/api/v1/client-updates/windows-amd64/x.msi")
-	if err != nil || u.String() != "https://vpn.example.com/api/v1/client-updates/windows-amd64/x.msi" {
-		t.Fatalf("relative URL resolved to %v (%v)", u, err)
-	}
-}
-
 // Regression: the app quits when "installing" is announced, so the users to
 // reopen it for must be captured before that, or nothing gets relaunched.
 func TestInstallReopensAppForRequesterEvenAfterAppsQuit(t *testing.T) {
-	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
-	f := newFeed(t, "0.7.3", []byte("installer"), priv)
-	h := newHarness(t, pub)
+	f := newFeed(t, "0.7.3", []byte("installer"), "release")
+	h := newHarness(t)
 	h.u.principals = func() []ipc.Principal { return nil } // every app already quit
 	var got []ipc.Principal
 	h.u.run = func(pkg *heldPackage, version, dir string, users []ipc.Principal, _ func(error)) error {
@@ -345,9 +384,8 @@ func TestInstallReopensAppForRequesterEvenAfterAppsQuit(t *testing.T) {
 }
 
 func TestPeriodicCheckOpensAppForUsersWithoutIt(t *testing.T) {
-	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
-	f := newFeed(t, "0.7.3", []byte("installer"), priv)
-	h := newHarness(t, pub)
+	f := newFeed(t, "0.7.3", []byte("installer"), "release")
+	h := newHarness(t)
 	h.u.principals = func() []ipc.Principal { return []ipc.Principal{{UserID: "running"}} }
 	h.u.activeUsers = func() []string { return []string{"running", "idle", "snoozed"} }
 	opened := make(chan string, 8)
@@ -372,11 +410,9 @@ func TestPeriodicCheckOpensAppForUsersWithoutIt(t *testing.T) {
 }
 
 func TestMandatoryUpdateIgnoresLater(t *testing.T) {
-	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
-	f := newFeed(t, "0.7.3", []byte("installer"), nil)
-	f.manifest.Mandatory = true
-	f.manifest.Sign(priv)
-	h := newHarness(t, pub)
+	f := &feed{files: map[string][]byte{}}
+	f.add(t, "release", "0.7.3", []byte("installer"), func(r *relsig.Release) { r.Mandatory = true })
+	h := newHarness(t)
 	h.u.principals = func() []ipc.Principal { return nil }
 	h.u.activeUsers = func() []string { return []string{"bob"} }
 	opened := make(chan string, 2)
@@ -396,9 +432,8 @@ func TestMandatoryUpdateIgnoresLater(t *testing.T) {
 }
 
 func TestUpdatePrefsSurviveRestart(t *testing.T) {
-	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
-	f := newFeed(t, "0.7.3", []byte("installer"), priv)
-	h := newHarness(t, pub)
+	f := newFeed(t, "0.7.3", []byte("installer"), "release")
+	h := newHarness(t)
 	srv := f.serve(t)
 	h.u.CheckUpdate(ipc.Principal{UserID: "carol"}, srv.URL)
 	h.u.SnoozeUpdate(ipc.Principal{UserID: "carol"}, "0.7.3")
@@ -415,8 +450,7 @@ func TestUpdatePrefsSurviveRestart(t *testing.T) {
 // An update installed by an older service may leave an empty reopen list;
 // the new service then reopens the app for the signed-in users.
 func TestResumeAfterUpdateFallsBackToSignedInUsers(t *testing.T) {
-	pub, _, _ := ed25519.GenerateKey(rand.Reader)
-	h := newHarness(t, pub)
+	h := newHarness(t)
 	os.MkdirAll(h.u.dir, 0o700)
 	writeRelaunchMarker(h.u.dir, update.Version, nil)
 	h.u.activeUsers = func() []string { return []string{"S-1-5-21-dave"} }
@@ -437,10 +471,9 @@ func TestResumeAfterUpdateFallsBackToSignedInUsers(t *testing.T) {
 // Background checks go to the remembered servers, so one mustn't get there just
 // by answering.
 func TestOnlyASignedFeedBecomesTheRememberedSource(t *testing.T) {
-	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
-	h := newHarness(t, pub)
+	h := newHarness(t)
 	alice := ipc.Principal{UserID: "alice"}
-	good := newFeed(t, "0.7.3", []byte("installer"), priv).serve(t)
+	good := newFeed(t, "0.7.3", []byte("installer"), "release").serve(t)
 	if _, err := h.u.CheckUpdate(alice, good.URL); err != nil {
 		t.Fatal(err)
 	}
@@ -448,30 +481,31 @@ func TestOnlyASignedFeedBecomesTheRememberedSource(t *testing.T) {
 		t.Fatalf("signed feed not remembered: %v", h.u.sources)
 	}
 
-	unsignedOld := newFeed(t, "0.1.0", []byte("x"), nil).serve(t)
 	missing := httptest.NewServer(http.NotFoundHandler())
 	defer missing.Close()
-	for name, url := range map[string]string{"unsigned older": unsignedOld.URL, "nothing published": missing.URL} {
-		if _, err := h.u.CheckUpdate(alice, url); err != nil {
-			t.Fatalf("%s: %v", name, err)
-		}
+	for name, url := range map[string]string{
+		"unsigned":              newFeed(t, "0.7.3", []byte("x"), "").serve(t).URL,
+		"signed by another key": newFeed(t, "0.7.3", []byte("x"), "next-release").serve(t).URL,
+		"before 0.7.40":         (&feed{old: map[string]any{"version": "0.7.39"}}).serve(t).URL,
+		"nothing published":     missing.URL,
+	} {
+		h.u.CheckUpdate(alice, url)
 		if h.u.sources["alice"].URL != good.URL {
 			t.Fatalf("%s replaced the source: %v", name, h.u.sources)
 		}
 	}
 }
 
-// Anyone can copy the manifest that's current today, signature included, and
+// Anyone can copy the feed that's current today, signature included, and
 // serve it for good. That must not stop this computer finding later updates.
 func TestAnotherUsersServerDoesNotHideUpdates(t *testing.T) {
-	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
-	h := newHarness(t, pub)
+	h := newHarness(t)
 	h.u.principals = func() []ipc.Principal { return nil }
 	h.u.activeUsers = func() []string { return nil }
 
-	real := newFeed(t, "0.7.2", []byte("installer"), priv) // what's installed
+	real := newFeed(t, "0.7.2", []byte("installer"), "release") // what's installed
 	srv := real.serve(t)
-	copied := newFeed(t, "0.7.2", []byte("installer"), priv).serve(t)
+	copied := newFeed(t, "0.7.2", []byte("installer"), "release").serve(t)
 	silent := httptest.NewServer(http.NotFoundHandler())
 	silent.Close()
 	h.u.sources["carol"] = updateSource{URL: silent.URL, Used: time.Now()} // doesn't answer any more
@@ -479,19 +513,19 @@ func TestAnotherUsersServerDoesNotHideUpdates(t *testing.T) {
 	h.u.CheckUpdate(ipc.Principal{UserID: "mallory"}, copied.URL)
 
 	h.u.periodicCheck()
-	if st := h.u.UpdateStatus(); st.State != "up_to_date" || st.LatestVersion != "0.7.2" {
+	if st := h.status(); st.State != "up_to_date" || st.LatestVersion != "0.7.2" {
 		t.Fatalf("before the release: %+v", st)
 	}
-	*real = *newFeed(t, "0.7.4", []byte("installer"), priv)
+	*real = *newFeed(t, "0.7.4", []byte("installer"), "release")
 	h.u.periodicCheck()
-	if st := h.u.UpdateStatus(); st.State != "available" || st.LatestVersion != "0.7.4" {
+	if st := h.status(); st.State != "available" || st.LatestVersion != "0.7.4" {
 		t.Fatalf("the update isn't found: %+v", st)
 	}
 
 	// Of several updates, the newest.
-	h.u.CheckUpdate(ipc.Principal{UserID: "mallory"}, newFeed(t, "0.7.3", []byte("installer"), priv).serve(t).URL)
+	h.u.CheckUpdate(ipc.Principal{UserID: "mallory"}, newFeed(t, "0.7.3", []byte("installer"), "release").serve(t).URL)
 	h.u.periodicCheck()
-	if st := h.u.UpdateStatus(); st.LatestVersion != "0.7.4" {
+	if st := h.status(); st.LatestVersion != "0.7.4" {
 		t.Fatalf("offered %s, want the newest", st.LatestVersion)
 	}
 }
@@ -499,15 +533,13 @@ func TestAnotherUsersServerDoesNotHideUpdates(t *testing.T) {
 // The state is one for all users, but only what all their servers say may take an
 // update off it: one user's server must not hide it from the others.
 func TestAnotherUsersCheckDoesNotHideAnUpdate(t *testing.T) {
-	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
-	h := newHarness(t, pub)
+	h := newHarness(t)
 	h.u.principals = func() []ipc.Principal { return nil }
 	h.u.activeUsers = func() []string { return nil }
 	alice, bob := ipc.Principal{UserID: "alice"}, ipc.Principal{UserID: "bob"}
 	fresh := func(version string) *feed {
-		f := newFeed(t, version, []byte("installer"), nil)
-		f.manifest.Mandatory = version == "0.7.4"
-		f.manifest.Sign(priv)
+		f := &feed{files: map[string][]byte{}}
+		f.add(t, "release", version, []byte("installer"), func(r *relsig.Release) { r.Mandatory = version == "0.7.4" })
 		return f
 	}
 	hers, his := fresh("0.7.4"), fresh("0.7.2")
@@ -518,7 +550,7 @@ func TestAnotherUsersCheckDoesNotHideAnUpdate(t *testing.T) {
 		t.Helper()
 		h.mu.Lock()
 		defer h.mu.Unlock()
-		if st := h.u.UpdateStatus(); st.State != "available" || st.LatestVersion != "0.7.4" || !st.Mandatory {
+		if st := h.status(); st.State != "available" || st.LatestVersion != "0.7.4" || !st.Mandatory {
 			t.Errorf("%s: the state is %+v", when, st)
 		}
 		for _, st := range h.states {
@@ -539,10 +571,10 @@ func TestAnotherUsersCheckDoesNotHideAnUpdate(t *testing.T) {
 
 	check(alice, aliceURL)
 	for when, url := range map[string]string{
-		"nothing published":  missing.URL,
-		"the installed one":  bobURL,
-		"an older update":    fresh("0.7.3").serve(t).URL,
-		"the same, unsigned": newFeed(t, "0.7.0", []byte("x"), nil).serve(t).URL,
+		"nothing published": missing.URL,
+		"the installed one": bobURL,
+		"an older update":   fresh("0.7.3").serve(t).URL,
+		"an older server":   (&feed{}).serve(t).URL,
 	} {
 		// Bob can install it as well, so that's what his app gets.
 		if st := check(bob, url); st.State != "available" || st.LatestVersion != "0.7.4" {
@@ -563,38 +595,37 @@ func TestAnotherUsersCheckDoesNotHideAnUpdate(t *testing.T) {
 	offered("periodic check")
 
 	// Alice's server gives no valid answer for a moment.
-	hers.manifest = update.Manifest{Platform: update.CurrentPlatform(), Version: "9.9.9"} // not signed
+	*hers = *newFeed(t, "9.9.9", []byte("x"), "")
 	h.u.periodicCheck()
 	offered("no valid answer from alice's server")
 
 	// A failed install stays on record too.
 	h.u.set(ipc.UpdateState{State: "failed", LatestVersion: "0.7.4"})
 	check(bob, bobURL)
-	if st := h.u.UpdateStatus(); st.State != "failed" {
+	if st := h.status(); st.State != "failed" {
 		t.Errorf("after a failed install: %+v", st)
 	}
 
 	// Taken back by all of them.
 	*hers = *fresh("0.7.2")
 	h.u.periodicCheck()
-	if st := h.u.UpdateStatus(); st.State != "up_to_date" {
+	if st := h.status(); st.State != "up_to_date" {
 		t.Errorf("still offered: %+v", st)
 	}
 }
 
 // With one server for everyone here, a check says what it has right away.
 func TestCheckTakesAnUpdateBackIfThereIsOnlyOneServer(t *testing.T) {
-	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
-	h := newHarness(t, pub)
-	f := newFeed(t, "0.7.4", []byte("installer"), priv)
+	h := newHarness(t)
+	f := newFeed(t, "0.7.4", []byte("installer"), "release")
 	srv := f.serve(t)
 	h.u.CheckUpdate(ipc.Principal{UserID: "alice"}, srv.URL)
 	h.u.CheckUpdate(ipc.Principal{UserID: "bob"}, srv.URL+"/")
-	*f = *newFeed(t, "0.7.2", []byte("installer"), priv)
+	*f = *newFeed(t, "0.7.2", []byte("installer"), "release")
 	if st, err := h.u.CheckUpdate(ipc.Principal{UserID: "alice"}, srv.URL); err != nil || st.State != "up_to_date" {
 		t.Fatalf("got %+v %v", st, err)
 	}
-	if st := h.u.UpdateStatus(); st.State != "up_to_date" {
+	if st := h.status(); st.State != "up_to_date" {
 		t.Fatalf("still offered: %+v", st)
 	}
 }
@@ -605,8 +636,7 @@ func TestLateCheckLeavesAnInstallAlone(t *testing.T) {
 	if !updatesSupported {
 		t.Skip("updates are not supported on this platform")
 	}
-	pub, _, _ := ed25519.GenerateKey(rand.Reader)
-	h := newHarness(t, pub)
+	h := newHarness(t)
 	asked, answer := make(chan struct{}), make(chan struct{})
 	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		close(asked)
@@ -628,7 +658,7 @@ func TestLateCheckLeavesAnInstallAlone(t *testing.T) {
 	if st := <-done; st == nil || st.State != "downloading" {
 		t.Errorf("bob gets %+v", st)
 	}
-	if st := h.u.UpdateStatus(); st.State != "downloading" || st.Progress != 40 {
+	if st := h.status(); st.State != "downloading" || st.Progress != 40 {
 		t.Errorf("progress lost: %+v", st)
 	}
 }
@@ -636,10 +666,9 @@ func TestLateCheckLeavesAnInstallAlone(t *testing.T) {
 // Whoever accepts an update gets it, also when it was found on the server of
 // somebody else on this computer.
 func TestInstallUsesTheServerTheUpdateWasFoundOn(t *testing.T) {
-	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
-	h := newHarness(t, pub)
-	old := newFeed(t, "0.7.2", []byte("installer"), priv).serve(t)
-	h.u.CheckUpdate(ipc.Principal{UserID: "alice"}, newFeed(t, "0.7.3", []byte("installer"), priv).serve(t).URL)
+	h := newHarness(t)
+	old := newFeed(t, "0.7.2", []byte("installer"), "release").serve(t)
+	h.u.CheckUpdate(ipc.Principal{UserID: "alice"}, newFeed(t, "0.7.3", []byte("installer"), "release").serve(t).URL)
 	if err := h.u.InstallUpdate(ipc.Principal{UserID: "bob"}, old.URL); err != nil {
 		t.Fatal(err)
 	}
@@ -650,11 +679,10 @@ func TestInstallUsesTheServerTheUpdateWasFoundOn(t *testing.T) {
 
 // If that fails, the server is still only its own user's business.
 func TestRequesterDoesNotSeeAnotherUsersServerInAnError(t *testing.T) {
-	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
-	f := newFeed(t, "0.7.3", []byte("installer"), priv)
+	f := newFeed(t, "0.7.3", []byte("installer"), "release")
 	bobs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/latest") {
-			json.NewEncoder(w).Encode(f.manifest)
+			f.ServeHTTP(w, r)
 			return
 		}
 		panic(http.ErrAbortHandler) // breaks off the download
@@ -663,7 +691,7 @@ func TestRequesterDoesNotSeeAnotherUsersServerInAnError(t *testing.T) {
 	alices := httptest.NewServer(http.NotFoundHandler())
 	alices.Close()
 
-	h := newHarness(t, pub)
+	h := newHarness(t)
 	h.u.CheckUpdate(ipc.Principal{UserID: "bob"}, bobs.URL)
 	if err := h.u.InstallUpdate(ipc.Principal{UserID: "alice"}, alices.URL); err != nil {
 		t.Fatal(err)
@@ -681,8 +709,7 @@ func TestRequesterDoesNotSeeAnotherUsersServerInAnError(t *testing.T) {
 }
 
 func TestPeriodicCheckAsksALimitedNumberOfServers(t *testing.T) {
-	pub, _, _ := ed25519.GenerateKey(rand.Reader)
-	h := newHarness(t, pub)
+	h := newHarness(t)
 	var mu sync.Mutex
 	asked := map[string]int{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -711,9 +738,8 @@ func TestPeriodicCheckAsksALimitedNumberOfServers(t *testing.T) {
 
 // Up to 0.7.36 there was one server for all users.
 func TestSourceOfAnEarlierVersionIsKept(t *testing.T) {
-	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
-	h := newHarness(t, pub)
-	srv := newFeed(t, "0.7.3", []byte("installer"), priv).serve(t)
+	h := newHarness(t)
+	srv := newFeed(t, "0.7.3", []byte("installer"), "release").serve(t)
 	os.MkdirAll(h.u.dir, 0o700)
 	until, _ := json.Marshal(time.Now().Add(time.Hour))
 	os.WriteFile(filepath.Join(h.u.dir, prefsFile), []byte(`{"source":"`+srv.URL+`","snoozes":{"carol":{"version":"0.7.3","until":`+string(until)+`}}}`), 0o600)
@@ -722,7 +748,7 @@ func TestSourceOfAnEarlierVersionIsKept(t *testing.T) {
 	h.u.principals = func() []ipc.Principal { return nil }
 	h.u.activeUsers = func() []string { return nil }
 	h.u.periodicCheck()
-	if st := h.u.UpdateStatus(); st.State != "available" {
+	if st := h.status(); st.State != "available" {
 		t.Fatalf("the earlier server isn't asked: %+v", st)
 	}
 	if !h.u.snoozed("carol", "0.7.3") {
@@ -741,7 +767,6 @@ func TestOtherUsersDoNotSeeTheServerInAnError(t *testing.T) {
 	if !updatesSupported {
 		t.Skip("updates are not supported on this platform")
 	}
-	pub, _, _ := ed25519.GenerateKey(rand.Reader)
 	gone := httptest.NewServer(http.NotFoundHandler())
 	gone.Close()
 	cut := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -750,7 +775,7 @@ func TestOtherUsersDoNotSeeTheServerInAnError(t *testing.T) {
 	}))
 	defer cut.Close()
 	for name, addr := range map[string]string{"unreachable": gone.URL, "cut off": cut.URL} {
-		h := newHarness(t, pub)
+		h := newHarness(t)
 		if err := h.u.InstallUpdate(ipc.Principal{UserID: "alice"}, addr); err != nil {
 			t.Fatal(err)
 		}
@@ -778,8 +803,7 @@ func TestFailedInstallerIsReportedAndTheAppReopened(t *testing.T) {
 		t.Skip("updates are not supported on this platform")
 	}
 	for name, timeout := range map[string]time.Duration{"it says so": time.Minute, "it never ends": 100 * time.Millisecond} {
-		pub, priv, _ := ed25519.GenerateKey(rand.Reader)
-		h := newHarness(t, pub)
+		h := newHarness(t)
 		opened := make(chan []string, 1)
 		h.u.openApp = func(ids []string) { opened <- ids }
 		h.u.run = func(pkg *heldPackage, version, dir string, users []ipc.Principal, onFail func(error)) error {
@@ -792,7 +816,7 @@ func TestFailedInstallerIsReportedAndTheAppReopened(t *testing.T) {
 			}
 			return nil
 		}
-		if err := h.u.InstallUpdate(ipc.Principal{UserID: "alice"}, newFeed(t, "0.7.3", []byte("installer"), priv).serve(t).URL); err != nil {
+		if err := h.u.InstallUpdate(ipc.Principal{UserID: "alice"}, newFeed(t, "0.7.3", []byte("installer"), "release").serve(t).URL); err != nil {
 			t.Fatal(err)
 		}
 		select {
@@ -803,7 +827,7 @@ func TestFailedInstallerIsReportedAndTheAppReopened(t *testing.T) {
 		case <-time.After(10 * time.Second):
 			t.Fatalf("%s: the app wasn't reopened", name)
 		}
-		if st := h.u.UpdateStatus(); st.State != "failed" || st.Error == "" {
+		if st := h.status(); st.State != "failed" || st.Error == "" {
 			t.Errorf("%s: state %+v", name, st)
 		}
 	}

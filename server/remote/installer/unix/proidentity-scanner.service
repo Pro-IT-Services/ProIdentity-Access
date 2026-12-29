@@ -1,0 +1,39 @@
+# /etc/systemd/system/proidentity-scanner.service
+[Unit]
+Description=ProIdentity Access scanner: checks copied files for threats
+Documentation=https://access.proidentity.cloud
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+# As with proidentity-agent.service: the starter stays root and has no network, and the version that it runs becomes the user
+# proidentity-scanner. The starter also starts the boxes in which files are opened, each as a user of its own (pi-box1 to pi-box4),
+# and ends them. That is what the third right is for.
+ExecStart=/opt/proidentity-scanner/bin/agent starter
+Restart=always
+RestartSec=5
+TimeoutStopSec=25
+KillMode=mixed
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_KILL
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+# seccomp and Landlock: with them a box locks itself.
+SystemCallFilter=@system-service seccomp landlock_create_ruleset landlock_add_rule landlock_restrict_self
+SystemCallErrorNumber=EPERM
+UMask=0077
+LimitCORE=0
+LimitNOFILE=1024
+# If memory runs out, only a box ends, and everything else on this machine goes first.
+MemoryMax=75%
+OOMPolicy=continue
+OOMScoreAdjust=500
+CPUWeight=20
+
+[Install]
+WantedBy=multi-user.target

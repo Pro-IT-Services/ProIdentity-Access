@@ -23,6 +23,9 @@ services:
     build:
       context: ..
       dockerfile: Dockerfile
+      args:
+        PROIDENTITY_PROGRAM: ${PROIDENTITY_PROGRAM:-go-builder}
+        PROIDENTITY_RELEASE_BASE: ${PROIDENTITY_RELEASE_BASE:-https://github.com/Pro-IT-Services/ProIdentity-Access/releases/download}
     container_name: proidentity-server
     restart: unless-stopped
     depends_on:
@@ -37,6 +40,8 @@ services:
       - /lib/modules:/lib/modules:ro
       # Has the storage key: without it, the secrets in the database are lost.
       - app_data:/var/lib/proidentity
+      # Relay, tunnel and guard find the server here, if somebody starts them (remote.sh). So the server goes on when they come.
+      - run:/run/proidentity
     environment:
       PROIDENTITY_SERVER_HOST: 0.0.0.0
       PROIDENTITY_SERVER_PORT: 8080
@@ -45,6 +50,8 @@ services:
       PROIDENTITY_TRUSTED_PROXIES: ${PROIDENTITY_TRUSTED_PROXIES:-}
       PROIDENTITY_TRUST_LOOPBACK_PROXY: ${PROIDENTITY_TRUST_LOOPBACK_PROXY:-1}
       PROIDENTITY_DISABLE_X_FORWARDED_FOR: ${PROIDENTITY_DISABLE_X_FORWARDED_FOR:-}
+      PROIDENTITY_TRUST_FORWARDED_HEADER: ${PROIDENTITY_TRUST_FORWARDED_HEADER:-}
+      PROIDENTITY_WG_INPUT_FILTER: ${PROIDENTITY_WG_INPUT_FILTER:-}
       WG_ADMIN_USER: ${WG_ADMIN_USER:-admin}
       WG_ADMIN_EMAIL: ${WG_ADMIN_EMAIL:-admin@localhost}
       WG_ADMIN_PASS: ${WG_ADMIN_PASS:?set WG_ADMIN_PASS in .env}
@@ -64,3 +71,4 @@ networks:
 volumes:
   db_data:
   app_data:
+  run:

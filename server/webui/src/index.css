@@ -1,3 +1,36 @@
+/* The fonts come from this server, never from outside. Whole files of the projects:
+   Fira Sans 4.202 (mozilla/Fira), Fira Code 6.2 (tonsky/FiraCode). */
+@font-face {
+  font-family: 'Fira Sans';
+  font-weight: 400;
+  font-display: swap;
+  src: url('./fonts/FiraSans-Regular.woff2') format('woff2');
+}
+@font-face {
+  font-family: 'Fira Sans';
+  font-weight: 500;
+  font-display: swap;
+  src: url('./fonts/FiraSans-Medium.woff2') format('woff2');
+}
+@font-face {
+  font-family: 'Fira Sans';
+  font-weight: 600;
+  font-display: swap;
+  src: url('./fonts/FiraSans-SemiBold.woff2') format('woff2');
+}
+@font-face {
+  font-family: 'Fira Sans';
+  font-weight: 700;
+  font-display: swap;
+  src: url('./fonts/FiraSans-Bold.woff2') format('woff2');
+}
+@font-face {
+  font-family: 'Fira Code';
+  font-weight: 300 700;
+  font-display: swap;
+  src: url('./fonts/FiraCode-VF.woff2') format('woff2');
+}
+
 @tailwind base;
 @tailwind components;
 @tailwind utilities;

@@ -1,3 +1,5 @@
 # These run on macOS, which can't start a script with Windows line endings.
 *.sh                text eol=lf
 installer/darwin/** text eol=lf
+# The helper for Remote Desktop is built on Linux.
+internal/remote/rdphelper/** text eol=lf

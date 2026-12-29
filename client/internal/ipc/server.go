@@ -51,7 +51,7 @@ type Handler interface {
 type UpdateHandler interface {
 	CheckUpdate(principal Principal, serverURL string) (*UpdateState, error)
 	InstallUpdate(principal Principal, serverURL string) error
-	UpdateStatus() UpdateState
+	UpdateStatus(principal Principal) UpdateState
 	SnoozeUpdate(principal Principal, version string) error
 }
 
@@ -423,7 +423,7 @@ func (s *Server) dispatch(req Request, principal Principal) Response {
 			return errResponse(req.ID, ErrCodeInternal, "updates are not available")
 		}
 		if req.Method == MethodUpdateStatus {
-			return okResponse(req.ID, s.updater.UpdateStatus())
+			return okResponse(req.ID, s.updater.UpdateStatus(principal))
 		}
 		var p UpdateParams
 		if err := json.Unmarshal(req.Params, &p); err != nil {

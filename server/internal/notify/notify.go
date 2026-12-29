@@ -251,11 +251,11 @@ func (s *Service) enqueue(kind Kind, d definition, title, body, groupKey string)
 	// alerting itself is being changed.
 	if d.class != classSystem || d.outsider {
 		var recent int
-		query := "SELECT COUNT(*) FROM notification_outbox WHERE created_at > ? AND category IN ('sign-in','vpn')"
-		if d.category == "security" {
-			query = "SELECT COUNT(*) FROM notification_outbox WHERE created_at > ? AND category = 'security'"
+		query := "SELECT COUNT(*) FROM notification_outbox WHERE created_at > ? AND event <> ? AND category IN ('sign-in','vpn')"
+		if d.category == "security" { // without those of Important, which one person can cause in any number
+			query = "SELECT COUNT(*) FROM notification_outbox WHERE created_at > ? AND event <> ? AND category = 'security'"
 		}
-		if err := s.db.Get(&recent, query, now.Add(-time.Hour)); err != nil {
+		if err := s.db.Get(&recent, query, now.Add(-time.Hour), string(important)); err != nil {
 			return err
 		}
 		if recent >= hourlyCap {
@@ -269,6 +269,42 @@ func (s *Service) enqueue(kind Kind, d definition, title, body, groupKey string)
 		}
 	}
 	return s.insert(uuid.New().String(), kind, d, title, body, groupKey, next, false, "")
+}
+
+// Important tells these people (user IDs) and the chosen recipients something that no single admin may keep from
+// the others. So it goes out even while alerts are switched off, and each one is a message of its own, also with the same
+// words as another: somebody could hide a change behind a harmless one. Whoever calls this sees to it that there
+// aren't too many. It never asks for an answer.
+func (s *Service) Important(title string, lines []string, people []string) error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	emails, err := s.Recipients()
+	if err != nil {
+		return err
+	}
+	for _, id := range people {
+		var email string
+		err := s.db.Get(&email, "SELECT email FROM users WHERE id=? AND is_active=1", id)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		emails = append(emails, email)
+	}
+	if emails = unique(emails); len(emails) == 0 {
+		return nil
+	}
+	to, err := json.Marshal(emails)
+	if err != nil {
+		return err
+	}
+	var b strings.Builder
+	for _, l := range lines {
+		b.WriteString(textsafe.Line(l, 600) + "\n")
+	}
+	title, body := textsafe.Line(title, 200), textsafe.Truncate(strings.TrimRight(b.String(), "\n"), 3500)
+	id := uuid.New().String()
+	return s.insert(id, important, definitions[important], title, body, string(important)+"|"+id, s.Now().UTC(), true, string(to))
 }
 
 func (s *Service) insert(id string, kind Kind, d definition, title, body, groupKey string, next time.Time, forced bool, recipients string) error {

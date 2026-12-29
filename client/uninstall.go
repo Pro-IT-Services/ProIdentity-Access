@@ -8,8 +8,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/wailsapp/wails/v2/pkg/runtime"
-
 	"wg-client/internal/secretstore"
 )
 
@@ -86,7 +84,7 @@ func (a *App) removeDataAndQuit(keepTunnels bool, last func()) {
 	}
 	a.mMu.Unlock()
 	if a.ctx != nil {
-		runtime.Quit(a.ctx)
+		quit(a.ctx)
 	}
 }
 

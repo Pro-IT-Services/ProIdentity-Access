@@ -3,8 +3,8 @@ package daemon
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"log"
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
@@ -24,13 +24,25 @@ const prefsFile = "update-prefs.json"
 
 type updatePrefs struct {
 	// Source is the single one for everyone that versions up to 0.7.36 kept.
-	Source  string                  `json:"source,omitempty"`
-	Sources map[string]updateSource `json:"sources,omitempty"`
-	Snoozes map[string]snooze       `json:"snoozes"`
+	Source  string                     `json:"source,omitempty"`
+	Sources map[string]updateSource    `json:"sources,omitempty"`
+	Snoozes map[string]snooze          `json:"snoozes"`
+	Seen    map[string]map[string]seen `json:"seen,omitempty"` // user ID -> server -> what it has offered
+}
+
+// seen is what a management server has offered to a user before, so it can't go back
+// and offer an older version, and the user sees if it stops telling anything new.
+// It counts only as long as the key that signed it: whoever has stolen a release key
+// can name any version and date, and withdrawing the key must undo that.
+type seen struct {
+	Key     string    `json:"key,omitempty"`     // ID of the release key
+	Version string    `json:"version,omitempty"` // the highest one chosen
+	Date    time.Time `json:"date"`              // of the newest signed text
+	Used    time.Time `json:"used"`
 }
 
 // updateSource is a management server that has served a signed update. There's
-// one per user: anyone can copy the current signed manifest to a server of their
+// one per user: anyone can copy the current signed feed to a server of their
 // own, and with a single one for all that would stop this computer finding
 // updates.
 type updateSource struct {
@@ -42,6 +54,10 @@ const (
 	sharedSource  = "" // whose Source is, after an upgrade
 	maxSources    = 64 // users remembered
 	maxAskSources = 8  // servers asked in one check
+	maxSeen       = 8  // servers remembered in seen, per user
+
+	// oldInfoAfter is when the settings page asks whether the server is up to date.
+	oldInfoAfter = 60 * 24 * time.Hour
 )
 
 // Run checks for updates periodically until stop is closed.
@@ -68,35 +84,25 @@ func (u *Updater) periodicCheck() {
 	}
 	// The newest update any of the servers has. One that doesn't answer, or
 	// answers with something old, doesn't hide what the others have.
-	var newest *update.Manifest
-	var from, latest string
-	answered := false
+	var st ipc.UpdateState
+	var from, key string
 	silent := map[string]bool{}
+	better := map[string]int{"available": 3, "system_too_old": 2, "up_to_date": 1}
 	for _, source := range u.sourcesToAsk() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		m, err := u.fetchManifest(ctx, source)
+		got, err := u.fetch(ctx, source, u.usersOf(source)...)
 		cancel()
-		switch {
-		case err == nil:
-			if newest == nil || update.Newer(m.Version, newest.Version) {
-				newest, from = m, source
-			}
-		case errors.Is(err, errNoUpdatePublished):
-			answered = true
-		case errors.Is(err, errNotNewer):
-			answered = true
-			if update.Newer(m.Version, latest) {
-				latest = m.Version
-			}
-		default:
+		if err != nil {
 			silent[source] = true
 			log.Printf("update: periodic check: %v", err)
+			continue
+		}
+		has := got.state()
+		if better[has.State] > better[st.State] || has.State == st.State && update.Newer(has.LatestVersion, st.LatestVersion) {
+			st, from, key = has, source, got.key
 		}
 	}
-	st := ipc.UpdateState{State: "up_to_date", LatestVersion: latest}
-	if newest != nil {
-		st = u.available(newest)
-	} else if !answered {
+	if st.State == "" {
 		return
 	}
 
@@ -107,7 +113,7 @@ func (u *Updater) periodicCheck() {
 		u.mu.Unlock()
 		return
 	}
-	st = u.found(st, from)
+	st = u.found(st, from, key)
 	u.mu.Unlock()
 	u.send(st, "")
 	if st.State == "available" {
@@ -139,6 +145,94 @@ func (u *Updater) sourcesToAsk() []string {
 		}
 	}
 	return urls
+}
+
+// usersOf lists the users whose app gets updates from this server.
+func (u *Updater) usersOf(serverURL string) []string {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	var users []string
+	for user, s := range u.sources {
+		if s.URL == serverURL {
+			users = append(users, user)
+		}
+	}
+	return users
+}
+
+// wentBack reports whether the chosen version is lower than what this server had for
+// each of these users before, and remembers it otherwise, unless this system may be
+// too old for it: then the one that fits would seem to go back, for ever. It counts per
+// user and server, so nobody can hold up updates for others with a server of their own.
+func (u *Updater) wentBack(serverURL string, users []string, got *published) bool {
+	u.mu.Lock()
+	back := len(users) > 0 && got.chosen != nil
+	changed := false
+	for _, user := range users {
+		before := u.seen[user][serverURL]
+		if before.Key != got.key {
+			before = seen{}
+		}
+		now := seen{Key: got.key, Version: before.Version, Date: before.Date, Used: u.now()}
+		if got.chosen != nil && !update.Newer(before.Version, got.chosen.Version) {
+			back = false
+			if !got.unsure {
+				now.Version = got.chosen.Version
+			}
+		}
+		if got.date.After(now.Date) {
+			now.Date = got.date
+		}
+		if now.Version == before.Version && now.Date.Equal(before.Date) && now.Used.Sub(before.Used) < 24*time.Hour {
+			continue
+		}
+		changed = true
+		if u.seen[user] == nil {
+			u.seen[user] = map[string]seen{}
+		}
+		u.seen[user][serverURL] = now
+		dropOldest(u.seen[user], maxSeen, func(s seen) time.Time { return s.Used })
+		dropOldest(u.seen, maxSources, func(servers map[string]seen) (last time.Time) {
+			for _, s := range servers {
+				if s.Used.After(last) {
+					last = s.Used
+				}
+			}
+			return last
+		})
+	}
+	u.mu.Unlock()
+	if changed {
+		u.savePrefs()
+	}
+	return back
+}
+
+// dropOldest removes the entries used longest ago until there are at most limit.
+func dropOldest[T any](m map[string]T, limit int, used func(T) time.Time) {
+	for len(m) > limit {
+		oldest, found := "", false // "" is a key too, sharedSource
+		for k, v := range m {
+			if !found || used(v).Before(used(m[oldest])) {
+				oldest, found = k, true
+			}
+		}
+		delete(m, oldest)
+	}
+}
+
+// oldInfo returns the date of the last signed information from a user's server if
+// that's long ago, and "" otherwise. This program's own date counts as the first, so
+// a server that never sends anything signed is noticed too. The caller holds u.mu.
+func (u *Updater) oldInfo(p ipc.Principal, serverURL string) string {
+	last, _ := time.Parse(time.RFC3339, update.BuildDate)
+	if s := u.seen[p.UserID][serverURL]; s.Key == u.release && s.Date.After(last) {
+		last = s.Date
+	}
+	if last.IsZero() || u.now().Sub(last) <= oldInfoAfter {
+		return ""
+	}
+	return last.UTC().Format(time.RFC3339)
 }
 
 // promptUsers opens the app for signed-in users who don't have it running and
@@ -217,15 +311,7 @@ func (u *Updater) rememberSource(p ipc.Principal, serverURL string) {
 		delete(u.sources, sharedSource) // now somebody's own
 		changed = true
 	}
-	for len(u.sources) > maxSources {
-		oldest := p.UserID
-		for user, s := range u.sources {
-			if s.Used.Before(u.sources[oldest].Used) {
-				oldest = user
-			}
-		}
-		delete(u.sources, oldest)
-	}
+	dropOldest(u.sources, maxSources, func(s updateSource) time.Time { return s.Used })
 	u.mu.Unlock()
 	if changed {
 		u.savePrefs()
@@ -254,11 +340,18 @@ func (u *Updater) loadPrefs() {
 			u.snoozes[user] = s
 		}
 	}
+	for user, servers := range p.Seen {
+		if servers != nil {
+			u.seen[user] = servers
+		}
+	}
 }
 
 func (u *Updater) savePrefs() {
+	u.saveMu.Lock()
+	defer u.saveMu.Unlock()
 	u.mu.Lock()
-	p := updatePrefs{Sources: map[string]updateSource{}, Snoozes: map[string]snooze{}}
+	p := updatePrefs{Sources: map[string]updateSource{}, Snoozes: map[string]snooze{}, Seen: map[string]map[string]seen{}}
 	for k, v := range u.sources {
 		p.Sources[k] = v
 	}
@@ -267,13 +360,12 @@ func (u *Updater) savePrefs() {
 			p.Snoozes[k] = v
 		}
 	}
-	u.mu.Unlock()
-	if err := u.prepare(u.dir); err != nil {
-		log.Printf("update: save preferences: %v", err)
-		return
+	for k, v := range u.seen {
+		p.Seen[k] = maps.Clone(v)
 	}
+	u.mu.Unlock()
 	data, _ := json.MarshalIndent(p, "", "  ")
-	if err := os.WriteFile(filepath.Join(u.dir, prefsFile), data, 0o600); err != nil {
+	if err := u.writeFile(prefsFile, data); err != nil {
 		log.Printf("update: save preferences: %v", err)
 	}
 }

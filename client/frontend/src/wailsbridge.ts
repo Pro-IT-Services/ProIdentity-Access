@@ -5,6 +5,7 @@
 
 import type { TunnelInfo, StatsInfo, ManagedSettings, ManagedLoginResult, ServerInfo, AccountSetupState, TOTPSetupInfo, ProIdentityEnrollment, DashboardsResult, DashboardOpenResult, LocalNetworkResult } from './types'
 import { errorText } from './lib/errorText'
+import { withOwnCertificate } from './lib/ownCertificate'
 
 // Check if we're running inside Wails
 const isWails = (): boolean =>
@@ -139,8 +140,12 @@ export async function managedGetSettings(): Promise<ManagedSettings> {
 
 export async function managedSaveServerURL(serverURL: string): Promise<void> {
   if (!isWails()) return
-  await (await App()).ManagedSaveServerURL(serverURL)
+  await askingCertificate(async () => (await App()).ManagedSaveServerURL(serverURL))
 }
+
+/** For the calls with which the app meets a server: at an IP address the person may have to confirm its certificate first. */
+const askingCertificate = <T,>(call: () => Promise<T>) =>
+  withOwnCertificate(async (host, code) => (await App()).ManagedTrustCertificate(host, code), call)
 
 export async function managedLogin(username: string, password: string, totpCode: string): Promise<ManagedLoginResult> {
   if (!isWails()) {
@@ -149,7 +154,7 @@ export async function managedLogin(username: string, password: string, totpCode:
     MOCK_MANAGED_SETTINGS.logged_in = true
     return { username, is_admin: false, require_totp: false, totp_enabled: false }
   }
-  return await (await App()).ManagedLogin(username, password, totpCode) as ManagedLoginResult
+  return await askingCertificate(async () => (await App()).ManagedLogin(username, password, totpCode)) as ManagedLoginResult
 }
 
 export async function managedLoginWithPush(username: string, password: string, pushAuthID: string): Promise<ManagedLoginResult> {
@@ -299,7 +304,7 @@ export async function managedDefaultDeviceName(): Promise<string> {
 
 export async function managedRegisterDevice(serverURL: string, deviceName: string): Promise<void> {
   if (!isWails()) return
-  await (await App()).ManagedRegisterDevice(serverURL, deviceName)
+  await askingCertificate(async () => (await App()).ManagedRegisterDevice(serverURL, deviceName))
 }
 
 export async function managedCompleteSetup(): Promise<void> {
@@ -309,7 +314,7 @@ export async function managedCompleteSetup(): Promise<void> {
 
 /** The service's client-update status (the service installs updates itself). */
 export type UpdateState = {
-  state: 'idle' | 'checking' | 'up_to_date' | 'available' | 'downloading' | 'installing' | 'failed'
+  state: 'idle' | 'checking' | 'up_to_date' | 'available' | 'downloading' | 'installing' | 'failed' | 'system_too_old'
   supported: boolean
   current_version: string
   latest_version?: string
@@ -317,6 +322,12 @@ export type UpdateState = {
   notes?: string
   progress?: number
   error?: string
+  /** What latest_version needs if this system is too old for it: "macOS 13". */
+  needs_system?: string
+  /** Why this computer gets no updates although no check failed. */
+  warning?: string
+  /** Date of the last signed information, if it's old. Only in answers, not in events. */
+  old_info?: string
 }
 
 export async function checkForUpdate(): Promise<UpdateState> {

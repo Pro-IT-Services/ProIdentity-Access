@@ -6,8 +6,13 @@ ProIdentity Access inside the guest on first boot.
 Run it from the Proxmox VE host shell as `root`:
 
 ```sh
-bash -c "$(curl -fsSL https://raw.githubusercontent.com/Pro-IT-Services/ProIdentity-Access/main/server/proxmox/proidentity-vm.sh)"
+bash -c "$(curl -fsSL https://github.com/Pro-IT-Services/ProIdentity-Access/releases/latest/download/proidentity-vm.sh)"
 ```
+
+Then it checks the signature of the ProIdentity Access package, already on the
+Proxmox host. If the package is refused, no VM is made. This needs OpenSSL 3, so
+Proxmox VE 8 or newer. The script itself comes from GitHub without a signature: see
+[Check by hand](../docs/check-by-hand.md) for a way without it.
 
 The script uses `dialog` and asks for all required values before it creates the
 VM:
@@ -16,7 +21,8 @@ VM:
 - DHCP or static guest IP settings
 - ProIdentity release repository and version
 - public URL
-- web proxy with HTTPS (`127.0.0.1` listening) or direct `0.0.0.0` listening
+- HTTPS with a domain through a web proxy, or at the IP address with the server's
+  own certificate
 - HTTP port
 - MariaDB database name, user, and password
 - JWT secret
@@ -31,7 +37,7 @@ The VM uses Debian 13 cloud-init and runs a first-boot setup script that:
 
 - installs MariaDB, WireGuard tools, qemu guest agent, SSH, and sudo
 - creates the database and database user
-- downloads and verifies the ProIdentity Access release archive
+- downloads the ProIdentity Access package and checks its signature again
 - writes `/etc/proidentity/config.yaml`
 - writes `/etc/proidentity/proidentity.env`
 - enables IP forwarding
@@ -48,14 +54,14 @@ The first start of the server makes `/etc/proidentity/storage.key`, which encryp
 the secrets in the database. Copy it to a safe place outside the VM, apart from
 the database backups: without it, everyone has to set up 2FA and devices again. A
 backup or snapshot of the whole VM has the database and the key in it, so protect
-it like the VM itself. See "Storage Key" in `server/README.md`.
+it like the VM itself. See [Storage key](../docs/storage-key.md).
 
-The script always offers the newest release. It stops when it can't find out
-which one that is.
+The script installs the release it belongs to, so load it anew each time. It checks
+the Debian image with the list of checksums (`SHA512SUMS`) beside it.
 
 ## Reverse Proxy
 
-This is the recommended choice. The server listens only inside the VM:
+For a server with a domain. It listens only inside the VM:
 
 ```yaml
 server:
@@ -70,22 +76,20 @@ certificate there:
 sudo apt install -y nginx certbot python3-certbot-nginx
 ```
 
-Then set up the site as in "Reverse Proxy" in `server/README.md`. It forwards to
-`http://127.0.0.1:8080`.
+Then set up the site as in [A domain and a web proxy](../docs/reverse-proxy.md). It
+forwards to `http://127.0.0.1:8080`.
 
-## Direct Mode, Only For A Test
+## Without A Web Proxy
 
-Without a proxy there is no encryption: anyone on the network can read the admin
-password and take over the admin panel, and the desktop and Android apps refuse
-to connect. The script writes:
+The server has HTTPS at port 443 itself, at `https://<vm-ip>`, with a certificate of
+its own. The browser warns you, and the Access app asks whether the code is the one
+of your server. It stands in `/root/proidentity-install-summary.txt` in the VM. For
+a proxy later see [A domain and a web proxy](../docs/reverse-proxy.md).
 
-```yaml
-server:
-  host: "0.0.0.0"
-  port: 8080
-```
+## Update, Backup, Restore
 
-The address is then `http://<vm-ip>:8080`.
+In the VM, as on every other server: `sudo proidentity update`, `backup`, `restore FILE`
+and `status`.
 
 ## Changing The VM Later
 

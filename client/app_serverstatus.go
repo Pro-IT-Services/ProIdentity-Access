@@ -182,6 +182,9 @@ func (a *App) serverErr(err error) error {
 }
 
 func friendlyServerErr(err error, serverURL string) error {
+	if own := (*managed.OwnCertificateError)(nil); errors.As(err, &own) {
+		return own
+	}
 	var unavailable *managed.UnavailableError
 	if !errors.As(err, &unavailable) {
 		return err

@@ -1,0 +1,73 @@
+# Relay, tunnel and guard for remote management. common.sh adds this file when .env has a value for
+# PROIDENTITY_REMOTE_BIND, and remote.sh starts the three and takes them away. Relay and tunnel open their ports themselves,
+# but only when the server says so, and then they lock themselves.
+x-part: &part
+  image: ${PROIDENTITY_IMAGE:-proidentity/server:local}
+  restart: unless-stopped
+  profiles: [remote] # without it they aren't there, whatever else a Compose file of one's own says about them
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  oom_score_adj: 800
+  volumes: ["run:/run/proidentity"]
+
+services:
+  relay:
+    <<: *part
+    entrypoint: ["/app/proidentity", "relay", "/run/proidentity"]
+    user: "64102:64102"
+    mem_limit: ${PROIDENTITY_RELAY_MEMORY:-1g}
+    environment:
+      PROIDENTITY_RELAY_LISTEN: 0.0.0.0:7443
+      PROIDENTITY_REMOTE_BIND: ${PROIDENTITY_REMOTE_BIND}
+    ports:
+      - "${PROIDENTITY_REMOTE_BIND:?set the LAN address of this machine}:${PROIDENTITY_REMOTE_PORT:-7443}:7443/tcp"
+    networks:
+      relay:
+        ipv4_address: ${PROIDENTITY_RELAY_ADDRESS:-172.30.251.2}
+
+  tunnel:
+    <<: *part
+    entrypoint: ["/app/proidentity", "tunnel", "/run/proidentity"]
+    user: "64103:64103"
+    mem_limit: ${PROIDENTITY_TUNNEL_MEMORY:-768m}
+    # Its port is the only one that the internet reaches: a flood there takes one processor core at most, and the VPN goes first.
+    cpus: 1
+    cpu_shares: 205
+    # docker-compose.outside.yml lets a port of the host lead here.
+    environment:
+      PROIDENTITY_TUNNEL_LISTEN: 0.0.0.0:51850
+    networks:
+      tunnel:
+        ipv4_address: ${PROIDENTITY_TUNNEL_ADDRESS:-172.30.250.2}
+
+  # Sets the firewall rules on this host that let relay and tunnel only answer, and tells the server how they
+  # stand. Without its word the relay gets no port.
+  guard:
+    <<: *part
+    entrypoint: ["/app/proidentity", "guard", "/run/proidentity"]
+    network_mode: host
+    cap_add: [NET_ADMIN, NET_RAW]
+    environment:
+      PROIDENTITY_GUARDED: ${PROIDENTITY_RELAY_ADDRESS:-172.30.251.2} ${PROIDENTITY_TUNNEL_ADDRESS:-172.30.250.2}
+      PROIDENTITY_REMOTE_BIND: ${PROIDENTITY_REMOTE_BIND}
+      PROIDENTITY_REMOTE_PORT: ${PROIDENTITY_REMOTE_PORT:-7443}
+
+  # Other tags are only for tests.
+  proidentity:
+    build:
+      args:
+        GO_TAGS: ${PROIDENTITY_GO_TAGS:-remote}
+        PROIDENTITY_REMOTE: "1"
+
+# Each is alone in its network, because the firewall doesn't see what containers of one
+# network send to each other.
+networks:
+  relay:
+    ipam:
+      config:
+        - subnet: ${PROIDENTITY_RELAY_NET:-172.30.251.0/29}
+  tunnel:
+    ipam:
+      config:
+        - subnet: ${PROIDENTITY_TUNNEL_NET:-172.30.250.0/29}

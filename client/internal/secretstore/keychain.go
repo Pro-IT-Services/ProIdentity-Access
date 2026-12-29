@@ -21,10 +21,14 @@ type keychain struct {
 	run func(stdin string, args ...string) ([]byte, error)
 }
 
+// KeychainService is the name of all the app's items.
+var KeychainService = "ProIdentity Access"
+
 const (
-	KeychainService = "ProIdentity Access" // of all the app's items
-	keychainPart    = 3000                 // characters of a secret in one item, base64
-	partsPrefix     = "parts:"
+	notInKeychain = 44 // of the security tool: errSecItemNotFound
+
+	keychainPart = 3000 // characters of a secret in one item, base64
+	partsPrefix  = "parts:"
 )
 
 func (k keychain) put(name string, value []byte) error {
@@ -70,6 +74,9 @@ func (k keychain) put(name string, value []byte) error {
 
 func (k keychain) get(name string) ([]byte, error) {
 	encoded, err := k.find(safeName(name))
+	if x, ok := err.(interface{ ExitCode() int }); err != nil && strings.HasPrefix(name, LocalPrefix) && (!ok || x.ExitCode() != notInKeychain) {
+		return nil, fmt.Errorf("keychain read %s: %w", name, err) // a locked keychain, for example. Then nobody shall think that this computer has no secret
+	}
 	if err != nil {
 		return nil, ErrNotFound
 	}

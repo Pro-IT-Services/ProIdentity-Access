@@ -2,8 +2,8 @@ package daemon
 
 import (
 	"context"
-	"crypto/ed25519"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -15,20 +15,23 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"wg-client/internal/ipc"
 	"wg-client/internal/update"
+	"wg-client/relsig"
 )
 
 // Updater downloads and installs client updates with the daemon's system
 // rights, so users who can't install software can still update.
 //
 // Nothing the GUI sends is trusted: the GUI only names the management server.
-// The daemon fetches the manifest itself, verifies its Ed25519 signature
-// against the key compiled into this binary, requires the version to be newer
+// The daemon fetches the feed itself, verifies its signed texts with the release
+// key compiled into this binary (package relsig), requires the version to be newer
 // than the running one, downloads into a directory only SYSTEM/root can write,
 // checks size and SHA-256, and only then hands the package to the OS installer.
 type Updater struct {
@@ -38,9 +41,11 @@ type Updater struct {
 	http       *http.Client
 
 	// Replaceable in tests; production uses the platform implementations.
-	verify      func(*update.Manifest) error
+	keys        func() *relsig.Keys
+	osVersion   func() (string, error)
+	onServer    func() bool // on Windows Server
+	now         func() time.Time
 	prepare     func(dir string) error
-	notesKey    func() ed25519.PublicKey
 	run         func(pkg *heldPackage, version, dir string, principals []ipc.Principal, onFail func(error)) error
 	activeUsers func() []string
 	openApp     func(userIDs []string)
@@ -49,15 +54,26 @@ type Updater struct {
 	mu      sync.Mutex
 	state   ipc.UpdateState
 	busy    bool
-	sources map[string]updateSource // user ID -> management server their app gets updates from
-	offered *offer                  // the update on offer, nil if there's none
-	snoozes map[string]snooze       // user ID -> "Later" choice
-	opened  map[string]string       // user ID -> version the app was opened for (once per version per boot)
+	sources map[string]updateSource    // user ID -> management server their app gets updates from
+	asked   map[string]string          // user ID -> management server their app has asked last
+	offered *offer                     // the update on offer, nil if there's none
+	release string                     // ID of the release key that counts
+	snoozes map[string]snooze          // user ID -> "Later" choice
+	opened  map[string]string          // user ID -> version the app was opened for (once per version per boot)
+	seen    map[string]map[string]seen // user ID -> management server -> what it has offered
+	logged  map[string]bool            // what logOnce has said
+
+	saveMu sync.Mutex // one savePrefs at a time
+
+	listMu  sync.Mutex
+	list    string      // the newest list of keys, as in listFile
+	damaged atomic.Bool // relsig.Keys.Damaged of that list
 }
 
 // offer is an update found on a management server.
 type offer struct {
 	url   string
+	key   string // ID of the release key that signed it
 	state ipc.UpdateState
 }
 
@@ -80,102 +96,108 @@ func NewUpdater(dir string, emit func(ipc.Event), principals func() []ipc.Princi
 		emit:       emit,
 		principals: principals,
 		http: &http.Client{
-			Timeout: 15 * time.Minute,
+			Timeout:   15 * time.Minute,
+			Transport: feeds{http.DefaultTransport.(*http.Transport).Clone(), atIP()},
+			// Feed and package come from the user's own server only. Any other address
+			// would learn who asks, and nothing would show that.
 			CheckRedirect: func(req *http.Request, via []*http.Request) error {
 				if len(via) >= 5 {
 					return errors.New("too many redirects")
 				}
-				if !allowedScheme(req.URL) {
-					return fmt.Errorf("refusing redirect to %s", req.URL.Scheme)
+				if !sameServer(req.URL, via[0].URL) {
+					return errors.New("refusing a redirect to another server")
 				}
 				return nil
 			},
 		},
 	}
-	u.verify = func(m *update.Manifest) error { return m.Verify() }
-	u.notesKey = update.ReleaseKey
+	u.keys = relsig.Builtin
+	u.osVersion, u.onServer = osVersion, onServer
+	u.now = time.Now
 	u.prepare = prepareUpdateDir
 	u.run = runInstaller
 	u.activeUsers = activeUserIDs
 	u.openApp = relaunchApp
 	u.pause = 3 * time.Second
-	u.state = ipc.UpdateState{State: "idle", Supported: updatesSupported, CurrentVersion: update.Version}
 	u.sources = map[string]updateSource{}
+	u.asked = map[string]string{}
 	u.snoozes = map[string]snooze{}
 	u.opened = map[string]string{}
+	u.seen = map[string]map[string]seen{}
+	u.logged = map[string]bool{}
 	u.loadPrefs()
+	u.loadList()
+	u.change(ipc.UpdateState{State: "idle"})
 	return u
 }
 
 // UpdateStatus implements ipc.UpdateHandler.
-func (u *Updater) UpdateStatus() ipc.UpdateState {
+func (u *Updater) UpdateStatus(p ipc.Principal) ipc.UpdateState {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	return u.state
+	st := u.state
+	// The server in use may be another one than in sources: that needs a signed update.
+	serverURL, ok := u.asked[p.UserID]
+	if !ok {
+		serverURL = u.sources[p.UserID].URL
+	}
+	st.OldInfo = u.oldInfo(p, serverURL)
+	return st
 }
 
 // CheckUpdate implements ipc.UpdateHandler.
 func (u *Updater) CheckUpdate(p ipc.Principal, serverURL string) (*ipc.UpdateState, error) {
-	if !updatesSupported {
-		st := u.UpdateStatus()
+	if !updatesSupported || u.installing() {
+		st := u.UpdateStatus(p)
 		return &st, nil
 	}
-	u.mu.Lock()
-	if u.busy {
-		st := u.state
-		u.mu.Unlock()
-		return &st, nil
-	}
-	u.mu.Unlock()
 	base, err := parseServerURL(serverURL)
 	if err != nil {
 		return nil, err
 	}
 	serverURL = base.String()
+	u.mu.Lock()
+	u.asked[p.UserID] = serverURL
+	u.mu.Unlock()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	m, err := u.fetchManifest(ctx, serverURL)
-	// Background checks ask it from now on, once it has shown that it serves the
-	// release key's updates. (fetchManifest leaves m.Version empty when the
-	// signature doesn't hold.)
-	if err == nil || (errors.Is(err, errNotNewer) && m.Version != "") {
-		u.rememberSource(p, serverURL)
-	}
-	st := ipc.UpdateState{State: "up_to_date"}
-	switch {
-	case err == nil:
-		st = u.available(m)
-	case errors.Is(err, errNoUpdatePublished):
-	case errors.Is(err, errNotNewer):
-		st.LatestVersion = m.Version // empty unless the signature held
-	default:
+	got, err := u.fetch(ctx, serverURL, p.UserID)
+	if err != nil {
 		return nil, err
 	}
+	// Background checks ask it from now on, once it has shown that it serves the
+	// release key's updates.
+	if !got.date.IsZero() {
+		u.rememberSource(p, serverURL)
+	}
+	st := got.state()
 
 	u.mu.Lock()
-	if u.busy { // since then: leave its progress alone
+	old, news := u.oldInfo(p, serverURL), false
+	switch {
+	case u.busy: // since then: leave its progress alone
 		st = u.state
-		u.mu.Unlock()
-		return &st, nil
-	}
-	if u.keepOffer(st, serverURL) {
+	case u.keepOffer(st, serverURL):
 		st = u.offered.state
-		u.mu.Unlock()
-		return &st, nil
+	default:
+		st, news = u.found(st, serverURL, got.key), true
 	}
-	st = u.found(st, serverURL)
 	u.mu.Unlock()
-	u.send(st, "")
+	if news {
+		u.send(st, "")
+	}
+	st.OldInfo = old
 	return &st, nil
 }
 
 // keepOffer reports whether the update on offer stays, although serverURL has st.
 // If other users here have a server of their own, only a newer update replaces it,
 // and only the periodic check, which asks all the servers, takes it back. Otherwise
-// one user's server could hide it from the others. The caller holds u.mu.
+// one user's server could hide it from the others. An offer of a key that was
+// withdrawn since never stays. The caller holds u.mu.
 func (u *Updater) keepOffer(st ipc.UpdateState, serverURL string) bool {
-	if u.offered == nil || (st.State == "available" && update.Newer(st.LatestVersion, u.offered.state.LatestVersion)) {
+	if u.offered == nil || u.offered.key != u.release || (st.State == "available" && update.Newer(st.LatestVersion, u.offered.state.LatestVersion)) {
 		return false
 	}
 	for _, s := range u.sources {
@@ -186,18 +208,14 @@ func (u *Updater) keepOffer(st ipc.UpdateState, serverURL string) bool {
 	return false
 }
 
-// available is the state while m is on offer.
-func (u *Updater) available(m *update.Manifest) ipc.UpdateState {
-	return ipc.UpdateState{State: "available", LatestVersion: m.Version, Mandatory: m.Mandatory, Notes: m.VerifiedNotes(u.notesKey())}
-}
-
 // found makes st, the result of a check, the current state. serverURL is where an
-// available update is. The caller holds u.mu, and sends what this returns.
-func (u *Updater) found(st ipc.UpdateState, serverURL string) ipc.UpdateState {
+// available update is, and key signed it. The caller holds u.mu, and sends what this
+// returns.
+func (u *Updater) found(st ipc.UpdateState, serverURL, key string) ipc.UpdateState {
 	st = u.change(st)
 	u.offered = nil
 	if st.State == "available" {
-		u.offered = &offer{serverURL, st}
+		u.offered = &offer{serverURL, key, st}
 	}
 	return st
 }
@@ -225,7 +243,7 @@ func (u *Updater) InstallUpdate(p ipc.Principal, serverURL string) error {
 		if err != nil {
 			log.Printf("update: %v", err)
 			// Everyone sees that it failed; which server it was, only who asked.
-			failed := ipc.UpdateState{State: "failed", Error: publicError(err), LatestVersion: u.UpdateStatus().LatestVersion}
+			failed := ipc.UpdateState{State: "failed", Error: publicError(err), LatestVersion: u.UpdateStatus(p).LatestVersion}
 			st := u.set(failed)
 			if detail := err.Error(); detail != st.Error && p.Valid() {
 				st.Error = detail
@@ -240,16 +258,16 @@ func (u *Updater) install(serverURL string, requester ipc.Principal) (err error)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
 	defer cancel()
 
-	m, err := u.fetchManifest(ctx, serverURL)
-	if err != nil {
+	got, err := u.fetch(ctx, serverURL, requester.UserID)
+	if err != nil || !got.newer() {
 		// What's on offer may come from another user's server. That's as good: the
 		// release key signed it.
 		u.mu.Lock()
 		offered := u.offered
 		u.mu.Unlock()
 		if offered != nil && offered.url != serverURL {
-			if om, oerr := u.fetchManifest(ctx, offered.url); oerr == nil {
-				m, err, serverURL = om, nil, offered.url
+			if other, oerr := u.fetch(ctx, offered.url, u.usersOf(offered.url)...); oerr == nil && other.newer() {
+				got, err = other, nil
 				// Which server that is, isn't for the requester to see either.
 				defer func() {
 					if err != nil {
@@ -260,31 +278,27 @@ func (u *Updater) install(serverURL string, requester ipc.Principal) (err error)
 			}
 		}
 	}
-	if errors.Is(err, errNotNewer) {
-		return fmt.Errorf("the published update is not newer than the installed %s", update.Version)
-	}
 	if err != nil {
 		return err
 	}
-	base := ipc.UpdateState{LatestVersion: m.Version, Mandatory: m.Mandatory, Notes: m.VerifiedNotes(u.notesKey())}
+	if !got.newer() {
+		return fmt.Errorf("the published update is not newer than the installed %s", update.Version)
+	}
+	m, base := got.chosen, got.state()
 
 	if err := u.prepare(u.dir); err != nil {
 		return fmt.Errorf("prepare update folder: %w", err)
 	}
 	cleanUpdateDir(u.dir)
 
-	src, err := resolvePackageURL(serverURL, m.URL)
-	if err != nil {
-		return err
-	}
 	// A new folder for this package, so the path msiexec gets was never available
 	// to anything else, whatever happened in the update folder before.
 	stage, err := os.MkdirTemp(u.dir, stagePrefix)
 	if err != nil {
 		return fmt.Errorf("prepare update folder: %w", err)
 	}
-	final := filepath.Join(stage, m.FileName)
-	if err := u.download(ctx, src, final, m, base); err != nil {
+	final := filepath.Join(stage, m.File)
+	if err := u.download(ctx, m.address, final, m, base); err != nil {
 		os.RemoveAll(stage)
 		return err
 	}
@@ -302,7 +316,7 @@ func (u *Updater) install(serverURL string, requester ipc.Principal) (err error)
 	st := base
 	st.State = "installing"
 	u.set(st)
-	log.Printf("update: installing %s %s", m.Platform, m.Version)
+	log.Printf("update: installing %s %s", m.System, m.Version)
 
 	// Give the GUIs a moment to quit before the installer replaces their files.
 	time.Sleep(u.pause)
@@ -370,12 +384,75 @@ func publicError(err error) string {
 	return err.Error()
 }
 
-var (
-	errNoUpdatePublished = errors.New("no client update is published")
-	errNotNewer          = errors.New("the published client is not newer than this one")
-)
+// offering is one release of a feed that has passed every check but the download.
+type offering struct {
+	*relsig.Release
+	address *url.URL
+}
 
-func (u *Updater) fetchManifest(ctx context.Context, serverURL string) (*update.Manifest, error) {
+// published is what a management server has for this computer.
+type published struct {
+	chosen *offering       // the newest that runs on this system, nil if there's none
+	tooNew *relsig.Release // the newest that needs a newer system, nil if there's none
+	date   time.Time       // of the newest signed text, zero if there's none
+	key    string          // ID of the release key that signed them
+	unsure bool            // this system's version is unknown, so chosen may be too new for it
+	server bool            // this is a Windows Server
+}
+
+func (p *published) newer() bool {
+	return p.chosen != nil && update.Newer(p.chosen.Version, update.Version)
+}
+
+// state is what p means for the installed version.
+func (p *published) state() ipc.UpdateState {
+	switch {
+	case p.newer():
+		return ipc.UpdateState{State: "available", LatestVersion: p.chosen.Version, Mandatory: p.chosen.Mandatory, Notes: p.chosen.Notes}
+	case p.tooNew != nil && update.Newer(p.tooNew.Version, update.Version):
+		return ipc.UpdateState{State: "system_too_old", LatestVersion: p.tooNew.Version, NeedsSystem: systemName(runtime.GOOS, p.tooNew.MinOS, p.server)}
+	case p.chosen != nil:
+		return ipc.UpdateState{State: "up_to_date", LatestVersion: p.chosen.Version}
+	}
+	return ipc.UpdateState{State: "up_to_date"}
+}
+
+// windowsServers have the same numbers as Windows 10 and 11, but other names. Each has
+// only one build.
+var windowsServers = [][2]string{
+	{"Windows Server 2016", "10.0.14393"}, {"Windows Server 2019", "10.0.17763"},
+	{"Windows Server 2022", "10.0.20348"}, {"Windows Server 2025", "10.0.26100"},
+}
+
+// systemName returns what people call the system with this version. Windows 11 calls
+// itself 10.0 like Windows 10, only its builds have higher numbers. The number itself is
+// there if it isn't the first build of that Windows: "Windows 11 (26100)". On a server
+// it's the first Windows Server that is new enough.
+func systemName(system, version string, server bool) string {
+	if system == "darwin" {
+		return "macOS " + strings.TrimSuffix(version, ".0")
+	}
+	name, first := "Windows 10", "10.0.10240"
+	if !relsig.Newer("10.0.22000", version) {
+		name, first = "Windows 11", "10.0.22000"
+	}
+	if server {
+		for _, s := range windowsServers {
+			if name, first = s[0], s[1]; !relsig.Newer(version, first) {
+				break
+			}
+		}
+	}
+	if relsig.Newer(version, first) {
+		name += " (" + version[strings.LastIndex(version, ".")+1:] + ")"
+	}
+	return name
+}
+
+// fetch asks a management server for its releases, on behalf of these users. Nothing
+// in the answer is believed, or shown to anyone, before its signature is checked:
+// whoever answers may be anyone. An error means that it gave no valid answer.
+func (u *Updater) fetch(ctx context.Context, serverURL string, users ...string) (*published, error) {
 	base, err := parseServerURL(serverURL)
 	if err != nil {
 		return nil, err
@@ -392,37 +469,199 @@ func (u *Updater) fetchManifest(ctx context.Context, serverURL string) (*update.
 	}
 	defer res.Body.Close()
 	if res.StatusCode == http.StatusNotFound {
-		return nil, errNoUpdatePublished
+		return &published{}, nil
 	}
 	if res.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("check for updates: server returned HTTP %d", res.StatusCode)
 	}
-	var m update.Manifest
-	if err := json.NewDecoder(io.LimitReader(res.Body, 64<<10)).Decode(&m); err != nil {
-		return nil, &contactError{"read update manifest", err}
+	var feed update.Feed
+	if err := json.NewDecoder(io.LimitReader(res.Body, 64<<10)).Decode(&feed); err != nil {
+		return nil, &contactError{"read the update feed", err}
 	}
-	// Nothing from the manifest is believed, or shown to anyone, before its
-	// signature is checked. Whoever answers this request may be anyone.
-	verifyErr := u.verify(&m)
-	if !update.Newer(m.Version, update.Version) {
-		// Nothing older or equal is ever installed, so a bad signature doesn't
-		// matter here (servers may still publish an unsigned manifest from
-		// before 0.7.2), but then its version isn't repeated either.
-		if verifyErr != nil {
-			return &update.Manifest{}, errNotNewer
-		}
-		return &m, errNotNewer
-	}
-	if verifyErr != nil {
-		return nil, fmt.Errorf("update rejected: %w", verifyErr)
-	}
-	if m.Platform != update.CurrentPlatform() {
-		return nil, fmt.Errorf("update rejected: built for %s, not %s", m.Platform, update.CurrentPlatform())
-	}
-	return &m, nil
+	return u.choose(base, feed.Releases, users)
 }
 
-func (u *Updater) download(ctx context.Context, src *url.URL, final string, m *update.Manifest, base ipc.UpdateState) error {
+// choose checks each release by itself, so one that this program can't use doesn't
+// hide the others, and returns the newest that runs on this system.
+func (u *Updater) choose(server *url.URL, releases []json.RawMessage, users []string) (*published, error) {
+	got := &published{server: u.onServer()}
+	if len(releases) == 0 {
+		return got, nil // a server before 0.7.40
+	}
+	entries := make([]relsig.Entry, min(len(releases), update.MaxReleases))
+	problems := make([]error, len(entries))
+	for i := range entries {
+		problems[i] = json.Unmarshal(releases[i], &entries[i])
+	}
+	keys := u.takeLists(entries)
+	got.key = releaseID(keys)
+	system, err := u.osVersion()
+	if err != nil {
+		u.logOnce(fmt.Sprintf("update: this system's version is unknown, the installer has to check it: %v", err))
+	}
+	got.unsure = system == ""
+	for i, e := range entries {
+		if problems[i] != nil {
+			continue
+		}
+		o, err := checkEntry(keys, server, e)
+		if err != nil {
+			problems[i] = err
+			continue
+		}
+		if o.Date.After(got.date) {
+			got.date = o.Date
+		}
+		if !got.unsure && relsig.Newer(o.MinOS, system) {
+			if got.tooNew == nil || relsig.Newer(o.Version, got.tooNew.Version) {
+				got.tooNew = o.Release
+			}
+		} else if got.chosen == nil || relsig.Newer(o.Version, got.chosen.Version) {
+			got.chosen = o
+		}
+	}
+	for i, err := range problems {
+		if err != nil {
+			u.logOnce(fmt.Sprintf("update: release %d of the feed left out: %v", i+1, err))
+		}
+	}
+	if got.date.IsZero() {
+		return nil, rejected(problems)
+	}
+	if u.wentBack(server.String(), users, got) {
+		u.logOnce(fmt.Sprintf("update: the server offers %s, but had a newer one before: ignored", got.chosen.Version))
+		got.chosen = nil
+	}
+	return got, nil
+}
+
+func checkEntry(keys *relsig.Keys, server *url.URL, e relsig.Entry) (*offering, error) {
+	r, err := keys.Check(relsig.AppRelease, update.CurrentPlatform(), e.Text, e.Sigs)
+	if err != nil {
+		return nil, err
+	}
+	if want := map[string]string{"windows": ".msi", "darwin": ".pkg"}[runtime.GOOS]; want == "" || !strings.HasSuffix(strings.ToLower(r.File), want) {
+		return nil, errors.New("the package does not match its system")
+	}
+	if r.Size > update.MaxPackageSize {
+		return nil, errors.New("the package is too large")
+	}
+	address, err := packageURL(server, e.URL)
+	if err != nil {
+		return nil, err
+	}
+	return &offering{r, address}, nil
+}
+
+// rejected is the error if no release of a feed counts: the one that a person can do
+// something about, otherwise that of the first release.
+func rejected(problems []error) error {
+	for _, known := range []struct {
+		err  error
+		text string
+	}{{relsig.ErrDamagedList, ipc.UpdateKeysDamaged}, {relsig.ErrUnknownKey, ipc.UpdateUnknownKey}} {
+		for _, err := range problems {
+			if errors.Is(err, known.err) {
+				return errors.New(known.text)
+			}
+		}
+	}
+	return fmt.Errorf("update rejected: %w", problems[0])
+}
+
+// listFile keeps the newest list of keys (relsig) in the updates folder.
+const listFile = "release-keys.txt"
+
+func (u *Updater) loadList() {
+	keys := u.keys()
+	defer u.useKeys(keys)
+	data, err := os.ReadFile(filepath.Join(u.dir, listFile))
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			log.Printf("update: read the list of keys: %v", err)
+		}
+		return
+	}
+	if err := keys.Restore(string(data)); err != nil {
+		log.Printf("update: the kept list of keys doesn't count: %v", err)
+		return
+	}
+	u.list = string(data)
+}
+
+// useKeys notes which release key counts now, and whether the list saying so is damaged.
+func (u *Updater) useKeys(keys *relsig.Keys) {
+	u.mu.Lock()
+	u.release = releaseID(keys)
+	u.mu.Unlock()
+	u.damaged.Store(keys.Damaged())
+}
+
+func releaseID(keys *relsig.Keys) string {
+	key, _ := keys.Current()
+	return key.ID()
+}
+
+// takeLists returns the keys that count, after taking over a newer list of keys from
+// any of the entries. The kept list is checked again every time.
+func (u *Updater) takeLists(entries []relsig.Entry) *relsig.Keys {
+	u.listMu.Lock()
+	defer u.listMu.Unlock()
+	keys := u.keys()
+	if u.list != "" {
+		if err := keys.Restore(u.list); err != nil {
+			log.Printf("update: the kept list of keys doesn't count: %v", err)
+		}
+	}
+	taken := false
+	for _, e := range entries {
+		if e.Sigs == "" {
+			continue // not even an entry
+		}
+		took, err := keys.Take(e.Sigs)
+		if err != nil {
+			u.logOnce(fmt.Sprintf("update: a list of keys was ignored: %v", err))
+		}
+		taken = taken || took
+	}
+	u.useKeys(keys)
+	if taken {
+		u.list = keys.Kept()
+		if err := u.writeFile(listFile, []byte(u.list)); err != nil {
+			log.Printf("update: keep the list of keys: %v", err)
+		}
+	}
+	return keys
+}
+
+// writeFile replaces a file in the updates folder in one step, so there is never
+// half of one.
+func (u *Updater) writeFile(name string, data []byte) error {
+	if err := u.prepare(u.dir); err != nil {
+		return err
+	}
+	path := filepath.Join(u.dir, name)
+	if err := os.WriteFile(path+".new", data, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(path+".new", path)
+}
+
+// logOnce logs what every check would say again.
+func (u *Updater) logOnce(text string) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.logged[text] {
+		return
+	}
+	if len(u.logged) >= 100 {
+		clear(u.logged)
+	}
+	u.logged[text] = true
+	log.Print(text)
+}
+
+func (u *Updater) download(ctx context.Context, src *url.URL, final string, m *offering, base ipc.UpdateState) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, src.String(), nil)
 	if err != nil {
 		return err
@@ -482,9 +721,9 @@ func (u *Updater) download(ctx context.Context, src *url.URL, final string, m *u
 		os.Remove(part)
 		return fmt.Errorf("update rejected: downloaded %d bytes, expected %d", written, m.Size)
 	}
-	if got := hex.EncodeToString(h.Sum(nil)); got != strings.ToLower(m.SHA256) {
+	if hex.EncodeToString(h.Sum(nil)) != m.SHA256 {
 		os.Remove(part)
-		return errors.New("update rejected: checksum does not match the signed manifest")
+		return errors.New("update rejected: checksum does not match the signed text")
 	}
 	return os.Rename(part, final)
 }
@@ -501,6 +740,9 @@ func (u *Updater) set(st ipc.UpdateState) *ipc.UpdateState {
 func (u *Updater) change(st ipc.UpdateState) ipc.UpdateState {
 	st.Supported = updatesSupported
 	st.CurrentVersion = update.Version
+	if u.damaged.Load() {
+		st.Warning = ipc.UpdateKeysDamaged
+	}
 	u.state = st
 	return st
 }
@@ -531,26 +773,42 @@ func parseServerURL(raw string) (*url.URL, error) {
 	return u, nil
 }
 
-// resolvePackageURL accepts a server-relative path or an absolute https URL.
-func resolvePackageURL(serverURL, ref string) (*url.URL, error) {
-	base, err := parseServerURL(serverURL)
-	if err != nil {
-		return nil, err
+// feeds is the way to the servers. At an IP address a server mostly has a certificate that it has made itself, and only the person's app knows
+// which one is right. There our signatures on feed and package decide alone, as they do everywhere else beside the certificate.
+type feeds struct{ named, atIP *http.Transport }
+
+func atIP() *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: true}
+	return t
+}
+
+func (f feeds) RoundTrip(r *http.Request) (*http.Response, error) {
+	if net.ParseIP(r.URL.Hostname()) != nil {
+		return f.atIP.RoundTrip(r)
 	}
+	return f.named.RoundTrip(r)
+}
+
+// packageURL accepts only a path on the server itself: one "/" at the start, no
+// scheme and no host.
+func packageURL(server *url.URL, ref string) (*url.URL, error) {
 	r, err := url.Parse(ref)
-	if err != nil {
-		return nil, errors.New("invalid package URL")
+	if err != nil || r.Scheme != "" || r.Host != "" || !strings.HasPrefix(ref, "/") || strings.HasPrefix(ref, "//") {
+		return nil, errors.New("the address of the package isn't a path on this server")
 	}
-	if r.IsAbs() {
-		if !allowedScheme(r) {
-			return nil, errors.New("package URL must use https")
+	return server.ResolveReference(r), nil
+}
+
+// sameServer reports whether two addresses have the same scheme, host and port.
+func sameServer(a, b *url.URL) bool {
+	port := func(u *url.URL) string {
+		if p := u.Port(); p != "" {
+			return p
 		}
-		return r, nil
+		return map[string]string{"https": "443", "http": "80"}[strings.ToLower(u.Scheme)]
 	}
-	if !strings.HasPrefix(r.Path, "/") {
-		return nil, errors.New("invalid package URL")
-	}
-	return base.ResolveReference(r), nil
+	return strings.EqualFold(a.Scheme, b.Scheme) && strings.EqualFold(a.Hostname(), b.Hostname()) && port(a) == port(b)
 }
 
 // devBuild is a binary built without a release version. Plain http, even to

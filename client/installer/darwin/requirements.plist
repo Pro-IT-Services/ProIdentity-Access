@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- For productbuild (build.sh): macOS refuses the package on an older system. The same
+     number stands in Info.plist, scripts/preinstall, uninstaller_app and in
+     tools/build-openvpn-macos.sh; macpackage_test.go compares them. It is also what
+     relsign gets as -mac-min-os. build.sh adds the processor. -->
+<plist version="1.0">
+<dict>
+    <key>os</key>
+    <array>
+        <string>13.0</string>
+    </array>
+</dict>
+</plist>

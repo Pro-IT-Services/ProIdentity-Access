@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"log"
 	"net/http"
@@ -20,15 +21,27 @@ import (
 	"proidentity/internal/denial"
 	"proidentity/internal/firewall"
 	"proidentity/internal/flowmeter"
+	"proidentity/internal/owncert"
+	"proidentity/internal/releasecheck"
 	"proidentity/internal/retention"
 	"proidentity/internal/session"
 	"proidentity/internal/storagekey"
 	"proidentity/internal/wireguard"
+	"proidentity/relsig"
 )
 
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "storage-key" {
 		os.Exit(storageKeyCommand(os.Args[2:], os.Stdout, os.Stderr))
+	}
+	if len(os.Args) > 1 && os.Args[1] == "release-check" {
+		os.Exit(releasecheck.Command(os.Args[2:], relsig.Builtin(), releasecheck.KeysFile(), os.Stdout, os.Stderr))
+	}
+	if (len(os.Args) == 2 || len(os.Args) == 3) && os.Args[1] == "https-code" {
+		os.Exit(httpsCode(os.Args[2:]...))
+	}
+	if code, known := remoteCommand(os.Args[1:]); known {
+		os.Exit(code)
 	}
 
 	cfgPath := "config.yaml"
@@ -147,7 +160,8 @@ func main() {
 	}
 
 	// HTTP server
-	srv := api.NewServer(cfg, database, sessMgr, registry, wa, key)
+	remote := remoteHook(cfgPath, database, key)
+	srv := api.NewServer(cfg, database, sessMgr, registry, wa, key, remote)
 	srv.StartBackground(context.Background())
 	addr := fmt.Sprintf("%s:%d", cfg.Server.Host, cfg.Server.Port)
 	log.Printf("listening on http://%s", addr)
@@ -157,6 +171,10 @@ func main() {
 			log.Fatalf("http: %v", err)
 		}
 	}()
+	if port := cfg.Server.HTTPSPort; port != 0 {
+		go serveHTTPS(newHTTPServer(fmt.Sprintf(":%d", port), srv), owncert.File(cfg.Database.StorageKeyFile))
+	}
+	remote.Start(registry, srv.Tell, remoteCodes(srv))
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
@@ -171,6 +189,44 @@ func main() {
 	if gone != nil {
 		log.Fatal("ended because of the storage key, see above. Started again, the server checks it")
 	}
+}
+
+// serveHTTPS is for a server without a web proxy. If it doesn't work, for example because a proxy has the port, the VPN goes on.
+func serveHTTPS(s *http.Server, file string) {
+	c, err := owncert.Open(file)
+	if err == nil {
+		log.Printf("listening on https://%s with this server's own certificate. Its code: %s", s.Addr, owncert.Code(c.Certificate[0]))
+		s.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{c}}
+		err = s.ListenAndServeTLS("", "")
+	}
+	log.Printf("ERROR: no HTTPS at port %s (PROIDENTITY_HTTPS_PORT): %v", s.Addr, err)
+}
+
+// proxyCode is for whoever compares two codes and doesn't know why they differ. docs/reverse-proxy.md has the same line.
+const proxyCode = `
+This is the code of the server's own certificate, but its own HTTPS is switched off. If a web proxy has a
+certificate that it made itself, the app shows the code of that one. On the machine of the proxy:
+
+  openssl s_client -connect 127.0.0.1:443 </dev/null 2>/dev/null | openssl x509 -outform der | openssl dgst -sha256 -binary | head -c 10 | base32 | sed 's/..../&-/g; s/-$//'`
+
+// httpsCode prints the code of the own certificate, for whoever signs in with the app for the first time. Before the first start it makes the
+// certificate, so the installer can already say the code.
+func httpsCode(cfgPath ...string) int {
+	file := append(cfgPath, defaultConfig("/etc/proidentity/config.yaml"))[0]
+	cfg, _, err := databaseSettings(file)
+	if err == nil {
+		var c tls.Certificate
+		if c, err = owncert.Open(owncert.File(cfg.StorageKeyFile)); err == nil {
+			fmt.Println(owncert.Code(c.Certificate[0]))
+			// Not for the scripts, which take only the code.
+			if all, err := config.Load(file); err == nil && all.Server.HTTPSPort == 0 {
+				fmt.Fprintln(os.Stderr, proxyCode)
+			}
+			return 0
+		}
+	}
+	fmt.Fprintln(os.Stderr, "https-code:", err)
+	return 1
 }
 
 // newHTTPServer limits how long a connection may take to say what it wants, so

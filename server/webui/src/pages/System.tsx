@@ -18,6 +18,7 @@ import { useHasPerm, useAuthStore } from '@/stores/useAuthStore'
 import { NotificationsTab } from '@/components/NotificationsTab'
 import { useAdminConfirm } from '@/components/AdminConfirm'
 import { cn } from '@/lib/utils'
+import { ApiKeyNote } from '@remote'
 
 type Tab = 'settings' | 'notifications' | 'roles' | 'health' | 'audit' | 'denials' | 'reports'
 
@@ -57,6 +58,7 @@ export default function System() {
     const h = window.location.hash.replace('#', '') as Tab
     return tabsAvailable.find(t => t.id === h)?.id ?? tabsAvailable[0]?.id ?? 'settings'
   })
+  const server = useServerVersion()
   const onTab = (t: Tab) => { setTab(t); window.history.replaceState(null, '', `#${t}`) }
 
   if (tabsAvailable.length === 0) {
@@ -92,6 +94,15 @@ export default function System() {
         </div>
       </div>
 
+      {/* Nothing new for so long can mean that somebody holds updates back. */}
+      {server && Date.now() - Date.parse(server.date) > 60 * 86_400_000 && (
+        <WarningCallout
+          tone="info"
+          className="mb-6"
+          title={`This server is version ${server.version} of ${server.date}`}
+          description="That is more than 60 days ago. Compare it with the newest version on https://access.proidentity.cloud and update the server if there is a newer one."
+        />
+      )}
       {tab === 'settings' && <SettingsTab />}
       {tab === 'notifications' && <NotificationsTab />}
       {tab === 'roles'    && <RolesTab />}
@@ -99,8 +110,22 @@ export default function System() {
       {tab === 'denials'  && <DenialsTab />}
       {tab === 'audit'    && <AuditTab />}
       {tab === 'reports'  && <ReportsTab />}
+
+      <p className="mt-10 text-xs text-muted-foreground">
+        {server && <>ProIdentity Access server {server.version} of {server.date} · </>}
+        Fonts: <a className="underline" href="/licenses/FiraSans.txt" target="_blank" rel="noreferrer">Fira Sans</a>
+        {' and '}<a className="underline" href="/licenses/FiraCode.txt" target="_blank" rel="noreferrer">Fira Code</a>, SIL Open Font License
+      </p>
     </div>
   )
+}
+
+/** Version and day of this server's release. Only full admins may ask for it. */
+function useServerVersion() {
+  const fullAdmin = useAuthStore(s => !!s.user?.is_admin)
+  const [server, setServer] = useState<{ version: string; date: string }>()
+  useEffect(() => { if (fullAdmin) api.serverVersion().then(setServer).catch(() => {}) }, [fullAdmin])
+  return server
 }
 
 /** Returns only the tabs the current user has permission to view. */
@@ -856,6 +881,7 @@ function SettingsTab() {
                   className="font-mono text-sm"
                 />
               )}
+              {def.key === 'push_auth_api_key' && <ApiKeyNote saved={saved} />}
             </div>
           </div>
         ))}

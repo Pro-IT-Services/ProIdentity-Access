@@ -78,6 +78,8 @@ type App struct {
 
 	quitForUpdate sync.Once // quit once when the service starts installing an update
 	atExit        func()    // the very last thing the app does, set by an uninstall
+
+	remote remotePart // see remote_off.go
 }
 
 func NewApp() *App {
@@ -716,7 +718,8 @@ func (a *App) ManagedSaveServerURL(serverURL string) error {
 	a.mMu.Unlock()
 	finish()
 
-	if info, err := managed.NewClient(serverURL, "").GetInfo(); err == nil {
+	info, err := managed.NewClient(serverURL, "").GetInfo()
+	if err == nil {
 		a.mMu.Lock()
 		if info.VPNName != "" {
 			a.mSettings.VPNName = info.VPNName
@@ -727,6 +730,19 @@ func (a *App) ManagedSaveServerURL(serverURL string) error {
 
 	a.mMu.Lock()
 	defer a.mMu.Unlock()
+	if own := (*managed.OwnCertificateError)(nil); errors.As(err, &own) {
+		return errors.Join(a.mSettings.Save(), own)
+	}
+	return a.mSettings.Save()
+}
+
+// ManagedTrustCertificate is for a server without a domain: the person has compared this code with the one that the server prints.
+func (a *App) ManagedTrustCertificate(host, code string) error {
+	c := managed.OwnCertificate{Host: host, Code: code}
+	c.Trust()
+	a.mMu.Lock()
+	defer a.mMu.Unlock()
+	a.mSettings.OwnCertificate = &c
 	return a.mSettings.Save()
 }
 
@@ -962,6 +978,7 @@ func (a *App) endSignInLocked(ranOut bool) (finish func()) {
 	a.mSettings.IsAdmin = false
 
 	return func() {
+		a.remote.signedOut()
 		a.setServerUp() // nothing is checking it any more, so don't keep warning
 		a.endAssignedOpenVPN()
 		var sessionIDs, profileIDs []string

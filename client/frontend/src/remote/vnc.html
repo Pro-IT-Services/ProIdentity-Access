@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>VNC</title>
+    <style>
+      /* The colours of the app: ../index.css and remote.css. */
+      :root { color-scheme: dark; --background: 220 14% 7%; --card: 222 16% 10%; --foreground: 210 20% 96%; --muted: 215 14% 56%; --secondary: 222 14% 14%; --primary: 217 91% 60%; --on-primary: 222 24% 8%; --border: 222 14% 18% }
+      :root.light { color-scheme: light; --background: 210 20% 98%; --card: 0 0% 100%; --foreground: 222 24% 14%; --muted: 215 14% 38%; --secondary: 214 20% 92%; --primary: 217 85% 46%; --on-primary: 0 0% 100%; --border: 214 16% 85% }
+      * { box-sizing: border-box; margin: 0 }
+      html, body { height: 100%; overflow: hidden }
+      body { display: flex; flex-direction: column; font: 13px/1.45 -apple-system, 'Segoe UI Variable Text', 'Segoe UI', sans-serif; background: hsl(var(--background)); color: hsl(var(--foreground)) }
+      button, input { font: inherit; color: inherit; border-radius: 6px; border: 1px solid hsl(var(--border)); height: 34px; padding: 0 12px; background: hsl(var(--background)) }
+      button { font-weight: 600; cursor: pointer }
+      button:focus-visible, input:focus-visible { outline: 2px solid hsl(var(--primary)); outline-offset: 1px }
+      nav { display: flex; justify-content: flex-end; padding: 3px 8px; border-bottom: 1px solid hsl(var(--border)); background: hsl(var(--card)) }
+      nav button { height: 26px; border: 0; background: none; font-weight: 400; color: hsl(var(--muted)) }
+      nav button:hover { background: hsl(var(--secondary)); color: hsl(var(--foreground)) }
+      #screen { flex: 1; min-height: 0 }
+      #middle { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; color: hsl(var(--muted)) }
+      form { width: 340px; padding: 20px; border-radius: 8px; border: 1px solid hsl(var(--border)); background: hsl(var(--card)); color: hsl(var(--foreground)) }
+      form b { display: block; font-size: 14px }
+      form p { margin-top: 6px; color: hsl(var(--muted)) }
+      label { display: block; margin-top: 12px; font-size: 12px; font-weight: 600 }
+      input { display: block; width: 100%; margin-top: 5px; font-weight: 400 }
+      form button { display: block; margin: 16px 0 0 auto; border: 0; background: hsl(var(--primary)); color: hsl(var(--on-primary)) }
+      [hidden] { display: none !important }
+    </style>
+  </head>
+  <body>
+    <nav hidden></nav>
+    <div id="screen"></div>
+    <div id="middle"><span id="says" role="status"></span>
+      <form hidden><b id="title"></b><p id="danger"></p><label id="who" hidden><span></span><input name="user" autocomplete="off" spellcheck="false" /></label><label id="secret"><span></span><input name="password" type="password" autocomplete="off" /></label><button id="go"></button></form></div>
+    <script type="module" src="./vnc.ts"></script>
+  </body>
+</html>

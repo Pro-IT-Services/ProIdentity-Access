@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"wg-client/internal/ipc"
 )
 
 func TestLangFromLANGID(t *testing.T) {
@@ -116,5 +118,32 @@ func TestSessionExpiredIsSaidInTheSameWords(t *testing.T) {
 		if want := "'app.sessionExpired': '" + trIn(lang, "err.sessionExpired") + "',"; err != nil || !strings.Contains(string(src), want) {
 			t.Errorf("%s.ts doesn't have %s (%v)", lang, want, err)
 		}
+	}
+}
+
+// What the service says is English. Only the texts that people can do something about
+// are translated.
+func TestUpdateTextsInTheUsersLanguage(t *testing.T) {
+	saved := uiLangOverride
+	defer func() { uiLangOverride = saved }()
+	for text, key := range map[string]string{ipc.UpdateUnknownKey: "err.updateUnknownKey", ipc.UpdateKeysDamaged: "err.updateKeysDamaged"} {
+		seen := map[string]string{}
+		for _, lang := range []string{langEN, langSK, langCS, langPL, langHU, langDE, langIT, langES} {
+			uiLangOverride = lang
+			st := inUsersLanguage(&ipc.UpdateState{Error: text, Warning: text})
+			if st.Error != trIn(lang, key) || st.Warning != st.Error {
+				t.Errorf("%s: %+v", lang, st)
+			}
+			if other, ok := seen[st.Error]; ok {
+				t.Errorf("%s has the text of %s", lang, other)
+			}
+			seen[st.Error] = lang
+			if lang == langEN && st.Error != text {
+				t.Errorf("the service says %q, the app %q", text, st.Error)
+			}
+		}
+	}
+	if got := updateText("another problem"); got != "another problem" {
+		t.Errorf("%q", got)
 	}
 }

@@ -18,7 +18,14 @@ import (
 func main() {
 	install := flag.Bool("install", false, "Install the daemon as a system service")
 	uninstall := flag.Bool("uninstall", false, "Uninstall the system service")
+	version := flag.Bool("version", false, "Show the version and the keys its updates are checked with")
 	flag.Parse()
+
+	updatesDir := filepath.Join(filepath.Dir(configStorageDir()), "updates")
+	if *version {
+		daemon.ShowVersion(os.Stdout, updatesDir)
+		return
+	}
 
 	if *install {
 		exe, _ := os.Executable()
@@ -77,7 +84,7 @@ func main() {
 
 	// Client updates are downloaded, verified and installed by this service
 	// (LocalSystem / root), so users without admin rights can update.
-	updater := daemon.NewUpdater(filepath.Join(filepath.Dir(storageDir), "updates"),
+	updater := daemon.NewUpdater(updatesDir,
 		func(evt ipc.Event) { server.Broadcast(evt) },
 		func() []ipc.Principal { return server.ConnectedPrincipals() })
 	server.SetUpdater(updater)

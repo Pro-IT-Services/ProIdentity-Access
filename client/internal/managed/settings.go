@@ -27,6 +27,8 @@ type Settings struct {
 	Mode             string `json:"mode,omitempty"` // "standalone" or "managed"
 	SetupDone        bool   `json:"setup_done,omitempty"`
 	ImportsOff       bool   `json:"imports_off,omitempty"` // the administrator turned off imports, as last heard
+
+	OwnCertificate *OwnCertificate `json:"own_certificate,omitempty"` // the one that the person has confirmed
 }
 
 type settingsDisk struct {
@@ -43,6 +45,8 @@ type settingsDisk struct {
 	Mode             string `json:"mode,omitempty"`
 	SetupDone        bool   `json:"setup_done,omitempty"`
 	ImportsOff       bool   `json:"imports_off,omitempty"`
+
+	OwnCertificate *OwnCertificate `json:"own_certificate,omitempty"`
 }
 
 func (d settingsDisk) toSettings() *Settings {
@@ -59,6 +63,7 @@ func (d settingsDisk) toSettings() *Settings {
 		Mode:             d.Mode,
 		SetupDone:        d.SetupDone,
 		ImportsOff:       d.ImportsOff,
+		OwnCertificate:   d.OwnCertificate,
 	}
 }
 
@@ -77,8 +82,13 @@ func (s *Settings) disk() settingsDisk {
 		Mode:        s.Mode,
 		SetupDone:   s.SetupDone,
 		ImportsOff:  s.ImportsOff,
+
+		OwnCertificate: s.OwnCertificate,
 	}
 }
+
+// DataName is the name of the app's folder on a Mac.
+var DataName = "ProIdentity"
 
 func settingsPath() string {
 	var dir string
@@ -86,7 +96,7 @@ func settingsPath() string {
 	case "windows":
 		dir = filepath.Join(os.Getenv("APPDATA"), "ProIdentity")
 	case "darwin":
-		dir = filepath.Join(os.Getenv("HOME"), "Library", "Application Support", "ProIdentity")
+		dir = filepath.Join(os.Getenv("HOME"), "Library", "Application Support", DataName)
 	default:
 		dir = filepath.Join(os.Getenv("HOME"), ".config", "proidentity")
 	}
@@ -109,6 +119,9 @@ func LoadSettings() (*Settings, error) {
 		return &Settings{}, nil
 	}
 	s := d.toSettings()
+	if s.OwnCertificate != nil {
+		s.OwnCertificate.Trust()
+	}
 	if err := s.loadSecrets(); err != nil {
 		return nil, err
 	}

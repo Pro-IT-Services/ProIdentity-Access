@@ -137,6 +137,9 @@ export namespace ipc {
 	    notes?: string;
 	    progress?: number;
 	    error?: string;
+	    needs_system?: string;
+	    warning?: string;
+	    old_info?: string;
 	
 	    static createFrom(source: any = {}) {
 	        return new UpdateState(source);
@@ -152,6 +155,9 @@ export namespace ipc {
 	        this.notes = source["notes"];
 	        this.progress = source["progress"];
 	        this.error = source["error"];
+	        this.needs_system = source["needs_system"];
+	        this.warning = source["warning"];
+	        this.old_info = source["old_info"];
 	    }
 	}
 

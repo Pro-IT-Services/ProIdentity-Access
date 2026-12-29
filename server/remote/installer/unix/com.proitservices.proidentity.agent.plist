@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.proitservices.proidentity.agent</string>
+	<!-- The starter stays root and has no network. The version of the agent that it runs reads the private SSH
+	     host keys and becomes _proidentityagent before it sends or receives anything. -->
+	<key>ProgramArguments</key>
+	<array>
+		<string>/Library/ProIdentity Agent/bin/agent</string>
+		<string>starter</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>ExitTimeOut</key>
+	<integer>25</integer>
+	<!-- Otherwise macOS slows it down like work in the background, and people type through it. -->
+	<key>ProcessType</key>
+	<string>Interactive</string>
+	<!-- 0077 -->
+	<key>Umask</key>
+	<integer>63</integer>
+	<key>HardResourceLimits</key>
+	<dict>
+		<key>Core</key>
+		<integer>0</integer>
+	</dict>
+</dict>
+</plist>

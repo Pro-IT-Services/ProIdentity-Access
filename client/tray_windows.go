@@ -108,114 +108,6 @@ func buildTrayMenu() {
 	setConnectionTooltip(state)
 	systray.ResetMenu()
 	addBottomItems(ctx)
-	return
-
-	hasItems := false
-
-	if trayApp == nil {
-		addPlaceholder()
-		addBottomItems(ctx)
-		return
-	}
-
-	// ── Managed servers ───────────────────────────────────────────────────
-	mc, connected := trayApp.trayManagedClient()
-	if mc != nil {
-		servers, err := mc.ListServers()
-		if err == nil {
-			seenServers := make(map[string]struct{}, len(servers))
-			for _, srv := range servers {
-				srv := srv
-				key := srv.ID
-				if key == "" {
-					key = srv.Name
-				}
-				if _, ok := seenServers[key]; ok {
-					continue
-				}
-				seenServers[key] = struct{}{}
-
-				isConnected := connected[srv.ID]
-				item := systray.AddMenuItem(srv.Name, "")
-				if isConnected {
-					item.Check()
-				}
-				go func() {
-					for {
-						select {
-						case <-ctx.Done():
-							return
-						case <-item.ClickedCh:
-							if isConnected {
-								trayApp.ManagedDisconnectServer(srv.ID)
-								signalTrayRefresh()
-							} else if trayCtx != nil {
-								wailsruntime.WindowShow(trayCtx)
-								wailsruntime.WindowSetAlwaysOnTop(trayCtx, true)
-								wailsruntime.WindowSetAlwaysOnTop(trayCtx, false)
-								wailsruntime.EventsEmit(trayCtx, "tray:connect-server", srv.ID)
-							}
-						}
-					}
-				}()
-				hasItems = true
-			}
-		}
-	}
-
-	// ── Standalone daemon tunnels ─────────────────────────────────────────
-	if trayApp.client.IsConnected() {
-		tunnels, _ := trayApp.client.ListTunnels()
-		hiddenDaemonTunnels := trayApp.trayDaemonTunnelIDsHiddenFromStandalone()
-		seenTunnels := make(map[string]struct{}, len(tunnels))
-		for _, t := range tunnels {
-			t := t
-			if t.IsManaged || hiddenDaemonTunnels[t.ID] {
-				continue
-			}
-			key := t.ID
-			if key == "" {
-				key = t.Name
-			}
-			if _, ok := seenTunnels[key]; ok {
-				continue
-			}
-			seenTunnels[key] = struct{}{}
-
-			item := systray.AddMenuItem(tunnelLabel(t), "")
-			switch t.Status {
-			case ipc.StatusConnected:
-				item.Check()
-			case ipc.StatusConnecting, ipc.StatusError:
-				item.Disable()
-			}
-			go func() {
-				for {
-					select {
-					case <-ctx.Done():
-						return
-					case <-item.ClickedCh:
-						if t.Status == ipc.StatusConnected {
-							trayApp.client.DisconnectTunnel(t.ID)
-						} else {
-							trayApp.ConnectTunnel(t.ID) // not one that is being shared
-						}
-					}
-				}
-			}()
-			hasItems = true
-		}
-	}
-
-	if !hasItems {
-		addPlaceholder()
-	}
-	addBottomItems(ctx)
-}
-
-func addPlaceholder() {
-	item := systray.AddMenuItem(tr("tray.noTunnels"), "")
-	item.Disable()
 }
 
 func addBottomItems(ctx context.Context) {
@@ -239,7 +131,7 @@ func addBottomItems(ctx context.Context) {
 		case <-mQuit.ClickedCh:
 			systray.Quit()
 			if trayCtx != nil {
-				wailsruntime.Quit(trayCtx)
+				quit(trayCtx)
 			}
 		}
 	}()
@@ -257,17 +149,6 @@ func showFromTray() {
 	// Briefly on top gets the window past the OS focus-steal guard.
 	wailsruntime.WindowSetAlwaysOnTop(trayCtx, true)
 	wailsruntime.WindowSetAlwaysOnTop(trayCtx, false)
-}
-
-func tunnelLabel(t ipc.TunnelInfo) string {
-	switch t.Status {
-	case ipc.StatusConnecting:
-		return t.Name + "…"
-	case ipc.StatusError:
-		return t.Name + " ⚠"
-	default:
-		return t.Name
-	}
 }
 
 // ── App integration ───────────────────────────────────────────────────────────

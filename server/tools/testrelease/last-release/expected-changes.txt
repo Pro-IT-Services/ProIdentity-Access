@@ -1,0 +1,6 @@
+# K19: what may differ from the last release in firewall.txt and routes.txt, each line with
+# its reason behind a #. After a release both files are written anew, and this list is empty:
+#
+#   - a line that is gone  # why
+#   + a line that is new  # why
++ GET /api/v1/admin/version  # 0.7.40: the panel shows admins the version and its day

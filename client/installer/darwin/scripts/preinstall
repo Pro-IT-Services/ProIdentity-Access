@@ -6,6 +6,19 @@ OLD_DAEMON_PLIST=/Library/LaunchDaemons/com.proidentity.app.plist
 AGENT_PLIST=/Library/LaunchAgents/com.proitservices.proidentity.access-ui.plist
 OLD_AGENT_PLIST=/Library/LaunchAgents/com.proidentity.app-ui.plist
 
+# The package itself already says which macOS it needs (requirements.plist). This is the
+# second lock, before anything is stopped: the installed version has to go on running.
+MIN_MACOS=13.0
+MACOS=$(/usr/bin/sw_vers -productVersion)
+if awk -v have="$MACOS" -v need="$MIN_MACOS" 'BEGIN {
+    split(have, h, "."); split(need, n, ".")
+    for (i = 1; i <= 3; i++) if (h[i] + 0 != n[i] + 0) exit !(h[i] + 0 < n[i] + 0)
+    exit 1
+}'; then
+    echo "ProIdentity Access needs macOS $MIN_MACOS or newer. This Mac has macOS $MACOS. Nothing was changed, the installed version goes on working." >&2
+    exit 1
+fi
+
 # Unload existing daemon before overwriting the binary
 for plist in "$DAEMON_PLIST" "$OLD_DAEMON_PLIST"; do
     if [ -f "$plist" ]; then

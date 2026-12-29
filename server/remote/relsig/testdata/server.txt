@@ -1,0 +1,7 @@
+proidentity-server-release-v1
+system:11:linux-amd64
+version:6:0.7.40
+date:20:2027-01-15T10:00:00Z
+file:51:ProIdentity-Access-Server-0.7.40-linux-amd64.tar.gz
+size:8:55574528
+sha256:64:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210

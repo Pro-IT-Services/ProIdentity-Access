@@ -133,6 +133,9 @@ func disconnectReason(reason string) string {
 	return ""
 }
 
+// Tell is for a part of this server whose messages no single admin may switch off. See notify.Important.
+func (s *Server) Tell(title string, lines, people []string) error { return s.notify.Important(title, lines, people) }
+
 // StartBackground starts the work that outlives requests.
 func (s *Server) StartBackground(ctx context.Context) {
 	s.notify.Start(ctx)

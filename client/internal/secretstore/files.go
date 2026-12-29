@@ -35,8 +35,23 @@ func secretDir() (string, error) {
 	return filepath.Join(dir, "ProIdentity", "secrets"), nil
 }
 
+// LocalPrefix begins the names of secrets that stay on this computer: on Windows they lie in the local part of the profile, which isn't copied to
+// a file server or to other computers.
+const LocalPrefix = "local-"
+
+func localDir() (string, error) {
+	dir, err := os.UserCacheDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "ProIdentity", "secrets"), nil
+}
+
 func secretPath(name string) (string, error) {
 	dir, err := secretDir()
+	if strings.HasPrefix(name, LocalPrefix) {
+		dir, err = localDir()
+	}
 	if err != nil {
 		return "", err
 	}
@@ -94,21 +109,22 @@ func readSecretFile(name string) ([]byte, error) {
 	return data, err
 }
 
-func listSecretFiles() ([]string, error) {
-	dir, err := secretDir()
-	if err != nil {
-		return nil, err
-	}
+func listSecretFiles() (names []string, err error) {
 	filesMu.Lock()
 	defer filesMu.Unlock()
-	files, err := os.ReadDir(dir)
-	if err != nil && !os.IsNotExist(err) {
-		return nil, err
-	}
-	var names []string
-	for _, f := range files {
-		if name, ok := strings.CutSuffix(f.Name(), ".bin"); ok && !isDeleted(filepath.Join(dir, f.Name())) {
-			names = append(names, name)
+	for _, where := range []func() (string, error){secretDir, localDir} {
+		dir, err := where()
+		if err != nil {
+			return nil, err
+		}
+		files, err := os.ReadDir(dir)
+		if err != nil && !os.IsNotExist(err) {
+			return nil, err
+		}
+		for _, f := range files {
+			if name, ok := strings.CutSuffix(f.Name(), ".bin"); ok && !isDeleted(filepath.Join(dir, f.Name())) {
+				names = append(names, name)
+			}
 		}
 	}
 	return names, nil

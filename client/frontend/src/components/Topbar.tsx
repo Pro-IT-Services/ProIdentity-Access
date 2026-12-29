@@ -21,9 +21,11 @@ interface TopbarProps {
   /** Shown only when the person has at least one dashboard. */
   onToggleDashboard?: () => void
   dashboardActive?: boolean
+  /** One more view, only in some builds (remote-off.tsx). */
+  remote?: { title: string; icon: React.ElementType; active: boolean; onToggle: () => void }
 }
 
-export function Topbar({ onImport, canImport = true, onSettings, onSignIn, onSignOut, onOpenConnections, onOpenConfig, configEnabled, onToggleDashboard, dashboardActive }: TopbarProps) {
+export function Topbar({ onImport, canImport = true, onSettings, onSignIn, onSignOut, onOpenConnections, onOpenConfig, configEnabled, onToggleDashboard, dashboardActive, remote }: TopbarProps) {
   const { daemonOnline } = useTunnelStore()
   const conns = useActiveConnections()
   const { settings } = useManagedStore()
@@ -88,6 +90,7 @@ export function Topbar({ onImport, canImport = true, onSettings, onSignIn, onSig
         {onToggleDashboard && (
           <TextButton onClick={onToggleDashboard} icon={LayoutGrid} label={t('dash.title')} active={dashboardActive} />
         )}
+        {remote && <TextButton onClick={remote.onToggle} icon={remote.icon} label={remote.title} active={remote.active} />}
         <TextButton onClick={onOpenConnections} icon={ListTree} label={t('common.connections')} highlight />
         {canImport && <TextButton onClick={onImport} icon={Plus} label={t('topbar.import')} compact />}
         <TextButton onClick={onSettings} icon={Settings} label={t('common.settings')} compact />

@@ -11,6 +11,8 @@ User=root
 Group=root
 WorkingDirectory=/opt/proidentity
 EnvironmentFile=-/etc/proidentity/proidentity.env
+# The command proidentity, also for a server that an updater from before 0.8.0 has brought here.
+ExecStartPre=-/bin/sh -c '[ -e /usr/local/bin/proidentity ] || ln -s /opt/proidentity/install-release.sh /usr/local/bin/proidentity'
 ExecStart=/opt/proidentity/bin/proidentity /etc/proidentity/config.yaml
 Restart=on-failure
 RestartSec=5

@@ -1,0 +1,40 @@
+# /etc/systemd/system/proidentity-agent.service
+[Unit]
+Description=ProIdentity Access agent
+Documentation=https://access.proidentity.cloud
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+# The starter stays root and has no network. The version of the agent that it runs reads the private SSH host
+# keys and becomes the user proidentity-agent before it sends or receives anything. These two are what root
+# needs for that. If that version hangs, the starter may not end it: it ends itself, and systemd takes both away.
+ExecStart=/opt/proidentity-agent/bin/agent starter
+Restart=always
+RestartSec=5
+TimeoutStopSec=25
+# Only the starter hears that it should stop, and it ends the version. One that ended first would count as a crash.
+KillMode=mixed
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID
+NoNewPrivileges=yes
+# With AF_NETLINK the agent asks which addresses this device has, so that nobody is led to the device itself. With
+# AF_UNIX the starter has systemd take the agent away. The agent itself gives that up.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+# seccomp: with it the agent gives up local sockets. Not every systemd has it in this group, 255 doesn't.
+SystemCallFilter=@system-service seccomp
+SystemCallErrorNumber=EPERM
+UMask=0077
+LimitCORE=0
+LimitNOFILE=1024
+MemoryMax=512M
+# Nothing that needs a namespace, like ProtectSystem=: some containers refuse that. The user
+# has no rights outside its own folder anyway.
+
+[Install]
+WantedBy=multi-user.target

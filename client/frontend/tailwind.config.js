@@ -1,7 +1,8 @@
 /** @type {import('tailwindcss').Config} */
 export default {
   darkMode: ['class'],
-  content: ['./index.html', './src/**/*.{js,ts,jsx,tsx}'],
+  // Without the classes of remote management in normal builds, see vite.config.ts.
+  content: ['./index.html', './src/**/*.{js,ts,jsx,tsx}', ...(process.env.PROIDENTITY_REMOTE === '1' ? [] : ['!./src/remote/**'])],
   theme: {
     extend: {
       fontFamily: {

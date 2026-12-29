@@ -1,6 +1,6 @@
 # Versioning
 
-Current version: **0.7.39**
+Current version: **0.8.0**
 
 Version is defined in `wails.json` → `info.productVersion`.  
 The build script (`build.ps1` / `build.bat`) reads it from there automatically.
@@ -33,10 +33,12 @@ git commit -m "Bump version to 0.7.13"
 
 | Version | Type    | Description                                                  |
 |---------|---------|--------------------------------------------------------------|
+| 0.8.0   | minor   | Remote management (beta, switched off until an admin switches it on in the panel): screen, Remote Desktop, terminal, files and web pages of the company's computers, confirmed with a security key (YubiKey) or the code from the phone, recorded, with a warning at the computer. The guide opens from Settings. Built with Go 1.27: needs macOS 13. Apps before 0.7.40 go over that one by themselves |
 | 0.7.36  | patch   | Waking from sleep: VPN sessions are checked right away, dead tunnels are removed (with a message) and stale network connections dropped, so connecting and push approval no longer hang after sleep. |
 | 0.7.37  | patch   | Security fixes: safer data folders and updates (Windows also checks our company signature), the service restarts after a crash and can no longer be blocked by another program, safer OpenVPN on macOS, links and tiles are checked before opening, a VPN that still works is kept after sleep even if the server doesn't answer, and saved tunnels are kept when the old version is uninstalled first (the service copies them and notes it in the Windows event log). OpenVPN connects again after a lost connection. macOS: DNS servers of WireGuard and OpenVPN connections are used, the window moves by its top bar, network share tiles open, imported OpenVPN profiles can be deleted, uninstalling finishes and removes the sign-in, a failed update is reported, and the installer always replaces the old app and closes one opened by hand. |
 | 0.7.38  | patch   | Approval on the phone: when no request could be sent, the app says so with the server's reason and offers the code, instead of "Expired". It keeps waiting through a short network failure, waits the full two minutes, can ask again, and shows the real reason when connecting fails after the approval. The server no longer counts a code as wrong when ProIdentity can't check it. |
 | 0.7.39  | patch   | Imported WireGuard profiles: the person chooses between "On all my devices" and "Only on this device", can share one later, and sees where each one is. Windows, macOS, Android and iPhone follow the same rules. Signing out, another server or another person ends everything that came with the sign-in, also connections of assigned OpenVPN profiles, and deletes their saved passwords. A saved OpenVPN password is shown and can be deleted. Uninstalling from Settings works in Windows and can keep the imported tunnels. An imported profile that can't be saved or deleted is reported, and profile files with sections in any order are read completely. |
+| 0.7.40  | patch   | Updates only with the new release key, from the user's own server; says when the system is too old for updates. The bridge for older apps, last version for macOS 12 |
 | 0.7.35  | patch   | OpenVPN: a working connection no longer stays on Connecting and gets stopped after 90 s when OpenVPN's state notifications are lost; "Can't reach the VPN server" is cleared once the server answers. |
 | 0.7.34  | patch   | Desktop dashboard: the lock on needs-VPN tiles opens in green on the office network and in blue when connected over the VPN. |
 | 0.7.33  | minor   | Disable VPN on local network: per VPN server, admins set office public addresses, subnets and an address to reach; on that network the apps say the VPN is not needed (with Connect anyway) and needs-VPN dashboard tiles open directly. The tray icon opens the full app window. |
@@ -79,36 +81,50 @@ verifies it and installs it, so users without admin rights can update. The servi
 checks every 10 minutes and shows the prompt to every signed-in user, opening the
 app if it isn't running; Later postpones for 24 hours (not for mandatory updates).
 
-Every update is signed with the **release signing key**. The service installs
-only packages whose manifest is signed with that key, built for its platform,
-and newer than the installed version.
+For every installer the **release key** signs a short text with system, version, date,
+lowest system, file name, size and SHA-256 (package `relsig`, the same files as in the
+server). The feed (`latest.json`) holds one to three of them. The service installs only a
+package whose text is signed with the key that counts, made for its system, and newer than
+the installed version.
 
-- Private key: `%USERPROFILE%\.proidentity\update-signing.key` (or `$PROIDENTITY_UPDATE_KEY`).
-  Keep a backup in the password manager. If it is lost, existing installs can't
-  verify new updates and must be updated by hand once.
-- Public key: `internal/update/manifest.go` → `ReleasePublicKey`.
+- The release key is a pair: Ed25519 in a hardware key, and ML-DSA-65 in a file.
+  Programs check both signatures. Only 0.7.40, built with Go 1.26, checks the first one and
+  looks whether the other one is there. The public halves are in `relsig/keys.go`. A program
+  without them accepts no update.
+- If the key is ever replaced, a list signed by the offline key says so. It comes with the
+  feed and is kept in `updates/release-keys.txt` beside the saved tunnels.
+- The package comes only from the user's own server: its address is a path there, and
+  redirects to another host or port are refused.
+- A server that has offered a version can't offer an older one later. If its newest
+  signed information is more than 60 days old, the settings page says so. If the release
+  key is replaced, both start anew: what a stolen key has signed can't hold up updates.
+- If a version needs a newer system, the app says so once and takes the last version
+  that fits. The lowest macOS is in `installer/darwin/requirements.plist`. Windows 11
+  calls itself 10.0 too: its lowest number is 10.0.22000. On Windows Server the app
+  names the server version: Server 2025 for this number.
+- `"ProIdentity Daemon.exe" --version`, on macOS `/Library/ProIdentity/proidentity-daemon
+  --version`, shows the version, the short codes of both keys and the number of the list.
+
+Apps before 0.7.40 know another key. The feed leads them to 0.7.40 first, for ever, and
+0.7.40 to the newest version.
 
 On Windows the service also checks the installer's own (Authenticode) signature,
 from 0.7.37 on: it must be valid and made in the name of the company in
 `internal/daemon/authenticode_windows.go` (`updatePublisher`). If the company's name
 in the certificate ever changes, release a version that accepts both names first.
 A PC that has no root certificate for these signatures and can't download it (then
-the service's own signature doesn't hold there either) goes by the release signing
+the service's own signature doesn't hold there either) goes by the release
 key alone, or it could never update again.
 
-**Windows.** `build.ps1` builds the MSI and publishes it automatically.
-The build fails if the signing key is missing. An unsigned test build
-(`-SkipSign -SkipServerPackage`) stays out of the feed; only such a build accepts an
-unsigned installer as an update.
+**Windows.** `build.ps1` builds the MSI with our company's signature. **macOS.** Build the
+`.pkg` on the Mac with `build.sh`. Both stop if the finished service lacks the release keys
+or contains a test key (`tools/relcheck`). The date of the app is that of the commit.
 
-**macOS.** Build the `.pkg` on the Mac (`build.sh`), copy it to this machine, then:
+Neither signs an update for the installed apps. That is a step of the release, with the
+hardware key: `relsign`, in the release repository. It writes the feed in
+`server/internal/api/client_updates/<platform>/`, which is embedded in the server program:
+**rebuild and deploy the server** to release the update.
 
-```
-.\publish-update.ps1 -File ProIdentity-Access-0.7.3.pkg -Platform darwin-arm64
-```
-
-Options: `-Mandatory` (users can't postpone), `-Notes "..."` (shown in the prompt).
-
-The feed lives in `server/internal/api/client_updates/<platform>/` and is embedded
-in the server binary: **rebuild and deploy the server** to release the update.
-Clients up to 0.7.0 only show a notice; from 0.7.2 on, updates install themselves.
+For tests there are public keys in `relsig/testdata`: `build.ps1 -SkipSign -TestKeys` and
+`build.sh --test-keys`. Such a build takes updates that anybody can sign, so it is never
+for people. Only a build with `-SkipSign` accepts an unsigned installer as an update.

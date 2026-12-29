@@ -4,6 +4,8 @@
   const scenario = window.__scenario
   const calls = window.__calls = []
   const seen = window.__seen = [] // every text the page has shown
+  const blocked = window.__blocked = [] // what the content policy didn't allow
+  document.addEventListener('securitypolicyviolation', e => blocked.push(`${e.effectiveDirective} ${e.blockedURI}`))
   const handlers = {}
   window.runtime = new Proxy({}, {
     get: (_, name) => name === 'EventsOn' || name === 'EventsOnMultiple'
@@ -63,7 +65,14 @@
       if (!state.signedIn) throw new Error('not logged in')
       return scenario.servers ? [{ id: 's1', name: 'Office', endpoint: 'vpn.example.com', port: 51820, public_key: '', subnet: '10.0.0.0/24' }] : []
     },
-    ManagedActiveServers: () => [],
+    ManagedActiveServers: () => state.tunnels.filter(t => t.id.startsWith('managed-') && t.status === 'connected').map(t => t.id.slice(8)),
+    ManagedConnectServer: async (id, name) => {
+      await answer('connectServer')
+      const t = tunnel(`managed-${id}`, name, 'connected', ['10.0.0.7/32'])
+      state.tunnels.push(t)
+      emit('tunnel.changed', { ...t })
+      return { ...t }
+    },
     ManagedLocalNetwork: () => ({ servers: {}, checked_at: Date.now(), paused: false }),
     ManagedListWireGuardProfiles: () => [],
     ManagedListOpenVPNProfiles: async () => {
@@ -82,8 +91,9 @@
       await answer('forget')
       state.saved = false
     },
-    ManagedGetDashboards: () => ({ version: '1', dashboards: [], images: {}, servers: {} }),
+    ManagedGetDashboards: () => ({ version: '1', dashboards: scenario.dashboards || [], images: {}, servers: { s1: 'Office' } }),
     ManagedServerStatus: () => ({ reachable: true, host: 'vpn.example.com', down_since: 0, http_status: 0 }),
+    ManagedTrustCertificate: () => {},
     ManagedLogin: async name => {
       await answer('login')
       if (name !== state.user) signOut()
@@ -92,10 +102,16 @@
       return { username: name, is_admin: false, require_totp: false, totp_enabled: false }
     },
     ManagedLogout: signOut,
-    UpdateState: () => ({ state: 'idle', supported: true, current_version: '0.0.0' }),
+    UpdateState: () => ({ state: 'idle', supported: true, current_version: '0.0.0', ...scenario.update }),
+    CheckForUpdate: async () => {
+      await answer('checkUpdate')
+      return { state: 'up_to_date', supported: true, current_version: '0.0.0', ...scenario.update }
+    },
+    InstallUpdate: () => {},
+    SnoozeUpdate: () => {},
     UninstallApp: () => answer('uninstall'),
     IsDaemonRunning: () => true,
-    GetStats: id => ({ tunnel_id: id, rx_bytes: 0, tx_bytes: 0, last_handshake: 0 }),
+    GetStats: id => ({ tunnel_id: id, rx_bytes: 0, tx_bytes: 0, last_handshake: 0, ...scenario.stats }),
     ListTunnels: async () => {
       state.tunnels.reverse() // in another order each time, as the service gives them
       const list = state.tunnels.map(t => ({ ...t }))

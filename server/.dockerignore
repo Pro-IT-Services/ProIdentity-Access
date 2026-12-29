@@ -13,6 +13,8 @@ backups
 **/*.sql.gz.gpg
 **/*.key
 **/*.pem
+# Public certificates that belong to the program.
+!**/yubico-*.pem
 docker/*.tgz
 *.tgz
 source.tgz

@@ -469,6 +469,25 @@ const list = {
   },
 }
 
+// The picture of the app in the README of the public repository: --only "main view: connected" --shots <dir>
+const connected = {
+  'main view: connected': {
+    scenario: { servers: true },
+    async run(p) {
+      await sleep(1000) // it looks at the network first
+      await p.click(p.t('common.connect'))
+      await p.shows(p.t('common.disconnect'))
+      for (let i = 0, rx = 48e6, tx = 5e6; i < 25; i++) {
+        rx += 2e5 + 1.6e6 * Math.abs(Math.sin(i / 3))
+        tx += 5e4 + 3e5 * Math.abs(Math.cos(i / 4))
+        await p.evaluate(`window.__emit('stats.update', { tunnel_id: 'managed-s1', rx_bytes: ${Math.round(rx)}, tx_bytes: ${Math.round(tx)}, last_handshake: Math.floor(Date.now() / 1000) - 20 })`)
+        await sleep(100)
+      }
+      await p.shows('MB')
+    },
+  },
+}
+
 const refreshing = {
   'refresh: when the window or the list comes to the front': {
     scenario: { tunnels: [home] },
@@ -571,6 +590,29 @@ const leaving = {
       await p.shows(p.t('common.disconnect'))
     },
   },
+  'the server has a certificate of its own': {
+    scenario: { login: [
+      { err: 'own-certificate 192.168.1.10 QGWN-OYQU-B6TJ-FIKC false' }, { err: 'own-certificate 192.168.1.10 QGWN-OYQU-B6TJ-FIKC true' }, 'ok'] },
+    async run(p) {
+      await p.signInEnds()
+      await p.type('[role=dialog] input:not([type=password])', 'anna')
+      await p.type('[role=dialog] input[type=password]', 'x')
+      const signIn = () => p.evaluate(`[...document.querySelectorAll('[role=dialog] button')].findLast(b => b.innerText.trim() === ${JSON.stringify(p.t('common.signIn'))}).click()`)
+      await signIn()
+      await p.shows('QGWN-OYQU-B6TJ-FIKC')
+      await p.hides(p.t('cert.other'))
+      await p.picture('asked')
+      await p.evaluate(`document.querySelector('[role=alertdialog] button').click()`) // Cancel
+      await p.shows(p.t('cert.refused'))
+      await p.called('ManagedTrustCertificate', 0)
+      await signIn()
+      await p.shows(p.t('cert.other'))
+      await p.click(p.t('cert.same'))
+      await p.calledWith('ManagedTrustCertificate', '192.168.1.10', 'QGWN-OYQU-B6TJ-FIKC')
+      await p.called('ManagedLogin', 3)
+      await p.hides(p.t('cert.title'))
+    },
+  },
   'someone else signs in': {
     scenario: { tunnels: [['uconf:1', 'Private of Anna', 'connected'], home] },
     async run(p) {
@@ -615,6 +657,13 @@ const leaving = {
       await p.called('ListTunnels', 1) // for the ones that stay
     },
   },
+  'connected: the server ended the connection, for example for its update': {
+    scenario: { lang: 'sk', managed: true },
+    async run(p) {
+      await p.emit('session.revoked', 's1')
+      await p.shows('Server ukončil spojenie VPN, napríklad kvôli aktualizácii. Pre pokračovanie sa znova pripojte.')
+    },
+  },
   'a connected profile was deleted on another device': {
     scenario: { tunnels: [['uconf:1', 'Office lab', 'connected']] },
     async run(p) {
@@ -625,6 +674,122 @@ const leaving = {
       await p.emit('wgprofile.lost', { reason: '“Office lab” has changed on the server.' }) // stored again there
       await p.toast('“Office lab” has changed on the server.')
       await p.hides('undefined')
+    },
+  },
+}
+
+const tooOld = { state: 'system_too_old', current_version: '0.7.40', latest_version: '0.7.41', needs_system: 'macOS 13' }
+
+const fromTheAppAlone = {
+  'page: fonts of its own, nothing from outside': {
+    async run(p) {
+      await p.evaluate(`Promise.all(['400 14px Inter', '700 14px Inter', '400 12px "JetBrains Mono"', '600 12px "JetBrains Mono"'].map(f => document.fonts.load(f, 'aľščťžýáíéűőąęłß')))`)
+      const fonts = await p.evaluate(`[...document.fonts].map(f => f.family.replaceAll('"', '') + ' ' + f.status).join()`)
+      p.check(fonts === 'Inter loaded,JetBrains Mono loaded', fonts)
+      const from = await p.evaluate(`[...new Set(performance.getEntriesByType('resource').map(r => new URL(r.name).origin))].join()`)
+      p.check(from === await p.evaluate('location.origin'), `loaded from ${from}`)
+      // The policy is in force: a script in the page and any other address are blocked.
+      const ran = await p.evaluate(`(async () => {
+        const script = document.createElement('script')
+        script.textContent = 'window.__ran = true'
+        document.body.append(script)
+        await new Promise(done => setTimeout(done))
+        const tried = await fetch('https://192.0.2.1/').then(() => 'loaded', () => 'refused')
+        const picture = new Image()
+        picture.src = 'https://192.0.2.1/x.png'
+        await new Promise(done => { picture.onerror = done })
+        return [!!window.__ran, tried].join()
+      })()`)
+      p.check(ran === 'false,refused', ran)
+      const blocked = await p.evaluate('window.__blocked.splice(0).join()')
+      for (const kind of ['script-src-elem inline', 'connect-src https://192.0.2.1', 'img-src https://192.0.2.1']) p.check(blocked.includes(kind), `not blocked: ${kind}, only ${blocked}`)
+    },
+  },
+}
+
+const updates = {
+  'update: a system that is too old is told once per version': {
+    scenario: { update: tooOld },
+    async run(p) {
+      const body = p.t('update.systemBody', { version: '0.7.41', system: 'macOS 13' })
+      await p.shows(p.t('update.systemTitle'))
+      await p.shows(body)
+      p.check(!await p.has(p.t('update.now')) && !await p.has(p.t('update.later')), 'offers what this system cannot have')
+      await p.picture('told')
+      await p.click(p.t('common.close'))
+      await p.gone(p.t('update.systemTitle'))
+      await p.called('SnoozeUpdate', 0)
+      await p.emit('update.state', { supported: true, ...tooOld })
+      await sleep(300)
+      await p.hides(p.t('update.systemTitle'), 'told twice')
+      await p.clickInTopBar(p.t('common.settings')) // there it stays
+      await p.shows(p.t('update.stateSystem', { system: 'macOS 13' }))
+      await p.shows(body)
+      await p.click(p.t('settings.check'))
+      await p.called('CheckForUpdate', 1)
+      await sleep(300)
+      await p.hides(p.t('update.systemTitle'), 'told again after a check')
+      await p.emit('update.state', { supported: true, ...tooOld, latest_version: '0.7.42' })
+      await p.shows(p.t('update.systemTitle'))
+    },
+  },
+  'update: old information stands in the settings until there is a newer one': {
+    scenario: { update: { state: 'up_to_date', old_info: '2027-01-15T10:00:00Z', warning: 'The list is damaged.' } },
+    async run(p) {
+      const line = p.t('update.oldInfo', { date: '15 January 2027' })
+      await p.clickInTopBar(p.t('common.settings'))
+      await p.shows(line)
+      await p.shows('The list is damaged.')
+      const event = { state: 'up_to_date', supported: true, current_version: '0.7.40' } // for all users
+      await p.emit('update.state', event)
+      await sleep(200)
+      await p.shows(line)
+      // The administrator has updated the server: nobody has to press Check for that.
+      await p.evaluate('delete window.__scenario.update.old_info')
+      await p.emit('update.state', { ...event, state: 'available', latest_version: '0.7.50' })
+      await p.shows(p.t('settings.installVersion', { version: '0.7.50' }))
+      await p.gone(line)
+      await p.called('CheckForUpdate', 0)
+    },
+  },
+  'update: information that gets old while the app runs': {
+    scenario: { update: { state: 'up_to_date' } },
+    async run(p) {
+      const line = p.t('update.oldInfo', { date: '15 January 2027' })
+      const reopen = async () => {
+        await p.key('Escape')
+        await p.gone(p.t('settings.check'))
+        await p.clickInTopBar(p.t('common.settings'))
+        await p.shows(p.t('settings.check'))
+        await sleep(200)
+      }
+      await p.clickInTopBar(p.t('common.settings'))
+      await p.shows(p.t('settings.check'))
+      await sleep(200)
+      await p.hides(line)
+      await p.evaluate(`void (window.__scenario.update.old_info = '2027-01-15T10:00:00Z')`)
+      await reopen()
+      await p.shows(line)
+      await p.evaluate(`void (window.__scenario.update = { state: 'idle', supported: false })`) // the service doesn't run
+      await reopen()
+      await p.shows(line)
+      await p.shows(p.t('update.stateUpToDate')) // and nothing else has changed
+      await p.called('CheckForUpdate', 0)
+    },
+  },
+  'update: why a check failed': {
+    scenario: { update: { warning: 'The list is damaged.' }, checkUpdate: [{ err: 'Signed with a key this app does not know.' }, { err: 'The list is damaged.' }] },
+    async run(p) {
+      const times = () => p.evaluate(`document.body.innerText.split('The list is damaged.').length - 1`)
+      await p.clickInTopBar(p.t('common.settings'))
+      await p.click(p.t('settings.check'))
+      await p.shows('Signed with a key this app does not know.')
+      p.check(await times() === 1, 'the warning is gone')
+      await p.click(p.t('settings.check'))
+      await p.gone('Signed with a key this app does not know.')
+      await p.called('CheckForUpdate', 2)
+      await sleep(300)
+      p.check(await times() === 2, `the same text ${await times()} times`) // as every error: at the top and here
     },
   },
 }
@@ -654,6 +819,33 @@ for (const lang of Object.keys(texts)) {
       },
     }
   }
+  looks[`looks: updates, ${lang}`] = {
+    scenario: { lang, size: [784, 541], update: { ...tooOld, old_info: '2027-01-15T10:00:00Z' } },
+    async run(p) {
+      await p.shows(p.t('update.systemTitle'))
+      await p.picture('system')
+      const box = `(() => { const d = document.querySelector('[role=alertdialog]').lastElementChild; const r = d.getBoundingClientRect(); return r.top >= 0 && r.bottom <= innerHeight && d.scrollWidth <= d.clientWidth })()`
+      p.check(await p.evaluate(box), 'the message is larger than the window')
+      await p.click(p.t('common.close'))
+      await p.clickInTopBar(p.t('common.settings'))
+      await p.shows('2027')
+      await p.evaluate(`[...document.querySelectorAll('p')].find(e => e.innerText.includes('2027')).scrollIntoView({ block: 'center' })`)
+      await p.picture('settings')
+      p.check(!(await p.text()).match(/\{\w+\}/), 'a text has a gap')
+    },
+  }
+  looks[`looks: a certificate of its own, ${lang}`] = {
+    scenario: { lang, size: [784, 541], login: [{ err: 'own-certificate 192.168.1.10 QGWN-OYQU-B6TJ-FIKC true' }] },
+    async run(p) {
+      await p.signInEnds()
+      await p.type('[role=dialog] input:not([type=password])', 'anna')
+      await p.type('[role=dialog] input[type=password]', 'x')
+      await p.evaluate(`[...document.querySelectorAll('[role=dialog] button')].findLast(b => b.innerText.trim() === ${JSON.stringify(p.t('common.signIn'))}).click()`)
+      await p.shows(p.t('cert.other'))
+      await p.picture('certificate')
+      p.check(await p.evaluate(`(() => { const r = document.querySelector('[role=alertdialog] > div').getBoundingClientRect(); return r.top >= 0 && r.bottom <= innerHeight })()`), 'the question is larger than the window')
+    },
+  }
   looks[`looks: list and questions, ${lang}`] = {
     scenario: { lang, size: [784, 541], tunnels: several, openvpn: true, saved: true },
     async run(p) {
@@ -680,4 +872,4 @@ for (const lang of Object.keys(texts)) {
   }
 }
 
-export const cases = { ...importing, ...list, ...passwords, ...uninstalling, ...refreshing, ...leaving, ...looks }
+export const cases = { ...fromTheAppAlone, ...updates, ...importing, ...list, ...passwords, ...uninstalling, ...connected, ...refreshing, ...leaving, ...looks }

@@ -149,7 +149,8 @@ type StatusResult struct {
 // verifies and installs updates itself (it runs as LocalSystem / root), so
 // users without admin rights can update.
 type UpdateState struct {
-	// idle, checking, up_to_date, available, downloading, installing, failed
+	// idle, checking, up_to_date, available, downloading, installing, failed,
+	// system_too_old (LatestVersion needs a newer system than this one)
 	State          string `json:"state"`
 	Supported      bool   `json:"supported"`
 	CurrentVersion string `json:"current_version"`
@@ -158,7 +159,20 @@ type UpdateState struct {
 	Notes          string `json:"notes,omitempty"`
 	Progress       int    `json:"progress,omitempty"` // 0–100 while downloading
 	Error          string `json:"error,omitempty"`
+	// NeedsSystem is what a version that's too new for this system needs: "macOS 13".
+	NeedsSystem string `json:"needs_system,omitempty"`
+	// Warning says what keeps updates from this computer although no check failed.
+	Warning string `json:"warning,omitempty"`
+	// OldInfo is the date (RFC 3339) of the last signed information from the user's
+	// server, if that's long ago. Only in answers, events go to all users.
+	OldInfo string `json:"old_info,omitempty"`
 }
+
+// Texts in UpdateState and in errors that the app shows in the user's language.
+const (
+	UpdateUnknownKey  = "This update is signed with a key this app doesn't know. Ask your administrator."
+	UpdateKeysDamaged = "The list of release keys on this computer is damaged. Updates wait until the server sends it again. Ask your administrator."
+)
 
 // UpdateParams names the management server that publishes client updates.
 type UpdateParams struct {

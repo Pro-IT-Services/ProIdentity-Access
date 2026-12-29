@@ -1,0 +1,23 @@
+# The scanner: checks files that people copy through remote management for threats. scanner.sh builds and starts it, on a machine of its own
+# or beside the server.
+#
+# ClamAV (GPL 2), 7-Zip (LGPL, with the unRAR rule), qpdf (Apache 2.0) and innoextract (zlib) are programs of their own, unchanged from
+# Debian's packages. Their licences are in /usr/share/doc in the image, and their sources at https://sources.debian.org.
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
+
+# With fixed numbers, because the volumes keep them.
+RUN for a in proidentity-scanner:64110 pi-box1:64111 pi-box2:64112 pi-box3:64113 pi-box4:64114 clamav:64115; do \
+    useradd --uid "${a#*:}" --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "${a%:*}" || exit 1; \
+  done
+
+# non-free has what opens RAR files.
+RUN sed -i 's/^Components: main$/Components: main non-free/' /etc/apt/sources.list.d/debian.sources \
+  && apt-get update \
+  && apt-get install -y --no-install-recommends ca-certificates clamav clamav-freshclam 7zip 7zip-rar libclamunrar qpdf innoextract \
+  && rm -rf /var/lib/apt/lists/* \
+  && sed -i '/^UpdateLogFile/d; /^NotifyClamd/d; /^LogSyslog/d' /etc/clamav/freshclam.conf
+
+ARG TARGETARCH
+COPY agents/agent-*-linux-${TARGETARCH} /usr/lib/proidentity-scanner/agent
+COPY docker/scanner-waits.sh /usr/lib/proidentity-scanner/waits.sh
+RUN chmod 0755 /usr/lib/proidentity-scanner/* && /usr/lib/proidentity-scanner/agent version

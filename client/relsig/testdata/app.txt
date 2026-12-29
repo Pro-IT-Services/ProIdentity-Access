@@ -1,0 +1,10 @@
+proidentity-app-release-v1
+system:13:windows-amd64
+version:6:0.7.40
+date:20:2027-01-15T10:00:00Z
+min-os:10:10.0.10240
+file:29:ProIdentity-Access-0.7.40.msi
+size:8:11456512
+sha256:64:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+mandatory:5:false
+notes:46:Schnellere Verbindung, rýchlejšie pripojenie

@@ -37,6 +37,13 @@ const lostConfirmation = "--delete-secrets"
 
 // storageKeyCommand runs "proidentity storage-key ..." and returns its exit code.
 func storageKeyCommand(args []string, out, problems io.Writer) int {
+	if len(args) == 2 && args[0] == "fits" { // for restore of install-release.sh: the key comes on stdin
+		if err := storagekey.Fits(os.Stdin, args[1]); err != nil {
+			fmt.Fprintf(problems, "ERROR: %v\n", err)
+			return 1
+		}
+		return 0
+	}
 	confirmed := false
 	var rest []string
 	for _, a := range args {

@@ -144,7 +144,7 @@ drop-in). For another place, add the path of `config.yaml` at the end. If the se
 
 ## Backup and restore
 
-- Back up the database as before. **Copy the key file once**, after the first start, to another place: a password manager, or an encrypted USB stick in a safe. It changes only when you make a new key.
+- Back up the database and the other files as the README says (chapter Backups). **Copy the key file once**, after the first start, to another place: a password manager, or an encrypted USB stick in a safe. It changes only when you make a new key.
 - Whoever has both, the database backup and the key, has the secrets. That is why they belong apart. A snapshot of the whole server or virtual machine contains both, so protect it like the server itself.
 - **Restore:** put the key file and the database backup in place, then start the server. The file belongs to the user the server runs as, with mode 0600.
 - **Restore a backup from before the encryption:** the server doesn't start and says so. Run `encrypt` once, then start.

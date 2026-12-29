@@ -1,12 +1,13 @@
 import { useEffect, useState } from 'react'
-import { AlertCircle, Download, Languages, Loader2, Lock, LogOut, Server, ShieldCheck, RefreshCw, Trash2, User } from 'lucide-react'
+import { AlertCircle, BookOpen, Download, Languages, Loader2, Lock, LogOut, Server, ShieldCheck, RefreshCw, Trash2, User } from 'lucide-react'
 import { useManagedStore } from '../stores/useManagedStore'
 import { useUpdateStore } from '../stores/useUpdateStore'
 import { Sheet } from './ui/Sheet'
 import { Button } from './ui/Button'
 import { UninstallApp } from '../../wailsjs/go/main/App'
 import { errorText } from '../lib/errorText'
-import { t, LANGS, LANG_NAMES, getLangPreference, setLangPreference, type LangPreference } from '../i18n'
+import { openWiki } from '../lib/wiki'
+import { t, fmtDate, LANGS, LANG_NAMES, getLangPreference, setLangPreference, type LangPreference } from '../i18n'
 
 interface Props {
   open: boolean
@@ -30,7 +31,7 @@ export function SettingsSheet({ open, onClose, onReRunSetup, onSignIn }: Props) 
   const [langPref, setLangPref] = useState<LangPreference>(getLangPreference())
   const {
     status: update, checking: checkingUpdate, installing: installingUpdate,
-    error: updateError, check: checkUpdate, install: installUpdate,
+    error: updateError, check: checkUpdate, install: installUpdate, refreshOldInfo,
   } = useUpdateStore()
 
   useEffect(() => {
@@ -38,7 +39,8 @@ export function SettingsSheet({ open, onClose, onReRunSetup, onSignIn }: Props) 
     setConfirmUninstall(false)
     setUninstallError('')
     clearError()
-  }, [open, clearError])
+    void refreshOldInfo() // the app may have been running for weeks
+  }, [open, clearError, refreshOldInfo])
 
   const handleUninstall = async () => {
     setUninstalling(true); setUninstallError('')
@@ -141,6 +143,7 @@ export function SettingsSheet({ open, onClose, onReRunSetup, onSignIn }: Props) 
                 : update.state === 'installing' ? <span>{t('update.stateInstalling')}</span>
                 : update.state === 'failed' ? <span className="text-destructive">{t('update.stateFailed')}</span>
                 : update.state === 'up_to_date' ? <span className="text-muted-foreground">{t('update.stateUpToDate')}</span>
+                : update.state === 'system_too_old' ? <span>{t('update.stateSystem', { system: update.needs_system ?? '' })}</span>
                 : <span className="text-muted-foreground">{t('update.stateNotChecked')}</span>
               } />
             )}
@@ -148,6 +151,11 @@ export function SettingsSheet({ open, onClose, onReRunSetup, onSignIn }: Props) 
           {!settings.server_url && (
             <p className="text-xs text-muted-foreground">{t('settings.updatesFromOrg')}</p>
           )}
+          {update?.state === 'system_too_old' && (
+            <p className="text-xs text-muted-foreground">{t('update.systemBody', { version: update.latest_version ?? '', system: update.needs_system ?? '' })}</p>
+          )}
+          {update?.warning && update.warning !== updateError && <p className="text-xs text-warning">{update.warning}</p>}
+          {update?.old_info && <p className="text-xs text-warning">{t('update.oldInfo', { date: fmtDate(update.old_info) })}</p>}
           {updateError && <p className="text-xs text-destructive">{updateError}</p>}
           <div className="flex items-center gap-2 pt-1">
             <Button size="sm" variant="outline" onClick={() => checkUpdate()} disabled={!settings.server_url || checkingUpdate || installingUpdate}>
@@ -161,6 +169,11 @@ export function SettingsSheet({ open, onClose, onReRunSetup, onSignIn }: Props) 
             )}
           </div>
           <p className="text-xs text-muted-foreground">{t('settings.updatesByService')}</p>
+        </Section>
+
+        {/* Help */}
+        <Section title={t('settings.help')} icon={BookOpen}>
+          <Button size="sm" variant="outline" onClick={openWiki}><BookOpen className="w-3.5 h-3.5" /> {t('settings.guide')}</Button>
         </Section>
 
         {/* Danger */}

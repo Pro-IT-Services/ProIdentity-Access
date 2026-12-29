@@ -12,6 +12,12 @@ const updatesSupported = false
 
 func prepareUpdateDir(string) error { return errors.New("updates are not supported on this platform") }
 
+func osVersion() (string, error) {
+	return "", errors.New("updates are not supported on this platform")
+}
+
+func onServer() bool { return false }
+
 func holdPackage(string, string) (*heldPackage, error) {
 	return nil, errors.New("updates are not supported on this platform")
 }

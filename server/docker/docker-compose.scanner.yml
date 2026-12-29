@@ -1,0 +1,74 @@
+# The scanner for copied files (Dockerfile.scanner). scanner.sh uses this file. It has a project of its own, so it can also run on a machine
+# without our server.
+name: proidentity-scanner
+
+x-part: &part
+  image: proidentity/scanner:local
+  restart: unless-stopped
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+
+services:
+  # Three rights: the program becomes the user proidentity-scanner, starts each box as a user of its own, and ends it.
+  scanner:
+    <<: *part
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.scanner
+    entrypoint: ["/usr/lib/proidentity-scanner/waits.sh", "scanner"]
+    init: true
+    hostname: ${PROIDENTITY_SCANNER_NAME:-scanner} # people read it when they let it in
+    # "host" beside a server on this machine: otherwise its connection to the relay looks like one that a router sends on from the
+    # internet, and the relay takes none of those. What opens the files has no network at all, whatever stands here.
+    network_mode: ${PROIDENTITY_SCANNER_NETWORK:-bridge}
+    cap_add: [SETUID, SETGID, KILL]
+    mem_limit: ${PROIDENTITY_SCANNER_MEMORY:-4g}
+    cpu_shares: 205
+    oom_score_adj: 500
+    tmpfs: ["/tmp", "/var/tmp:size=1g,mode=1777"]
+    volumes:
+      - program:/opt/proidentity-scanner
+      - data:/var/lib/proidentity-scanner
+      - signatures:/var/lib/clamav:ro
+      - ${PROIDENTITY_CA_FILE:-/etc/ssl/certs/ca-certificates.crt}:/etc/ssl/certs/ca-certificates.crt:ro
+
+  # ClamAV's own freshclam. It asks once an hour, as ClamAV's makers allow.
+  signatures:
+    <<: *part
+    entrypoint: ["freshclam", "--daemon", "--foreground", "--stdout"]
+    user: clamav
+    tmpfs: ["/tmp", "/run/clamav:uid=64115,gid=64115"]
+    volumes: ["signatures:/var/lib/clamav"]
+
+  # Beside a server of ours: the server writes the line itself, once somebody has set remote management up (docker-compose.beside.yml).
+  line:
+    <<: *part
+    profiles: [beside]
+    entrypoint: ["/usr/lib/proidentity-scanner/waits.sh", "line"]
+    init: true
+    network_mode: none
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER]
+    volumes:
+      - program:/opt/proidentity-scanner
+      - data:/var/lib/proidentity-scanner
+      - line:/line
+
+  # Runs once, when scanner.sh installs it or brings a new version.
+  setup:
+    <<: *part
+    restart: "no"
+    profiles: [setup]
+    entrypoint: ["/usr/lib/proidentity-scanner/agent", "setup"]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER]
+    volumes:
+      - program:/opt/proidentity-scanner
+      - data:/var/lib/proidentity-scanner
+
+volumes:
+  program:
+  data:
+  signatures:
+  line:
+    name: proidentity-scanner-line
+    external: true

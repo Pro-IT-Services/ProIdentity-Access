@@ -29,6 +29,7 @@ type Config struct {
 type ServerConfig struct {
 	Host        string   `yaml:"host"`
 	Port        int      `yaml:"port"`
+	HTTPSPort   int      `yaml:"https_port"` // without a web proxy: HTTPS with the server's own certificate (package owncert). 0: none
 	CORSOrigins []string `yaml:"cors_origins"`
 }
 
@@ -73,6 +74,13 @@ func Load(path string) (*Config, error) {
 			return nil, fmt.Errorf("PROIDENTITY_SERVER_PORT must be an integer")
 		}
 		cfg.Server.Port = port
+	}
+	if v := os.Getenv("PROIDENTITY_HTTPS_PORT"); v != "" {
+		port, err := strconv.ParseUint(v, 10, 16)
+		if err != nil {
+			return nil, fmt.Errorf("PROIDENTITY_HTTPS_PORT must be a port, such as 443")
+		}
+		cfg.Server.HTTPSPort = int(port)
 	}
 	if v := os.Getenv("PROIDENTITY_JWT_SECRET"); v != "" {
 		cfg.Auth.JWTSecret = v

@@ -385,12 +385,14 @@ func addBottomItems(ctx context.Context) {
 	systray.AddSeparator()
 	mQuit := systray.AddMenuItem(tr("tray.quit"), tr("tray.quitApp"))
 	go func() {
-		select {
-		case <-ctx.Done():
-		case <-mQuit.ClickedCh:
-			systray.Quit()
-			if trayCtx != nil {
-				runtime.Quit(trayCtx)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-mQuit.ClickedCh:
+				if trayCtx != nil {
+					runtime.Quit(trayCtx) // like Cmd+Q, which may ask first
+				}
 			}
 		}
 	}()

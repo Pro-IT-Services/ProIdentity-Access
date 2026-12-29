@@ -1,0 +1,10 @@
+# The scanner on the same machine as the server. common.sh adds this file when the settings have PROIDENTITY_SCANNER=1. In this folder
+# the server puts the line with which the scanner comes to it, so nobody has to copy one.
+services:
+  proidentity:
+    volumes: ["scanner-line:/run/proidentity-scanner"]
+
+volumes:
+  scanner-line:
+    name: proidentity-scanner-line
+    external: true

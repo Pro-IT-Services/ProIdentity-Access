@@ -2,4 +2,15 @@
 # script packages them as they are on disk, and a shell script with Windows
 # line endings does not run.
 *.sh text eol=lf
+/agents/release.* -text
 *.service text eol=lf
+*.timer text eol=lf
+*.ps1 text eol=lf
+# They are in the server package, too, and the settings of a new server are made from the first one.
+/docker/.env.example text eol=lf
+/docker/*.y*ml text eol=lf
+/docker/compose-files.txt text eol=lf
+/docker/Dockerfile* text eol=lf
+/Dockerfile text eol=lf
+/config.example.yaml text eol=lf
+THIRD-PARTY-NOTICES.txt text eol=lf

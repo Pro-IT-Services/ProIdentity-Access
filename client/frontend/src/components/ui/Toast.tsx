@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { AlertCircle, CheckCircle, Info, X, ShieldOff } from 'lucide-react'
 import { cn } from '../../lib/cn'
 import { t } from '../../i18n'
@@ -45,8 +45,8 @@ function ToastItem({ toast, onDismiss }: { toast: ToastData; onDismiss: (id: str
   }, [toast.id, toast.duration, onDismiss])
 
   return (
-    <div className={cn(
-      'flex items-start gap-3 px-4 py-3 rounded-lg border shadow-lg backdrop-blur-sm max-w-sm animate-slide-up',
+    <div className="rounded-lg bg-card shadow-lg max-w-sm animate-slide-up"><div className={cn(
+      'flex items-start gap-3 px-4 py-3 rounded-lg border',
       COLOR[type],
     )}>
       <Icon className={cn('w-5 h-5 shrink-0 mt-0.5', ICON_COLOR[type])} />
@@ -58,7 +58,7 @@ function ToastItem({ toast, onDismiss }: { toast: ToastData; onDismiss: (id: str
       >
         <X className="w-3.5 h-3.5" />
       </button>
-    </div>
+    </div></div>
   )
 }
 
@@ -87,7 +87,8 @@ export function ToastContainer() {
     return () => { _pushFn = null }
   }, [])
 
-  const dismiss = (id: string) => setToasts(prev => prev.filter(t => t.id !== id))
+  // Always the same function: with a new one each time, every toast would count its time from the beginning.
+  const dismiss = useCallback((id: string) => setToasts(prev => prev.filter(t => t.id !== id)), [])
 
   if (toasts.length === 0) return null
 

@@ -44,6 +44,7 @@ const (
 	RecipientsChanged Kind = "system.recipients_changed"
 	PushFailing       Kind = "system.push_failing"
 	UnknownNames      Kind = "system.unknown_names"
+	important         Kind = "system.important"
 	suppressed        Kind = "system.suppressed"
 )
 
@@ -93,6 +94,7 @@ var definitions = map[Kind]definition{
 	RecipientsChanged: {class: classSystem, title: "Alert recipients changed", category: "system", urgent: true},
 	PushFailing:       {class: classSystem, title: "Sign-in approvals are failing", category: "system", urgent: false},
 	UnknownNames:      {class: classSystem, title: "Many failed sign-ins for unknown names", category: "security", outsider: true},
+	important:         {class: classSystem, title: "Important", category: "security", urgent: true},
 	suppressed:        {class: classSystem, title: "Too many alerts", category: "system", urgent: false},
 }
 

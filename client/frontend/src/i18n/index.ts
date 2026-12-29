@@ -131,6 +131,11 @@ export function fmtDecimal(n: number, digits: number): string {
   return getLang() === 'en' ? s : s.replace('.', ',')
 }
 
+/** A date in words: "15 January 2027". */
+export function fmtDate(iso: string): string {
+  return new Date(iso).toLocaleDateString(getLang() === 'en' ? 'en-GB' : getLang(), { dateStyle: 'long' })
+}
+
 const DEV_OVERRIDE_KEY = 'proidentity:lang'
 const PREF_KEY = 'proidentity:uiLangPref'
 

@@ -1,0 +1,87 @@
+diff -ru a/libfreerdp/core/info.c b/libfreerdp/core/info.c
+--- a/libfreerdp/core/info.c	2026-12-27 02:56:30.820190900 +0100
++++ b/libfreerdp/core/info.c	2026-12-27 02:56:31.067016200 +0100
+@@ -946,6 +946,8 @@
+ 					passwordW = ptrconv.wp;
+ 					cbPassword = (UINT16)settings->RedirectionPasswordLength;
+ 				}
++				else if (nego_get_selected_protocol(rdp->nego) & (PROTOCOL_HYBRID | PROTOCOL_HYBRID_EX))
++					pin = ""; /* NLA has already delivered it, readable only for the target system */
+ 				else
+ 					pin = freerdp_settings_get_string(settings, FreeRDP_Password);
+ 			}
+diff -ru a/winpr/libwinpr/sspi/CMakeLists.txt b/winpr/libwinpr/sspi/CMakeLists.txt
+--- a/winpr/libwinpr/sspi/CMakeLists.txt	2026-12-27 02:56:30.952379800 +0100
++++ b/winpr/libwinpr/sspi/CMakeLists.txt	2026-12-27 02:56:31.069018300 +0100
+@@ -107,7 +107,6 @@
+   ${${MODULE_PREFIX}_KERBEROS_SRCS}
+   ${${MODULE_PREFIX}_NEGOTIATE_SRCS}
+   ${${MODULE_PREFIX}_SCHANNEL_SRCS}
+-  ${${MODULE_PREFIX}_TSSSP_SRCS}
+   ${${MODULE_PREFIX}_SRCS}
+ )
+ 
+diff -ru a/winpr/libwinpr/sspi/sspi.h b/winpr/libwinpr/sspi/sspi.h
+--- a/winpr/libwinpr/sspi/sspi.h	2026-12-27 02:56:30.883940500 +0100
++++ b/winpr/libwinpr/sspi/sspi.h	2026-12-27 02:56:31.082969200 +0100
+@@ -76,7 +76,6 @@
+ 	SSPI_PACKAGE_NEGOTIATE,
+ 	SSPI_PACKAGE_CREDSSP,
+ 	SSPI_PACKAGE_SCHANNEL,
+-	SSPI_PACKAGE_TSSSP,
+ 	SSPI_PACKAGE_COUNT /* number of identifiers, SSPI_PACKAGE_NONE included; keep last */
+ } SSPI_PACKAGE_ID;
+ 
+diff -ru a/winpr/libwinpr/sspi/sspi_winpr.c b/winpr/libwinpr/sspi/sspi_winpr.c
+--- a/winpr/libwinpr/sspi/sspi_winpr.c	2026-12-27 02:56:31.012177500 +0100
++++ b/winpr/libwinpr/sspi/sspi_winpr.c	2026-12-27 02:56:31.100340700 +0100
+@@ -44,15 +44,14 @@
+ #include "Kerberos/kerberos.h"
+ #include "Negotiate/negotiate.h"
+ #include "Schannel/schannel.h"
+-#include "TSSSP/tsssp.h"
+ 
+ static const SecPkgInfoA* SecPkgInfoA_LIST[] = { &NTLM_SecPkgInfoA,      &KERBEROS_SecPkgInfoA,
+ 	                                             &NEGOTIATE_SecPkgInfoA, &CREDSSP_SecPkgInfoA,
+-	                                             &SCHANNEL_SecPkgInfoA,  &TSSSP_SecPkgInfoA };
++	                                             &SCHANNEL_SecPkgInfoA };
+ 
+ static const SecPkgInfoW* SecPkgInfoW_LIST[] = { &NTLM_SecPkgInfoW,      &KERBEROS_SecPkgInfoW,
+ 	                                             &NEGOTIATE_SecPkgInfoW, &CREDSSP_SecPkgInfoW,
+-	                                             &SCHANNEL_SecPkgInfoW,  &TSSSP_SecPkgInfoW };
++	                                             &SCHANNEL_SecPkgInfoW };
+ 
+ typedef struct
+ {
+@@ -71,19 +70,17 @@
+ 	{ "Kerberos", &KERBEROS_SecurityFunctionTableA },
+ 	{ "Negotiate", &NEGOTIATE_SecurityFunctionTableA },
+ 	{ "CREDSSP", &CREDSSP_SecurityFunctionTableA },
+-	{ "Schannel", &SCHANNEL_SecurityFunctionTableA },
+-	{ "TSSSP", &TSSSP_SecurityFunctionTableA }
++	{ "Schannel", &SCHANNEL_SecurityFunctionTableA }
+ };
+ 
+-static WCHAR BUFFER_NAME_LIST_W[6][32] = WINPR_C_ARRAY_INIT;
++static WCHAR BUFFER_NAME_LIST_W[5][32] = WINPR_C_ARRAY_INIT;
+ 
+ static const SecurityFunctionTableW_NAME SecurityFunctionTableW_NAME_LIST[] = {
+ 	{ BUFFER_NAME_LIST_W[0], &NTLM_SecurityFunctionTableW },
+ 	{ BUFFER_NAME_LIST_W[1], &KERBEROS_SecurityFunctionTableW },
+ 	{ BUFFER_NAME_LIST_W[2], &NEGOTIATE_SecurityFunctionTableW },
+ 	{ BUFFER_NAME_LIST_W[3], &CREDSSP_SecurityFunctionTableW },
+-	{ BUFFER_NAME_LIST_W[4], &SCHANNEL_SecurityFunctionTableW },
+-	{ BUFFER_NAME_LIST_W[5], &TSSSP_SecurityFunctionTableW }
++	{ BUFFER_NAME_LIST_W[4], &SCHANNEL_SecurityFunctionTableW }
+ };
+ 
+ typedef struct
+@@ -1015,8 +1012,6 @@
+ 		return FALSE;
+ 	if (!NEGOTIATE_init())
+ 		return FALSE;
+-	if (!TSSSP_init())
+-		return FALSE;
+ 	return WINPR_init();
+ }
+ 

@@ -6,12 +6,16 @@ internal/api/ui/dist/*
 
 internal/api/client_updates/*/*.msi
 internal/api/client_updates/*/*.pkg
+/agents/*
+!/agents/release.txt
+!/agents/release.sig
 
 # Local settings with secrets; see config.example.yaml
 /config.yaml
 /storage.key*
 /docker/.env
 /docker/backups/
+/docker/docker-compose.own.yml
 *.sql.gz
 *.sql.gz.gpg
 *.tgz

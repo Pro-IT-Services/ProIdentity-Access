@@ -5,8 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
-	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -87,6 +87,14 @@ func lockMigrations(ctx context.Context, conn *sqlx.Conn) error {
 // MigrateDir applies all .sql files in dir in sorted order, skipping already-applied ones.
 // Tracks applied migrations in schema_migrations table.
 func MigrateDir(db *sqlx.DB, dir string) error {
+	if _, err := os.Stat(dir); err != nil {
+		return fmt.Errorf("read migrations dir: %w", err)
+	}
+	return Migrate(db, os.DirFS(dir))
+}
+
+// Migrate is MigrateDir for files that are part of the program.
+func Migrate(db *sqlx.DB, dir fs.FS) error {
 	// One connection for all of it: useUsersCollation sets a session variable, and
 	// the lock belongs to the connection.
 	ctx := context.Background()
@@ -111,7 +119,7 @@ func MigrateDir(db *sqlx.DB, dir string) error {
 		return fmt.Errorf("match the collation of users: %w", err)
 	}
 
-	entries, err := os.ReadDir(dir)
+	entries, err := fs.ReadDir(dir, ".")
 	if err != nil {
 		return fmt.Errorf("read migrations dir: %w", err)
 	}
@@ -133,7 +141,7 @@ func MigrateDir(db *sqlx.DB, dir string) error {
 			continue // already applied
 		}
 
-		script, err := os.ReadFile(filepath.Join(dir, name))
+		script, err := fs.ReadFile(dir, name)
 		if err != nil {
 			return fmt.Errorf("read %s: %w", name, err)
 		}

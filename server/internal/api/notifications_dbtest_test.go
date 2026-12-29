@@ -571,3 +571,43 @@ func TestAlertTablesJoinWhateverTheDatabaseDefaultIs(t *testing.T) {
 		t.Fatalf("recipient join: %d %v", joined, err)
 	}
 }
+
+// What several people have to know goes out also while one of them has switched the alerts off, and to all of them.
+func TestImportantCantBeSwitchedOff(t *testing.T) {
+	a := newAlertSetup(t)
+	h := a.h
+	carla, blocked := h.user("carla", false, "carla-password"), h.user("dora", false, "dora-password")
+	h.db.MustExec("UPDATE users SET is_active=0 WHERE id=?", blocked)
+	h.db.MustExec("UPDATE settings SET `value`='false' WHERE `key`='notifications_enabled'")
+	tell := func(what string) {
+		t.Helper()
+		if err := h.srv.Tell("Rights have changed", []string{"What: " + what, "Who: carla"}, []string{carla, blocked, "nobody"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tell("something harmless, see https://evil.example")
+	tell("something bad") // in the same minute. Nobody can hide it behind the first one
+	tell("something bad") // another change with the same words is another message
+	h.srv.notify.CancelPending()
+	got := a.delivered()
+	if len(got) != 3 {
+		t.Fatalf("%d messages: %+v", len(got), got)
+	}
+	bad := 0
+	for _, m := range got { // in the same second either may be the first one
+		if m.Title != "Rights have changed" || strings.Join(m.Recipients.Users, ",") != "boss@example.test,carla@example.test" || strings.Contains(m.Body, "://") {
+			t.Errorf("%+v", m)
+		}
+		if m.Body == "What: something bad\nWho: carla" {
+			bad++
+		}
+	}
+	if bad != 2 {
+		t.Errorf("one is hidden: %+v", got)
+	}
+	h.db.MustExec("DELETE FROM notification_recipients")
+	tell("something else") // also without anybody who is chosen for alerts
+	if got = a.delivered(); len(got) != 4 || strings.Join(got[3].Recipients.Users, ",") != "carla@example.test" {
+		t.Errorf("%+v", got)
+	}
+}

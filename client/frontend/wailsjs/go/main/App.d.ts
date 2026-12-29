@@ -97,6 +97,8 @@ export function ManagedServerStatus():Promise<main.ServerStatus>;
 
 export function ManagedSetMode(arg1:string):Promise<void>;
 
+export function ManagedTrustCertificate(arg1:string,arg2:string):Promise<void>;
+
 export function ManagedSetupBeginTOTP():Promise<main.TOTPSetupInfo>;
 
 export function ManagedSetupChangePassword(arg1:string,arg2:string):Promise<void>;

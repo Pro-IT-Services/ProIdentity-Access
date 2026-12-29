@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"proidentity/internal/auth"
@@ -359,7 +360,9 @@ func (s *Server) checkCode(u codeOwner, purpose, code string) (right bool, err e
 		return checkTOTP(u.ID, purpose, string(secret), code), nil
 	}
 	if pc := s.pushAuthClient(); pc != nil {
-		right, err = verifyLinkedCode(pc, u.Email, code)
+		if right, err = verifyLinkedCode(pc, u.Email, code); right {
+			linkedUsed.Store(u.ID, usedLinked{strings.TrimSpace(code), time.Now()})
+		}
 	} else {
 		err = errNotSetUp
 	}
@@ -367,6 +370,15 @@ func (s *Server) checkCode(u codeOwner, purpose, code string) (right bool, err e
 		log.Printf("proidentity code check for user %s (%s): %s", u.ID, purpose, describe(err))
 	}
 	return right, err
+}
+
+// linkedUsed is the last code of each person that was right at ProIdentity (usedLinked). There it is wrong from then on, and nobody could tell the
+// person that it is only used.
+var linkedUsed sync.Map
+
+type usedLinked struct {
+	code string
+	at   time.Time
 }
 
 // verifyLinkedCode asks ProIdentity whether a code is right. Whatever can't be a

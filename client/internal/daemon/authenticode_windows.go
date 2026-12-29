@@ -12,10 +12,10 @@ import (
 	"os"
 	"strings"
 	"syscall"
-	"unsafe"
 
 	"golang.org/x/sys/windows"
 
+	"wg-client/internal/authenticode"
 	"wg-client/internal/update"
 )
 
@@ -98,35 +98,13 @@ func rootMissing(err error) bool {
 // company. It doesn't ask whether the certificate was revoked, which would fail
 // on computers without internet access.
 func checkSigner(f *os.File, company string) error {
-	path, err := windows.UTF16PtrFromString(f.Name())
-	if err != nil {
-		return err
-	}
-	data := &windows.WinTrustData{
-		Size:             uint32(unsafe.Sizeof(windows.WinTrustData{})),
-		UIChoice:         windows.WTD_UI_NONE,
-		RevocationChecks: windows.WTD_REVOKE_NONE,
-		UnionChoice:      windows.WTD_CHOICE_FILE,
-		StateAction:      windows.WTD_STATEACTION_VERIFY,
-		ProvFlags:        windows.WTD_REVOCATION_CHECK_NONE | windows.WTD_DISABLE_MD2_MD4,
-		FileOrCatalogOrBlobOrSgnrOrCert: unsafe.Pointer(&windows.WinTrustFileInfo{
-			Size:     uint32(unsafe.Sizeof(windows.WinTrustFileInfo{})),
-			FilePath: path,
-			File:     windows.Handle(f.Fd()),
-		}),
-	}
-	err = windows.WinVerifyTrustEx(windows.InvalidHWND, &windows.WINTRUST_ACTION_GENERIC_VERIFY_V2, data)
-	defer func() {
-		data.StateAction = windows.WTD_STATEACTION_CLOSE
-		_ = windows.WinVerifyTrustEx(windows.InvalidHWND, &windows.WINTRUST_ACTION_GENERIC_VERIFY_V2, data)
-	}()
+	signer, err, serr := authenticode.Signer(f)
 	if err != nil {
 		err = fmt.Errorf("Windows can't confirm that the installer is signed by %s: %w", company, err)
 		if !rootMissing(err) {
 			return err
 		}
 	}
-	signer, serr := signerCompany(data.StateData)
 	if serr != nil {
 		return serr
 	}
@@ -134,43 +112,4 @@ func checkSigner(f *os.File, company string) error {
 		return fmt.Errorf("the installer is signed by %q, not by %s", signer, company)
 	}
 	return err
-}
-
-var (
-	wintrustDLL             = windows.NewLazySystemDLL("wintrust.dll")
-	procProvDataFromState   = wintrustDLL.NewProc("WTHelperProvDataFromStateData")
-	procProvSignerFromChain = wintrustDLL.NewProc("WTHelperGetProvSignerFromChain")
-	procProvCertFromChain   = wintrustDLL.NewProc("WTHelperGetProvCertFromChain")
-)
-
-// signerCompany returns the organization in the certificate of the signature that
-// WinVerifyTrust has just checked (state), not one read from the file separately.
-func signerCompany(state windows.Handle) (string, error) {
-	unreadable := errors.New("the installer's signer can't be read")
-	prov, _, _ := procProvDataFromState.Call(uintptr(state))
-	if prov == 0 {
-		return "", unreadable
-	}
-	signer, _, _ := procProvSignerFromChain.Call(prov, 0, 0, 0)
-	if signer == 0 {
-		return "", unreadable
-	}
-	cert, _, _ := procProvCertFromChain.Call(signer, 0) // 0 is the signer's own
-	if cert == 0 {
-		return "", unreadable
-	}
-	// The start of CRYPT_PROVIDER_CERT. It's Windows' memory, valid until the
-	// state is closed.
-	type providerCert struct {
-		size    uint32
-		context *windows.CertContext
-	}
-	context := (*(**providerCert)(unsafe.Pointer(&cert))).context
-	organization := []byte("2.5.4.10\x00")
-	var name [256]uint16
-	n := windows.CertGetNameString(context, windows.CERT_NAME_ATTR_TYPE, 0, unsafe.Pointer(&organization[0]), &name[0], uint32(len(name)))
-	if n <= 1 {
-		return "", unreadable
-	}
-	return windows.UTF16ToString(name[:n]), nil
 }

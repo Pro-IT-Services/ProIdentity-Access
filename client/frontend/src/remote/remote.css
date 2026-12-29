@@ -1,0 +1,38 @@
+/* The page's light colours. The app itself is only dark; everything here takes its colours
+   from these variables, so the two lists are all there is to it. */
+.remote-light {
+  color-scheme: light;
+  --background: 210 20% 98%;
+  --foreground: 222 24% 14%;
+  --card: 0 0% 100%;
+  --card-foreground: 222 24% 14%;
+  --popover: 0 0% 100%;
+  --popover-foreground: 222 24% 14%;
+  --muted: 214 20% 93%;
+  --muted-foreground: 215 14% 38%;
+  --secondary: 214 20% 92%;
+  --secondary-foreground: 222 20% 24%;
+  --accent: 214 20% 90%;
+  --accent-foreground: 222 24% 14%;
+  --primary: 217 85% 46%;
+  --primary-foreground: 0 0% 100%;
+  --destructive: 18 90% 40%;
+  --success: 142 70% 27%;
+  --warning: 30 95% 33%;
+  --info: 217 85% 46%;
+  --border: 214 16% 85%;
+  --input: 214 16% 78%;
+  --ring: 217 85% 46%;
+}
+
+.remote-terminal .xterm { height: 100%; padding: 10px 6px 6px 12px; font-variant-ligatures: none; }
+.remote-terminal .xterm .xterm-viewport { background-color: transparent; }
+
+/* The rest of the app doesn't say that it is dark, so the browser's own controls (a date) would be light. */
+[data-page='proidentity-remote-pages']:not(.remote-light) { color-scheme: dark; }
+
+/* A terminal that only shows something keeps its own size. */
+.remote-screen .xterm { font-variant-ligatures: none; }
+.remote-screen .xterm .xterm-viewport { background-color: transparent; }
+
+.remote-position { accent-color: hsl(var(--primary)); height: 1rem; cursor: pointer; }

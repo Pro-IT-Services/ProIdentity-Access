@@ -7,7 +7,7 @@ function token() {
 // The sign-in itself has ended. Other 401s are about a password or code.
 const SIGNED_OUT = ['invalid token', 'user disabled', 'missing token', 'you were signed out; sign in again']
 
-async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+export async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
   const sent = token()
   const res = await fetch(BASE + path, {
     method,
@@ -17,7 +17,7 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
     },
     body: body !== undefined ? JSON.stringify(body) : undefined,
   })
-  const data = await res.json()
+  const data = res.status === 204 ? {} : await res.json()
   // The account must finish setup first; the app shows the setup page.
   if (res.status === 403 && data?.code === 'setup_required') window.dispatchEvent(new Event('setup-required'))
   if (res.status === 401 && sent && sent === token() && SIGNED_OUT.includes(data?.error)) window.dispatchEvent(new Event('signed-out'))
@@ -219,6 +219,7 @@ export const api = {
   confirmPush: (action: ConfirmAction) => request<{ request_id: string }>('POST', '/admin/confirm/push', { action }),
   pollConfirmPush: (id: string) => request<{ status: string }>('GET', `/auth/push/${id}`),
   testNotification: () => request<{ recipients: number; unknown: string[] }>('POST', '/admin/notifications/test'),
+  serverVersion: () => request<{ version: string; date: string }>('GET', '/admin/version'),
   pushSyncStatus: () => request<PushSyncStatus>('GET', '/admin/push-sync'),
   pushSyncNow: () => request<PushSyncStatus>('POST', '/admin/push-sync'),
   testProIdentity: () => request<{ push: KeyCheck; notifications: KeyCheck }>('POST', '/admin/settings/proidentity/test'),

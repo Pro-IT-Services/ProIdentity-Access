@@ -1,0 +1,8 @@
+# HTTPS without a web proxy, with the server's own certificate. A port that Docker opens is open at once, so it stands in a file of its own:
+# common.sh adds it if PROIDENTITY_HTTPS_PORT in .env isn't 0.
+services:
+  proidentity:
+    environment:
+      PROIDENTITY_HTTPS_PORT: 8443
+    ports:
+      - "${PROIDENTITY_HTTPS_PORT:?set it in .env}:8443/tcp"

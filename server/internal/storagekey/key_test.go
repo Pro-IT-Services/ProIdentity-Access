@@ -1,6 +1,7 @@
 package storagekey
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -285,5 +286,24 @@ func TestRefusalsSayWhatToDo(t *testing.T) {
 	}
 	if s := some(places); !strings.HasSuffix(s, " and 5 more") || strings.Contains(s, "place-20") {
 		t.Errorf("list = %s", s)
+	}
+}
+
+// Restore asks this before it changes anything.
+func TestFits(t *testing.T) {
+	ours, other := keyFile{state: stateEncrypted, key: newKey()}, keyFile{state: stateEncrypted, key: newKey()}
+	stored, err := ours.key.Seal(checkColumn, checkRow, []byte(checkText))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := Fits(bytes.NewReader(ours.text()), stored); err != nil {
+		t.Errorf("the right key: %v", err)
+	}
+	for name, err := range map[string]error{
+		"another key": Fits(bytes.NewReader(other.text()), stored), "no key": Fits(strings.NewReader("x"), stored), "another value": Fits(bytes.NewReader(ours.text()), "enc:v1:x"),
+	} {
+		if err == nil {
+			t.Errorf("%s fits", name)
+		}
 	}
 }

@@ -18,6 +18,7 @@ import StoredProfiles from './pages/StoredProfiles'
 import AccountSetup from './pages/AccountSetup'
 import Dashboards from './pages/Dashboards'
 import MyDashboard from './pages/MyDashboard'
+import { useRemotePages } from '@remote'
 
 // Topology pulls in @xyflow/react + dagre — lazy-load so the main bundle stays slim.
 const Topology = lazy(() => import('./pages/Topology'))
@@ -47,8 +48,9 @@ function RequireAdmin({ children }: { children: React.ReactNode }) {
 }
 
 export default function App() {
-  const { token, setAuth, logout } = useAuthStore()
+  const { token, user, setAuth, logout } = useAuthStore()
   const navigate = useNavigate()
+  const remotePages = useRemotePages(user?.id ?? '')
 
   useEffect(() => {
     if (!token) return
@@ -74,7 +76,7 @@ export default function App() {
     <Routes>
       <Route path="/login" element={<Login />} />
       <Route path="/setup" element={<RequireAuth><AccountSetup /></RequireAuth>} />
-      <Route path="/" element={<RequireAuth><Layout /></RequireAuth>}>
+      <Route path="/" element={<RequireAuth><Layout remotePages={remotePages} /></RequireAuth>}>
         <Route index element={<Overview />} />
         <Route path="profile" element={<Profile />} />
         <Route path="dashboard" element={<MyDashboard />} />
@@ -90,6 +92,8 @@ export default function App() {
         <Route path="connection-history" element={<RequireAdmin><ConnectionHistory /></RequireAdmin>} />
         <Route path="system" element={<RequireAdmin><System /></RequireAdmin>} />
         <Route path="dashboards" element={<RequirePerm perm="dashboards.manage"><Dashboards /></RequirePerm>} />
+
+        {remotePages.map(p => <Route key={p.path} path={p.path} element={p.element} />)}
 
         {/* Legacy redirects — preserve old deep links */}
         <Route path="users" element={<Navigate to="/access#people" replace />} />

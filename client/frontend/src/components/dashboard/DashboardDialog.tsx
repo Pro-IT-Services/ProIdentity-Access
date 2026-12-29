@@ -1,4 +1,5 @@
 import { useEffect } from 'react'
+import { cn } from '../../lib/cn'
 import { WindowDragStrip } from '../ui/WindowDragStrip'
 
 interface Props {
@@ -7,10 +8,11 @@ interface Props {
   onClose: () => void
   children: React.ReactNode
   footer: React.ReactNode
+  wide?: boolean | 'table'
 }
 
 /** Small centered dialog for the app's questions. Esc / overlay close it. */
-export function DashboardDialog({ open, title, onClose, children, footer }: Props) {
+export function DashboardDialog({ open, title, onClose, children, footer, wide }: Props) {
   useEffect(() => {
     if (!open) return
     // Before anything else sees the key: Esc must not also close a sheet below.
@@ -30,12 +32,12 @@ export function DashboardDialog({ open, title, onClose, children, footer }: Prop
         className="absolute inset-0 bg-black/55 backdrop-blur-sm cursor-default no-drag animate-fade-in"
       />
       <WindowDragStrip />
-      <div className="relative w-full max-w-md rounded-lg border border-border bg-card shadow-2xl no-drag animate-slide-up">
+      <div className={cn('relative w-full rounded-lg border border-border bg-card shadow-2xl no-drag animate-slide-up', wide === 'table' ? 'max-w-3xl' : wide ? 'max-w-xl' : 'max-w-md')}>
         <div className="px-5 pt-5 pb-4">
           <h2 className="text-base font-semibold leading-tight">{title}</h2>
           <div className="mt-2 text-sm text-muted-foreground">{children}</div>
         </div>
-        <div className="px-5 py-3 border-t border-border flex items-center justify-end gap-2">{footer}</div>
+        <div className="px-5 py-3 border-t border-border flex flex-wrap items-center justify-end gap-2">{footer}</div>
       </div>
     </div>
   )

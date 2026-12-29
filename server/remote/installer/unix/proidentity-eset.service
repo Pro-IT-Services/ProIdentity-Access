@@ -1,0 +1,29 @@
+# /etc/systemd/system/proidentity-eset.service
+[Unit]
+Description=ProIdentity Access scanner: asks the ESET of this machine about copied files
+Documentation=https://access.proidentity.cloud
+After=efs.service
+StartLimitIntervalSec=0
+
+[Service]
+# Only if whoever has set the scanner up has chosen ESET beside ClamAV. This helper has a user of its own, no keys and no network. It starts
+# ESET's program odscan, which hands each file to ESET's own service.
+ExecStart=/opt/proidentity-scanner/bin/agent eset
+User=pi-eset
+RuntimeDirectory=proidentity-eset
+Restart=always
+RestartSec=5
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+ProtectSystem=strict
+ProtectHome=yes
+InaccessiblePaths=/var/lib/proidentity-scanner/agent
+UMask=0077
+LimitCORE=0
+MemoryMax=512M
+OOMScoreAdjust=500
+
+[Install]
+WantedBy=multi-user.target

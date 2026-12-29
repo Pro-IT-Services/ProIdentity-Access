@@ -1,0 +1,59 @@
+ipv4 filter -P INPUT ACCEPT
+ipv4 filter -P FORWARD ACCEPT
+ipv4 filter -P OUTPUT ACCEPT
+ipv4 filter -N WG-VPN
+ipv4 filter -N WG-VPN-FWD
+ipv4 filter -N WG-VPN-HOLD
+ipv4 filter -N WG-VPN-IN
+ipv4 filter -A INPUT -i wg1 -j WG-VPN-IN
+ipv4 filter -A INPUT -i wg0 -j WG-VPN-IN
+ipv4 filter -A INPUT -i wg+ -j WG-VPN-IN
+ipv4 filter -A FORWARD -i wg1 -j WG-VPN-FWD
+ipv4 filter -A FORWARD -i wg0 -j WG-VPN-FWD
+ipv4 filter -A FORWARD -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+ipv4 filter -A FORWARD -i wg+ -j WG-VPN-FWD
+ipv4 filter -A WG-VPN -s 10.8.0.10/32 -d 10.1.0.0/24 -i wg0 -j ACCEPT
+ipv4 filter -A WG-VPN -s 10.8.0.10/32 -d 192.168.5.10/32 -i wg0 -p tcp -m tcp --dport 443 -j ACCEPT
+ipv4 filter -A WG-VPN -s 10.8.0.10/32 -d 192.168.5.10/32 -i wg0 -p tcp -m tcp --dport 8000:8100 -j ACCEPT
+ipv4 filter -A WG-VPN -s 10.8.0.10/32 -d 192.168.5.10/32 -i wg0 -p udp -m udp --dport 443 -j ACCEPT
+ipv4 filter -A WG-VPN -s 10.8.0.10/32 -d 192.168.5.10/32 -i wg0 -p udp -m udp --dport 8000:8100 -j ACCEPT
+ipv4 filter -A WG-VPN -s 10.9.0.10/32 -d 10.1.0.0/24 -i wg1 -j ACCEPT
+ipv4 filter -A WG-VPN -s 10.9.0.10/32 -d 192.168.5.10/32 -i wg1 -p tcp -m tcp --dport 443 -j ACCEPT
+ipv4 filter -A WG-VPN -s 10.9.0.10/32 -d 192.168.5.10/32 -i wg1 -p tcp -m tcp --dport 8000:8100 -j ACCEPT
+ipv4 filter -A WG-VPN -s 10.9.0.10/32 -d 192.168.5.10/32 -i wg1 -p udp -m udp --dport 443 -j ACCEPT
+ipv4 filter -A WG-VPN -s 10.9.0.10/32 -d 192.168.5.10/32 -i wg1 -p udp -m udp --dport 8000:8100 -j ACCEPT
+ipv4 filter -A WG-VPN-FWD -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+ipv4 filter -A WG-VPN-FWD -j WG-VPN
+ipv4 filter -A WG-VPN-FWD -m limit --limit 1/sec --limit-burst 20 -j NFLOG --nflog-prefix "wg-deny:" --nflog-group 100
+ipv4 filter -A WG-VPN-FWD -j DROP
+ipv4 filter -A WG-VPN-HOLD -j DROP
+ipv4 filter -A WG-VPN-IN -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+ipv4 filter -A WG-VPN-IN -p icmp -m icmp --icmp-type 8 -j ACCEPT
+ipv4 filter -A WG-VPN-IN -p udp -m udp --dport 53 -j ACCEPT
+ipv4 filter -A WG-VPN-IN -p tcp -m tcp --dport 53 -j ACCEPT
+ipv4 filter -A WG-VPN-IN -j WG-VPN
+ipv4 filter -A WG-VPN-IN -m limit --limit 1/sec --limit-burst 20 -j NFLOG --nflog-prefix "wg-deny:" --nflog-group 100
+ipv4 filter -A WG-VPN-IN -j DROP
+ipv6 filter -P INPUT ACCEPT
+ipv6 filter -P FORWARD ACCEPT
+ipv6 filter -P OUTPUT ACCEPT
+ipv4 nat -P PREROUTING ACCEPT
+ipv4 nat -P INPUT ACCEPT
+ipv4 nat -P OUTPUT ACCEPT
+ipv4 nat -P POSTROUTING ACCEPT
+ipv4 nat -A POSTROUTING -s 10.8.0.0/24 -j MASQUERADE
+ipv4 nat -A POSTROUTING -s 10.9.0.0/24 -j MASQUERADE
+ipv6 nat -P PREROUTING ACCEPT
+ipv6 nat -P INPUT ACCEPT
+ipv6 nat -P OUTPUT ACCEPT
+ipv6 nat -P POSTROUTING ACCEPT
+ipv4 mangle -P PREROUTING ACCEPT
+ipv4 mangle -P INPUT ACCEPT
+ipv4 mangle -P FORWARD ACCEPT
+ipv4 mangle -P OUTPUT ACCEPT
+ipv4 mangle -P POSTROUTING ACCEPT
+ipv6 mangle -P PREROUTING ACCEPT
+ipv6 mangle -P INPUT ACCEPT
+ipv6 mangle -P FORWARD ACCEPT
+ipv6 mangle -P OUTPUT ACCEPT
+ipv6 mangle -P POSTROUTING ACCEPT

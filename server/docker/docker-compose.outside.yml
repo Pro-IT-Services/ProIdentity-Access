@@ -1,0 +1,11 @@
+# The port for computers outside the company's network. A port that Docker opens is open at once, so it stands in a file of its own:
+# "remote.sh outside" writes PROIDENTITY_TUNNEL_PORT into .env, and then common.sh adds this file.
+services:
+  tunnel:
+    ports:
+      - "${PROIDENTITY_TUNNEL_PORT:-51850}:51850/udp"
+
+  # It tells the server which port it is. Without its word the server lets nobody in from outside.
+  guard:
+    environment:
+      PROIDENTITY_TUNNEL_PORT: ${PROIDENTITY_TUNNEL_PORT:-51850}

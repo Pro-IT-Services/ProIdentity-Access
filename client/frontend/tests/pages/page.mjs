@@ -19,13 +19,14 @@ export const config = '[Interface]\nPrivateKey = AAAA\nAddress = 10.7.0.2/32\nDN
 const standIn = fs.readFileSync(path.join(import.meta.dirname, 'stand-in.js'), 'utf8')
 const q = JSON.stringify
 
-/** Opens the page with a scenario: see stand-in.js, and size: [width, height]. */
-export async function openPage({ send, url, scenario, picture }) {
+/** Opens the page with a scenario: see stand-in.js, size: [width, height], and mac for the page as it is there. more runs after the stand-in. */
+export async function openPage({ send, url, scenario, picture, more = '' }) {
   const [width, height] = scenario.size || [960, 660]
   await send('Page.enable')
   await send('Runtime.enable')
   await send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false })
-  await send('Page.addScriptToEvaluateOnNewDocument', { source: `window.__scenario = ${q(scenario)};\n${standIn}` })
+  if (scenario.mac) await send('Emulation.setUserAgentOverride', { userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)', platform: 'MacIntel' })
+  await send('Page.addScriptToEvaluateOnNewDocument', { source: `window.__scenario = ${q(scenario)};\n${standIn};\n${more}` })
   await send('Page.navigate', { url })
 
   const evaluate = async expression => {
@@ -43,7 +44,7 @@ export async function openPage({ send, url, scenario, picture }) {
   const t = (key, values = {}) => Object.entries(values).reduce((text, [name, value]) => text.replaceAll(`{${name}}`, value), dictionary[key])
 
   const page = {
-    evaluate, t,
+    evaluate, send, t,
     ready: () => until('document.body && document.body.innerText.length > 20', 'the page is empty'),
     check: (ok, problem) => { if (!ok) throw new Error(problem) },
     picture: async what => {

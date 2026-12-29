@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -58,7 +59,7 @@ func TestImportTunnelPersistsEncryptedConfigWhenKeyIsSet(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadFile(persisted config) error = %v", err)
 	}
-	if strings.HasPrefix(string(data), "{") || strings.Contains(string(data), "test-private-key") {
+	if json.Valid(data) || strings.Contains(string(data), "test-private-key") { // its random first byte can be a "{"
 		t.Fatalf("persisted config is plaintext: %q", string(data))
 	}
 }

@@ -510,9 +510,11 @@ func checkTOTP(userID, purpose, secret, code string) bool {
 		return false
 	}
 	step, ok := auth.MatchTOTPStep(secret, strings.TrimSpace(code), time.Now())
-	if !ok {
-		return false
-	}
+	return ok && takeTOTPStep(userID, purpose, step)
+}
+
+// takeTOTPStep consumes the time step of a right code, and is false if one from it or a later one was used already.
+func takeTOTPStep(userID, purpose string, step int64) bool {
 	totpUsedMu.Lock()
 	defer totpUsedMu.Unlock()
 	for other, o := range totpPurposes {

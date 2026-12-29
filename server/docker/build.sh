@@ -3,6 +3,8 @@ set -eu
 . "$(dirname "$0")/common.sh"
 
 ensure_env
+find_image
 cd "$PROJECT_DIR"
-compose build proidentity
+refuse_older_source
+build_image
 

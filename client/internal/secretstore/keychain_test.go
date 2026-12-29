@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -14,9 +15,18 @@ type fakeKeychain struct {
 	items    map[string]string
 	cmdLines []string // every command line, which other users could read
 	broken   bool     // stores nothing and doesn't say so
+	locked   bool
 }
 
-var errNoItem = errors.New("exit status 44")
+type exitStatus int
+
+func (e exitStatus) Error() string { return fmt.Sprint("exit status ", int(e)) }
+func (e exitStatus) ExitCode() int { return int(e) }
+
+const (
+	errNoItem = exitStatus(44)
+	errLocked = exitStatus(36)
+)
 
 func (f *fakeKeychain) run(stdin string, args ...string) ([]byte, error) {
 	f.cmdLines = append(f.cmdLines, strings.Join(args, " "))
@@ -38,6 +48,9 @@ func (f *fakeKeychain) run(stdin string, args ...string) ([]byte, error) {
 		return nil, nil
 	case "find-generic-password", "delete-generic-password":
 		account := args[2]
+		if f.locked {
+			return nil, errLocked
+		}
 		secret, ok := f.items[account]
 		if !ok {
 			return nil, errNoItem
@@ -122,6 +135,22 @@ func TestKeychainLeavesNothingBehind(t *testing.T) {
 	}
 	if _, err := k.get("ovpn-cfg-1"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("deleted secret: %v", err)
+	}
+}
+
+// The own key of the app on a computer isn't there, or the keychain is only locked: that isn't the same, or somebody would lose the only key.
+func TestLockedKeychain(t *testing.T) {
+	f, k := newFakeKeychain(t)
+	name := LocalPrefix + "1"
+	if _, err := k.get(name); !errors.Is(err, ErrNotFound) {
+		t.Error("nothing was stored:", err)
+	}
+	if err := k.put(name, []byte("secret")); err != nil {
+		t.Fatal(err)
+	}
+	f.locked = true
+	if _, err := k.get(name); err == nil || errors.Is(err, ErrNotFound) {
+		t.Error("a locked keychain counts as an empty one:", err)
 	}
 }
 

@@ -1,0 +1,126 @@
+{
+  "label": "proidentity-access/scan/results/v1",
+  "fields": [
+    {
+      "name": "MainKey",
+      "type": "bytes",
+      "value": "f8835f7f61826796e176687cf5184127a29bdd1041758df3ef48e402332bca8a221fb8f442bfb180320384338c8ebc81"
+    },
+    {
+      "name": "Scanner",
+      "type": "bytes",
+      "value": "1e8bb2b271387fd4bb97f6d253a8ca2d49b339ed15a86eb49719cd0447c270f2"
+    },
+    {
+      "name": "Copy",
+      "type": "bytes",
+      "value": "ceb0fc6bbfd04cd192dda209010cc31c6be93a8f147219fc47471c2da61d328a"
+    },
+    {
+      "name": "Time",
+      "type": "num",
+      "value": 1798286400
+    },
+    {
+      "name": "Signatures",
+      "type": "num",
+      "value": 1798279200
+    },
+    {
+      "name": "Files",
+      "type": "list",
+      "value": [
+        {
+          "type": "list",
+          "value": [
+            {
+              "name": "Sum",
+              "type": "bytes",
+              "value": "e77294143238efda80b2166443d90a8ba4accc0df6d4df9a32d3364c2a9e6220"
+            },
+            {
+              "name": "Size",
+              "type": "num",
+              "value": 4711
+            },
+            {
+              "name": "Result",
+              "type": "text",
+              "value": "clean"
+            },
+            {
+              "name": "Word",
+              "type": "list",
+              "value": []
+            }
+          ]
+        },
+        {
+          "type": "list",
+          "value": [
+            {
+              "name": "Sum",
+              "type": "bytes",
+              "value": "d8c0379d0cb8928b30852d0abd4d841df2c06934500926bf126bef414014fbd9"
+            },
+            {
+              "name": "Size",
+              "type": "num",
+              "value": 68
+            },
+            {
+              "name": "Result",
+              "type": "text",
+              "value": "threat"
+            },
+            {
+              "name": "Word",
+              "type": "list",
+              "value": [
+                {
+                  "type": "text",
+                  "value": "Eicar-Test-Signature"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "list",
+          "value": [
+            {
+              "name": "Sum",
+              "type": "bytes",
+              "value": "77a0a6e6cf49854830bc312b847d9a10a5ab08f7af380688b85a12791332d8c7"
+            },
+            {
+              "name": "Size",
+              "type": "num",
+              "value": 8589934592
+            },
+            {
+              "name": "Result",
+              "type": "text",
+              "value": "unchecked"
+            },
+            {
+              "name": "Word",
+              "type": "list",
+              "value": [
+                {
+                  "type": "text",
+                  "value": "too-large"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "text": "cHJvaWRlbnRpdHktYWNjZXNzL3NjYW4vcmVzdWx0cy92MQAABgAAADD4g19_YYJnluF2aHz1GEEnopvdEEF1jfPvSOQCMyvKiiIfuPRCv7GAMgOEM4yOvIEAAAAgHouysnE4f9S7l_bSU6jKLUmzOe0VqG60lxnNBEfCcPIAAAAgzrD8a7_QTNGS3aIJAQzDHGvpOo8Uchn8R0ccLaYdMooAAAAIAAAAAGsvrEAAAAAIAAAAAGsvkCAAAAD7AAMAAABBAAQAAAAg53KUFDI479qAshZkQ9kKi6SszA321N-aMtM2TCqeYiAAAAAIAAAAAAAAEmcAAAAFY2xlYW4AAAACAAAAAABaAAQAAAAg2MA3nQy4koswhS0KvU2EHfLAaTRQCSa_EmvvQUAU-9kAAAAIAAAAAAAAAEQAAAAGdGhyZWF0AAAAGgABAAAAFEVpY2FyLVRlc3QtU2lnbmF0dXJlAAAAUgAEAAAAIHegpubPSYVIMLwxK4R9mhClqwj3rzgGiLhaEnkTMtjHAAAACAAAAAIAAAAAAAAACXVuY2hlY2tlZAAAAA8AAQAAAAl0b28tbGFyZ2U",
+  "sha256": "a05e5668c18b72a831dc127ab602f1864135e6dad0a771ecf8898283380a8286",
+  "short_code": "M1F5-CT61-HDSA-GCEW",
+  "pq": "5kPQA-Xy8MKJ9FerLHEoObO4cV_4c65e5L8bbozdmnFiIrzuIpTnvDf83zXsC6vdaQ2sez_HrkF6a4ddZ4MOP1pAIiU7JivMEfi63WmAZtcV83ps0fHKjVs5ne9AambtuYXzyb4Qa0B3-bCHklGuNwF5EYn_tqjA4VEWqbcclpSZOEOjDqE5Fa1jTLhALvuq_T6BZS9D2HeL3h9etXQZoRjFtI2kVUx89TLgEK04L5AjlH0REvIEV1aqHSHGqiD2nMElNs43fbam__zrbjBDf4Wm7dMlrt2mNjL0XmBlFGG1w2ONFvz-AteRTHREASuIDJMu2EKUbpePXM8wm2sv_WFVsgWnrgcYFw2B70C4GGEpjJ5anz4QGpnWgPxzX_wFIur_KzSvsgVtifh6QgrHpmp3x6brMyiCpFhowgLQn7YCXveZHSjWPQCAyxD_edW6cHKUl4T5FwU68C7z-XRefNidONbC2UPqBPrKbGUYjPZxWkbEXXUHGxIMayvky3XK3PQEKRW47Tk-l_KRR2Pl3beSNG6yrg0eGDSrao86SHURkMnyL-xgRZFXBL9Q7MVJaq-orjwrkKm5BvAI8A-ZrwceIakm2zVIe3zviW3UiervSWZ20E9PXcBWqnGO9ymyG8VN0NgGPh6rZRU4uTEVwePOIDjOhmafr0k3x5T6CAc0Q3L1Yjno-YwjNENyNLUKB3Wxyk3KL6zhrcB0KycW1uZukETJlVe_HjngSrQvDs5V1pOMh3ekrpGgTjN3cO2pJVH6Rl97Ie3scAUcSEZVY2O7ok4BxUjxm68oK5ar-dQbs5WU6vHHryzCvoPl51RqPDoRqU8sb3OCGxVFHb45jZ4Kbe1bCqZOrHG6VcRRse7FrmuCxdRW73l48qejzkGgNvCERfzHFGOObpEopwD4AvWTSCd3Ej27SM6Sa4lvB8wuIe3XvJOLXlw4EzLgXt0IsfEsr1t3rGa-6qX0bN4l45xL6H6TzBCXFbuAIqGTrvq8djM0G_BZleB47b68WSyTrgo9jPlOkiyK1xK7ByahTMBfZUSH3prZmUikCXR7vErB96mb8Fq76_Pk8OaP1d2yhHHVRASefaK2Hs0IGJhj6hvRoINGfa9kmROIszwecsj4Ngp1Pm19YYxKeog6uvNdr8kYL9FG6DISq-nm-dy4wgXLbJcFeLta_LS2MvHfXNdDfSa6KItIIqIMScTpfNNm9u9eDfmVdOsJrYx98ExNHcU9JdZQO6v4ga51amMVX3pUWsdiUqkr9TtRc1VU2VYdLmV_55vNJ9BQ2f-9hiAvMJDquGS0N97BACSkUo1d07F1MB5SSaGQOMOYZ5wJKCzRge5-bMDkUdtUt4mY0Mc2W7QIhIAAajbyS65EfIHYKuGK5JuiSAJMyuRmNtDpwjUt_4PUX9wKNfmpHpruGvPP8KbKOea_QQ6DTq5JPKCdU0mXkIitedjcX8NQZOXBFkce8FSu8D9JJbIerSB8-LsoZWVy546oIUIJfg61DatH6CqQePhNrspo-wyVkxfypDTWyfRYCqHPirzeTAUpK1ob6Jv6MkeemZ2SHZuMhZg0ujGQIq7Sx67yp5IZWROi8Y1fPGViWTgmNzvzKgvECuisxn3BVoKtLMKOw3qanY_WyVttTaCKvNICxvVbshvfVKfTfmQFqdNcTTFDo_5aSKCZigSwrbvI5RDJ-oSlUIEVKNfzZaepHyBXcxfK2hGpaX-2XiRcJOLYCaP-XC6Gx_42H5TjPP8lgboiGWkzPPrakAl_GnZfmeLJCZgNeom13wVYkRK4uTVQrovI6aLLggWEVh-tvslj0cSGI65y-GZpyXcU5eP3Ub-kypbAdg4b_lF9M9IVO7j6HkVrqQxIN8fjM30EpaJUwE7FuvypVP8fdSy7CalxQfEAob3Kqaeop1-vVgAsnz6tMkobQLZUPqMclBxxc_z9JMNpci11Zpa2L3Bb8-yPZNaeEKcd7nAHfk6mv62LmNjf7KpmkT-kgt8T-NJWWh8mfOIqBxf-AUGudK_Mptd2ymc2TXPsgb70eVJzQXKeUGj-z8Vr5Lccwg_lUCXhSqQgmHT7AQevpcbU233pmOdAvVR66V1zd0Ge3CHtUrUvNETlaQOjr4Z-OOAQC6ZMcpuL_-RjFsYvZzryQGJzCrPJEvxZ1jBRCUtHYx5dXiKZt3e9Ygax72QDB4aoDZtX0iSQ7u304xNHSr4pBxlg7M7z3-RTqhetLZrlX7pAkvzDqRq1t4w2UbxCE2lCDxZcraqEhSsyrgVoafvtkhH6OqCqcrH8m_bo-kf1pUGx0i2A0FO5cIDyzybk6hWmU5kNvWNRuA_WNIKT50IX3sFW0N_jOjx15NcvgltIe21BLi-Wf7qOYOl9ag0ZZ7fbRqYCOUdj7rISHWc9HZX0PVBfmNdond1agpjKIZZP08xV5MUoFFySO83YZdafeKiy-JDc-zLnxaiPmqwZ52vxjbd0goz74Fo2XEc5RlW6i1zWgKhlfismoe9Lh6aBX3rLW-YFBMg0XqTEhAaFzR3xWXmclaeIl1vWNTdf4B41H5OqN9y72xb8LZwdjQe4vcbqMc9vwbq_xwOcpo6iSVupjZstYE3aAl1a0e7HcY42oJUGwJRdZ5GyXB_8h8ymsMpbveWuKi3TJyIgGmLCWhvcmjsENPABfbZItHLmGENIMEJjaHecGR70drFX4OKeMNXpkAuiFCKxMsAj7QzyEdez0K67QPU7U2_ukCbsA_cGEC-XuC5UyekH1oJPrgJ2lZpuCfZTBVQW1KTft3GeYG982trayPDRCoL-OykQOsTwbapz-KWzo6SoC56Dj8wn4fi2U7IPETJdUFiOiAN4RpbnM00ZjD-zIVx4uUd5yWQuVqQ1a_xe6F87uK7CzyBxQ9rHwt93plpiVV03DI4XzZRZ7y9SCKMYdshlcJiF4miNtpKWKgqkphuh0Axug2eyghIaZPPB0B2y5d3hdU76M1UofGCQ2tdu4uX2CkPg4uNOoxnjEavevitt1i4WHN6dONVkTg17UtiO1QKoAfH00N2915_4FmOoxEgE5MaGFx1L1YCcZCciDmdTfm-_Zo0nYDOMd0CS2slCOZN1pm3cNVC3RsGN-kwlQMwpky2g-UwtVHY4OBGedzQWzT4-vC1Xk1AbryJbVzbinW7nkmP5OMzk_TsLeToDpkE2NNF0MqIeN-8xJ__jSrqqg_XqBSA6M29EvDM8kalMYy53-JJsiAuHxg0dvJfoJLXjtBmYPfGbQMlCZRX3o08TpUOcUL8ERCABOPEpq6mCLaGxm7EbEnAmgV51Qe_EBwdgsz-d7NzUFMt5uWdiWi7XJIBiM4h9kAWmxNeBotUzUz2fjKp_8XG1LrsUDsGctkpFNfno-RIHKO9CM8iZpJqeCxZbD0tPgMcdtT-2BUZEtB5VzVTWyB4iAlyfOUOufZm0i9ESLvnbJpYfkfkGwTEksCLNL5fVVkkoJx_1lOnq7C_kY2jBHO699VHcOOBJu1JBdVThqrI0KKOHEbJZK3jwiCraVKpsjnARB4E_7alwf42wfVqhczIZUKiaVniV2MtLvubTlogIxOUqm0QTcJLgFKBHaKMp5B2m0Uf0g9-Vt7dMLitF6JfGloHwkIEppDSSBUhSE5D46rWWL2rS6_R5ZNTCpjVZ43d8XJT3ozEMdU5_w1WijWtbODUiud3DfxW_t39Ry3pHNT4qeAYqG3SbFdOB6nZo8KWeylpyfuayDO9W0uMm9HQVGWtnSwDqg1gJmmxz89DHSX3cm2dJEHAyHe5iEHPHEbAvRGzIyBL7fdspVm5f9aSrH-cFCKOUKUL4Bfq1FWtM419NjrpSA0W4senEHKdnhLOjnkPnag6k0w0oy0ZqxhdNg7RXm8DomdHb_zGNeY5IT7BC9ZYPSMUxJMbEoMGImR1PygzrEIT_mavRmfnTkiDD-0p6ctz2weSXWm_4tDZvtTcRkm6Ebf5OdBpYwlNUfhui8kEt3K3t7s4BKBUMwjlPwuQp-jF9I6ZC8RurZrnBEhagmP1EKPk89URQftfiN_9jV74xs70iK6sVe1YJ6GaQkEXLZDo3cKIUBUgGMhR6AEaO7EbExpeep6MuE57ni2rLs97mpJF9oXkwfoCxp3D3xlQmGvJZPCIKovvW3Ut0u-3BIa6_fu6OMfDcrhdxttxpNTq6zVGLKXK5n5qY-Y-PoZnafWSnBZH-Yv-z6Ajty1TxKAf0yR7zfVM5pFBNRVQXvk8C9pv-x0OKN9fvqLdup4JCrHqVUHUuSL1MzLflgwwnm5Jj0B4dWEERcvmGFEFxLUrDHG3Mnt1HBkzmOamTOR0MJFiKmqHf5Oolw-X0Bj1umb_m2OD8YJCmqO_0Bx4fXomaorkAAAAAAAAAAAAAAAAAAAAAAAAACQ0TFhwk",
+  "classic": "MEUCIQC8GgdQdesKkOg4FBS8efXfmAk13UiLnIaXZ6jc17NBbwIgS1b9VR1HgzHq-Cq1UjNcCu-Tm1QvP5n1iZxL3dRynRE"
+}

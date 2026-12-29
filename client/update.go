@@ -37,7 +37,28 @@ func (a *App) CheckForUpdate() (*ipc.UpdateState, error) {
 	if !a.client.IsConnected() {
 		return nil, errors.New(tr("err.serviceNotRunning"))
 	}
-	return a.client.CheckUpdate(serverURL)
+	st, err := a.client.CheckUpdate(serverURL)
+	if err != nil {
+		return nil, errors.New(updateText(err.Error()))
+	}
+	return inUsersLanguage(st), nil
+}
+
+// updateText returns what the service says about updates in the user's language, if
+// it's one of the texts that people can do something about.
+func updateText(text string) string {
+	switch text {
+	case ipc.UpdateUnknownKey:
+		return tr("err.updateUnknownKey")
+	case ipc.UpdateKeysDamaged:
+		return tr("err.updateKeysDamaged")
+	}
+	return text
+}
+
+func inUsersLanguage(st *ipc.UpdateState) *ipc.UpdateState {
+	st.Error, st.Warning = updateText(st.Error), updateText(st.Warning)
+	return st
 }
 
 // InstallUpdate asks the service to download and install the update. The app
@@ -67,18 +88,22 @@ func (a *App) UpdateState() (*ipc.UpdateState, error) {
 	if !a.client.IsConnected() {
 		return &ipc.UpdateState{State: "idle", CurrentVersion: update.Version}, nil
 	}
-	return a.client.UpdateStatus()
+	st, err := a.client.UpdateStatus()
+	if err != nil {
+		return nil, err
+	}
+	return inUsersLanguage(st), nil
 }
 
 // onUpdateState forwards update progress to the UI. When installation starts
 // the app quits so the installer can replace it; the service reopens it.
 func (a *App) onUpdateState(st ipc.UpdateState) {
-	runtime.EventsEmit(a.ctx, ipc.EventUpdateState, st)
+	runtime.EventsEmit(a.ctx, ipc.EventUpdateState, *inUsersLanguage(&st))
 	if st.State == "installing" {
 		a.quitForUpdate.Do(func() {
 			go func() {
 				time.Sleep(1500 * time.Millisecond)
-				runtime.Quit(a.ctx)
+				quit(a.ctx)
 			}()
 		})
 	}

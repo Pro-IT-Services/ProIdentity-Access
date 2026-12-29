@@ -32,6 +32,7 @@ import (
 	"proidentity/internal/config"
 	"proidentity/internal/db"
 	"proidentity/internal/devcrypto"
+	"proidentity/internal/remotehook"
 	"proidentity/internal/session"
 	"proidentity/internal/storagekey"
 	"proidentity/internal/wireguard"
@@ -164,7 +165,7 @@ func (h *harness) start() {
 	rateMu.Lock()
 	rateBuckets = map[string]rateBucket{}
 	rateMu.Unlock()
-	h.srv = NewServer(cfg, d, sm, reg, nil, key)
+	h.srv = NewServer(cfg, d, sm, reg, nil, key, remotehook.Off{})
 }
 
 func (h *harness) user(name string, isAdmin bool, password string) string {

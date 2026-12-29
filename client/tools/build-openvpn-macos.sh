@@ -28,7 +28,7 @@ WORK="$REPO_ROOT/build/third_party/openvpn-macos-work"
 INSTALL_DIR=/Library/ProIdentity/openvpn
 STAGE="$WORK/stage"
 PREFIX="$STAGE$INSTALL_DIR"
-MIN_MACOS=12.0
+MIN_MACOS=13.0
 JOBS=$(sysctl -n hw.ncpu)
 
 # Fails if the binary has a path in someone's home folder built in.
@@ -36,7 +36,12 @@ no_home_paths() {
     ! LC_ALL=C grep -aq "/Users/" "$1"
 }
 
-if [[ -x "$OUT/openvpn" && "${1:-}" != "--force" ]] && no_home_paths "$OUT/openvpn"; then
+# The macOS that the binary is built for.
+built_for() {
+    otool -l "$1" | awk '$1 == "minos" { print $2; exit }'
+}
+
+if [[ -x "$OUT/openvpn" && "${1:-}" != "--force" ]] && no_home_paths "$OUT/openvpn" && [[ "$(built_for "$OUT/openvpn")" == "$MIN_MACOS" ]]; then
     echo "  OpenVPN for macOS already built ($OUT)"
     exit 0
 fi

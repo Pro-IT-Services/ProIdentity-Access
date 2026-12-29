@@ -17,12 +17,12 @@ import (
 var assets embed.FS
 
 func main() {
-	if ranForUninstaller(os.Args[1:]) {
+	if ranForUninstaller(os.Args[1:]) || ranForRemote(os.Args[1:]) {
 		return
 	}
 	app := NewApp()
 
-	err := wails.Run(&options.App{
+	err := wails.Run(withRemote(app, &options.App{
 		Title:            "ProIdentity Access",
 		Width:            960,
 		Height:           660,
@@ -81,7 +81,7 @@ func main() {
 				Message: "VPN Client",
 			},
 		},
-	})
+	}))
 
 	if err != nil {
 		log.Fatal(err)

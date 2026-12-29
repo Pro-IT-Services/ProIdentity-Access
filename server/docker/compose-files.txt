@@ -1,0 +1,18 @@
+# SHA-256 of every Compose file for the server that a release of ours ever had, with Unix line endings. setup.sh knows by it whether
+# somebody has changed one. Whoever changes a file adds its new line, and the old ones stay (TestComposeFilesAreKnown).
+3aba109997bf50940e3d1216132d77304cbbad5d5b014eb0b1894a78418ab189  docker-compose.beside.yml
+a673545b8f07d5236a0d39496db7ed1190a5fc8ae483cc931796857893fa0830  docker-compose.https.yml
+dc5ef5a77a299b5d7ce73c3d4e0103b3053b74305e216133c74f060180773ce6  docker-compose.https.yml
+32b9486e1ba0efcc430a77012942f0be2aa278114f318ffbf415370f7386665d  docker-compose.outside.yml
+00d9b8ad67298bd3fad6a583d4f5ad7c94be4b4646310307c6e77e7ec9cc733f  docker-compose.remote.yml
+15a0ccff46a1c35a9e846b8dd1bc30b90dac72d3599efa713bbda16652546f07  docker-compose.remote.yml
+bebef3e3fdec2658ccf8ef5227ea47af91bdd833b96ccce62c66af364caa155b  docker-compose.remote.yml
+f5e8daeb7773c1ece043cbd9184005514246ab2e8059288067e86670430eb80f  docker-compose.remote.yml
+45c08ca7b8870841917e5bfde1bd0b0346a1cb7f58f41ab234265ac7ea58e33b  docker-compose.yml
+4c08b3e662d6337d073ca96e87cba255e984c76c8b429d90c312e53c102a3bfa  docker-compose.yml
+54f1117a7231c2c1972015457d4b4abad0acaed22d387ea9bf6d5a671d908dcc  docker-compose.yml
+72a066c58bb28d9fda418b29b91bc8ee52f5e2aae78c1fb8c7b2a70a317b520d  docker-compose.yml
+8aa703c5b7911f055025c1da47b32f05464d056d7b52159b81bb836e531b172a  docker-compose.yml
+9586eecdd62e2a2ac51ffb482e5083e483381edec4ef8d107f42b4c0b13d3a7f  docker-compose.yml
+d1a9958d22b4e27363c5ca83ea1eee794f236c257a85da8d447bbcce3904cc6e  docker-compose.yml
+f2817ec125b740f5626af79481e7c0c97cbbd72efd17841df712581c20557302  docker-compose.yml

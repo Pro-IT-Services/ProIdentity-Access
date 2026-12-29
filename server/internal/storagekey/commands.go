@@ -45,6 +45,23 @@ func Check(ctx context.Context, db *sqlx.DB, path string, out io.Writer) error {
 	return nil
 }
 
+// Fits says whether a key file belongs to the database of a backup, before anything is restored: stored is the value of its row
+// storage_key_check. It needs no database.
+func Fits(file io.Reader, stored string) error {
+	text, err := io.ReadAll(io.LimitReader(file, 64<<10))
+	if err != nil {
+		return fmt.Errorf("the storage key can't be read: %w", err)
+	}
+	f, err := parseFile(text)
+	if err != nil {
+		return err
+	}
+	if plain, err := f.key.Open(checkColumn, checkRow, stored); err != nil || string(plain) != checkText {
+		return errWrong
+	}
+	return nil
+}
+
 // alone makes sure that no server runs with this key or this database, and that
 // none starts until done is called.
 func alone(ctx context.Context, db *sqlx.DB, path string, out io.Writer) (work *session, done func(), err error) {
