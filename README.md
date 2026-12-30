@@ -1,179 +1,257 @@
 # ProIdentity Access
 
-Your people connect to the company's network with one click, and each of them reaches only what you allow.
-You run the server yourself: one Linux machine, one command, free for your company.
-We host nothing and collect no data.
+**A self-hosted VPN and remote access server for companies.** Your employees connect from home or on the road with one
+click, and each person reaches only the servers, printers and applications that you allow. Optionally, your IT can also
+help people on their computers and manage servers remotely.
 
-| The app, for Windows, Mac, Android and iPhone | The web panel, for the admin |
+You run it on your own Linux server. There is no cloud account, we host nothing, and we collect no data.
+
+| The app for employees (Windows, Mac, Android, iPhone) | The web panel for the administrator |
 | --- | --- |
 | ![The Access app, connected to the company's network](server/docs/pictures/app.webp) | ![The web panel with its overview](server/docs/pictures/panel.webp) |
 
-## What do you want?
+**Contents:** [Features](#features) · [How it works](#how-it-works) · [Requirements](#requirements) · [Installation](#installation) ·
+[First setup](#first-setup) · [Remote management](#remote-management-beta) · [Update](#update) · [Backup and restore](#backup-and-restore) ·
+[Limitations](#limitations) · [Documentation](#documentation) · [Security](#security) · [License](#license)
 
-Run one line on a Linux machine. A minute or a few later you see the address of your server, its code for the app,
-and the password of the first admin.
+## Features
 
-| What do you want? | Run this |
-| --- | --- |
-| **The server,** directly on this machine | `curl -fsSL https://github.com/Pro-IT-Services/ProIdentity-Access/releases/latest/download/install.sh \| sudo sh -s native` |
-| **Everything with Docker:** server, database, relay and tunnel for remote management, and the virus scanner for copied files | `curl -fsSL https://github.com/Pro-IT-Services/ProIdentity-Access/releases/latest/download/install.sh \| sudo sh -s docker` |
-| **Only the virus scanner,** on a machine of its own | The Access app shows the line for it: Remote management, Add a device, Scanner |
-| **Update** | `sudo proidentity update` |
-| **Update** a server that is older than 0.8.0, also one from `git clone` | `curl -fsSL https://github.com/Pro-IT-Services/ProIdentity-Access/releases/latest/download/install.sh \| sudo sh -s update` |
-| **Backup** into one file | `sudo proidentity backup` |
-| **Restore,** also on a new machine | `sudo proidentity restore FILE` |
-| **Address, code and state** once more | `sudo proidentity status` |
+**VPN access**
 
-Not sure? Without a word at the end it asks you, once:
+- WireGuard VPN with new keys for every connection. OpenVPN and WireGuard profiles of other servers can be used as well.
+- Access rights for each person: a whole network, a single server, or only one port on it. When you remove a right, open
+  connections end immediately.
+- Sign-in with password and authenticator app, passkey, security key, or an approval on the phone with ProIdentity.
+- Apps in 8 languages that work without administrator rights and update themselves from your server.
+- A personal dashboard for each user with links, programs and network shares.
 
-```sh
-curl -fsSL https://github.com/Pro-IT-Services/ProIdentity-Access/releases/latest/download/install.sh | sudo sh
+**Administration**
+
+- Web panel with users, roles, connection history, audit log and alerts to your phone.
+- Update, backup and restore with one command each.
+
+**Remote management (beta, switched off by default)**
+
+- Screen sharing, Remote Desktop, VNC, SSH terminal, file transfer, and the web pages of switches and printers.
+- Every connection has to be approved and is recorded.
+
+## How it works
+
+```mermaid
+flowchart LR
+  A["Employee at home<br>with the Access app"] -- "encrypted VPN" --> S["Your Linux server<br>with ProIdentity Access"]
+  S --> F["File server"]
+  S --> R["Internal application"]
+  S -. "not allowed: blocked" .-> X["Everything else"]
+  P["Administrator<br>with a browser"] -- "web panel" --> S
 ```
 
-**What the machine needs.** The script says so itself before it begins, if there is too little.
+1. You install ProIdentity Access on **one Linux server in your company's network**.
+2. In its web panel you create the users and choose what each of them may reach.
+3. Your employees install the Access app, type the address of your server, sign in and click **Connect**.
 
-| | System | Memory | Free disk |
-| --- | --- | --- | --- |
-| Server | Debian 12, 13, Ubuntu 22.04, 24.04, 26.04 | 1 GB | 2.5 GB |
-| Everything with Docker | Debian 13, Ubuntu 22.04, 24.04, 26.04 | 4 GB. With 2 GB it leaves the scanner away | 10 GB |
-| Only the scanner | Debian 12, 13, Ubuntu 22.04 and newer | 4 GB | 10 GB |
+## Requirements
 
-- [Remote management](#remote-management-beta) needs 20 GB more of free disk, for its recordings.
-- The server needs a processor by Intel or AMD (64 bit). The scanner also runs on ARM.
-- A fresh Debian may have neither `curl` nor `sudo`. Then, as root: `apt install -y curl`, and leave `sudo` away.
-- The script installs MariaDB or Docker from the packages of your system, if they are missing.
-- It loads the release from here and checks its signature before it unpacks anything. The script itself comes from GitHub
-  without a signature. If you don't want to trust GitHub for that: [check by hand](server/docs/check-by-hand.md).
+**A Linux server that is always on,** either a physical machine or a virtual one, for example on Proxmox, VMware or Hyper-V.
+A fresh installation of Debian or Ubuntu that is used for nothing else is best.
 
-Something else: [Proxmox](server/proxmox/README.md) · [a database of your own](server/docs/install-by-hand.md) ·
-[a domain and a web proxy](server/docs/reverse-proxy.md) · [which ports](server/docs/firewall.md)
+| | Standard installation | Installation with Docker |
+| --- | --- | --- |
+| Operating system | Debian 12, 13, Ubuntu 22.04, 24.04, 26.04 | Debian 13, Ubuntu 22.04, 24.04, 26.04 |
+| Processor | Intel or AMD, 64 bit | Intel or AMD, 64 bit |
+| Memory | 1 GB | 4 GB (2 GB without the virus scanner) |
+| Free disk space | 2.5 GB | 10 GB |
+| With remote management | 20 GB more, for recordings | 20 GB more, for recordings |
 
-## First steps
+**In your router or firewall,** forward two ports to this server, so that people can connect from outside:
 
-**In the web panel**
+| Port | For |
+| --- | --- |
+| 443 (TCP) | Sign-in in the app, and the web panel |
+| 51820 (UDP) | The VPN itself. The port that you choose for your VPN server |
 
-1. Open the address in a browser. It warns you, because the server has made its certificate itself. With a domain, put a
-   [web proxy](server/docs/reverse-proxy.md) in front, and the warning is gone.
-2. Sign in as `admin`. Change the password and switch on 2FA in your profile.
-3. **VPN Servers:** add one. Open its UDP port in your firewall, or forward it in your router. With Docker the port has to be
-   from 51820 to 51840.
-4. **Access, Resources:** what people may reach, for example `192.168.1.20`, port 443.
-5. **Access, Bundles:** put resources together, for example "Accounting".
-6. **Access, People:** add a person, and choose the servers and bundles.
+[All ports, and which must never be open](server/docs/firewall.md)
 
-**In the app**
+**The apps:** Windows, macOS 13 or newer (Apple processor), Android. The iPhone app is waiting for Apple's approval.
 
-1. Install it: [Windows and Mac](https://github.com/Pro-IT-Services/ProIdentity-Access/releases/latest),
-   [Android](https://play.google.com/store/apps/details?id=com.proitservices.proidentity.access). iPhone: coming, it waits for Apple.
-2. Type the address of the server. At an IP address, the app shows a code. It must be the one that the server has shown
-   at the end of its installation, or with `sudo proidentity status`.
-3. Sign in and click Connect.
+## Installation
 
-The Mac app needs macOS 13 or newer and a processor by Apple. It isn't signed by Apple yet, so macOS blocks it at first: allow
-it under System Settings, Privacy & Security, and open it again. From then on the apps update themselves from your server.
+Sign in to your Linux server, for example with SSH, and run **one** of these two commands there. Not sure which one? Take the
+standard installation.
+
+**Standard installation.** Installs the server and its database (MariaDB) as normal system services.
+
+```sh
+curl -fsSL https://github.com/Pro-IT-Services/ProIdentity-Access/releases/latest/download/install.sh | sudo sh -s native
+```
+
+**Installation with Docker.** Installs everything in containers: server, database, remote management and a virus scanner for
+transferred files. Docker is installed too, if it is missing.
+
+```sh
+curl -fsSL https://github.com/Pro-IT-Services/ProIdentity-Access/releases/latest/download/install.sh | sudo sh -s docker
+```
+
+After a few minutes the installer shows three things. Write them down:
+
+- the **address** of the web panel,
+- the **password** of the first administrator, whose user name is `admin`,
+- the **code of your server**, which you compare in the app when you connect the first time.
+
+`sudo proidentity status` shows address and code again later.
+
+<details>
+<summary>Is it safe to run a script from the internet?</summary>
+
+The script downloads the release from this repository and checks its signature before it unpacks anything. The script itself is
+not signed, so for that you trust GitHub. If you don't want to, [check and install everything by hand](server/docs/check-by-hand.md).
+
+</details>
+
+<details>
+<summary>"curl: command not found" or "sudo: command not found"</summary>
+
+A fresh Debian may have neither. Sign in as `root`, run `apt install -y curl`, and leave out the word `sudo` in the command.
+
+</details>
+
+Other ways: [Proxmox virtual machine with one command](server/proxmox/README.md) · [your own database](server/docs/install-by-hand.md) ·
+[your own Docker Compose file](server/docs/docker.md)
+
+## First setup
+
+### 1. In the web panel
+
+1. Open the address in your browser. The first time it shows a certificate warning, because the server made its certificate
+   itself. With a domain and a [web proxy](server/docs/reverse-proxy.md) the warning is gone.
+2. Sign in as `admin`, change the password and switch on two-factor authentication in your profile.
+3. **VPN Servers:** create a VPN server. Its UDP port is the one that you forward in your router. With Docker, choose one from
+   51820 to 51840.
+4. **Access → Resources:** add what people should reach, for example `192.168.1.20`, port `443`.
+5. **Access → Bundles:** group resources, for example "Accounting".
+6. **Access → People:** create the users and give each one a VPN server and bundles.
+
+### 2. On the employee's computer or phone
+
+1. Install the app: [Windows and Mac](https://github.com/Pro-IT-Services/ProIdentity-Access/releases/latest) ·
+   [Android](https://play.google.com/store/apps/details?id=com.proitservices.proidentity.access)
+2. Type the address of your server. If it is an IP address, the app shows a code. It has to be the code that the installer showed.
+3. Sign in and click **Connect**.
+
+**On a Mac:** the app isn't signed by Apple yet, so macOS blocks it the first time. Allow it under System Settings → Privacy &
+Security and open it again.
+
+The [wiki](https://access.proidentity.cloud/wiki/en/first-steps.html) shows all of this with pictures.
+
+## Remote management (beta)
+
+Help an employee on their screen, work on a server, or open the web page of a switch, all in the same app. The connections go
+through your own server, which can't read them.
+
+To start, open **Remote management** in the web panel and switch it on. Then install the agent on the computers that you want to
+manage. The app makes one installer for all of them. [Step by step](https://access.proidentity.cloud/wiki/en/remote-setup.html)
+
+- **Approval:** each connection is approved with a security key (YubiKey), with the ProIdentity app on the phone, or with a
+  6-digit code. [Supported security keys](server/docs/security-keys.md)
+- **Transparency:** whoever sits at the computer sees who is connected and can end it at any time.
+- **Rights:** for groups of computers or for a single one, if you want only with the approval of a colleague each time.
+- **Recording:** connections are recorded, and only people with that right can watch the recordings.
+- **Virus scan:** transferred files are checked with ClamAV, on this server or on one of its own.
+
+**Beta** means that we have tested it thoroughly, but no independent company has checked its security yet. Start with computers
+that aren't critical.
 
 ## Update
+
+Run this on your Linux server:
 
 ```sh
 sudo proidentity backup
 sudo proidentity update
 ```
 
-- The server checks the signature of the new version itself. If something isn't right, nothing is changed and it keeps running.
-- Everybody who is connected has to connect again. If you reach the server only through this VPN, the update still goes on by itself.
-- Have about 700 MB of free disk space, with Docker 3 GB.
-- Read "Before you upgrade" in the release notes. [More about updates, and how to go back](server/docs/update.md).
+The server checks the signature of the new version first. If something is wrong, it changes nothing and keeps running. Connected
+users have to connect again afterwards. Read "Before you upgrade" in the
+[release notes](https://github.com/Pro-IT-Services/ProIdentity-Access/releases) first.
 
-## Backup
+**From a version before 0.8.0,** run this once instead of `sudo proidentity update`:
 
-`sudo proidentity backup` puts database, settings and everything else that the server has into one file in
-`/var/backups/proidentity`. Take it away from the machine, and encrypt it: it has the data of all your people.
+```sh
+curl -fsSL https://github.com/Pro-IT-Services/ProIdentity-Access/releases/latest/download/install.sh | sudo sh -s update
+```
 
-**The storage key isn't in it.** The secrets in the database are encrypted with this key, so without it no backup can be used.
-Copy it once to another place. The backup says how.
+[More about updates, and how to go back to an older version](server/docs/update.md)
 
-To restore, set up the new machine with the same line as the old one, put the backup and `storage.key` into one folder, and run
-`sudo proidentity restore FILE`. [More about backups](server/docs/backup.md).
+## Backup and restore
 
-## What it can do
+```sh
+sudo proidentity backup
+```
 
-- **Access for each person:** servers, bundles and single resources. The server enforces the limits, not the app, and what you
-  take away ends at once, also for connections that are open.
-- **WireGuard with new keys for every connection.** OpenVPN and WireGuard profiles of other servers can be assigned to people,
-  or they import their own.
-- **Signing in** with an authenticator app, a passkey, a security key, or an approval on the phone with ProIdentity. What goes to
-  ProIdentity can have a second, post-quantum encryption, and be signed by your server, so that a stolen API key alone is useless.
-- **Apps that need no administrator rights,** in 8 languages. They know when somebody is in the office and needs no VPN.
-- **A dashboard** with links, programs and shares for people or roles.
-- **Roles, audit log, connection history** and alerts to the phones of your admins.
-- **Every VPN connection gets new WireGuard keys and a new preshared key,** which the apps for Windows and Mac receive over a post-quantum key exchange (X25519 with ML-KEM-768; not measured yet with the phone apps). So traffic that is recorded today stays unreadable, also for a quantum computer. Older web proxies in front of the server can't do this yet, see below.
-- **Secrets in the database are encrypted,** and each release has two signatures, one of them post-quantum.
+This writes one file with the database and all settings to `/var/backups/proidentity`. Copy it to another place and encrypt it,
+because it contains your users' data.
 
-### Remote management (beta)
+> **Important:** the storage key is not part of the backup, and without it no backup can be restored. The backup command tells you
+> where the key is. Copy it once to a safe place.
 
-Help somebody at the screen, open a terminal or Remote Desktop, copy files, or open the web page of a switch: in the same app
-and through your own server, which can't read any of it. **It is switched off until an admin switches it on** in the panel,
-under Remote management.
+To restore, install ProIdentity Access on the new server as described above, put the backup file and `storage.key` into one folder
+there, and run:
 
-- Every connection is approved with a security key (YubiKey), the phone, or to begin with a 6-digit code, and is recorded.
-  Only people with the right to it can open the recordings, and two of them delete some together, if there are two.
-  [Which security keys work](server/docs/security-keys.md).
-- The person at the computer always sees who is there, and can end it.
-- Everybody sees only the devices that they may use. A rule opens a single one to a person or a role, if you want only with the yes
-  of a colleague each time.
-- In your own network and over the VPN there is nothing to set up: computers find the server by themselves, also while the domain,
-  the web proxy or the internet is down.
-- Copied files are checked by ClamAV on a scanner of your own.
-- **Beta means:** we have tested it a lot, but nobody from outside has checked its security yet. Try it on computers that
-  aren't critical first.
+```sh
+sudo proidentity restore FILE
+```
 
-### What it can't do yet
+[More about backups](server/docs/backup.md)
 
-- The server doesn't run on ARM.
-- Behind an older web proxy (OpenSSL before 3.5) the VPN's preshared key travels without post-quantum protection. The server's own HTTPS and newer proxies have it. Imported profiles and OpenVPN keep the keys of their maker.
-- The web panel speaks only English.
-- Remote management works from the apps for Windows and Mac, not from phones. Other security keys than YubiKeys with firmware 5.7
-  or newer aren't accepted.
-- ClamAV finds less than a commercial scanner. What it couldn't check is shown as "not checked", never as clean.
-- Without a free permit, computers show a red warning when somebody connects over a VPN or from outside, and installers lead only to
-  the local addresses of your server, not to its domain. [How to get the permit](https://access.proidentity.cloud/wiki/en/permit.html).
+## Limitations
 
-## More
+- The server doesn't run on ARM processors. The virus scanner does.
+- The web panel is only in English.
+- Remote management works from the apps for Windows and Mac, not from phones.
+- Of the security keys, only YubiKeys with firmware 5.7 or newer can approve remote connections.
+- Without a free permit, managed computers show a red warning when somebody connects over a VPN or from outside your network, and
+  installers can't contain your domain. [How to get the permit](https://access.proidentity.cloud/wiki/en/permit.html)
+- ClamAV finds fewer threats than commercial scanners. Files that couldn't be checked are marked as "not checked".
 
-**The [wiki](https://access.proidentity.cloud/wiki/) shows every step with pictures,** in English and Slovak. For whoever runs the server:
+## Documentation
 
-| | |
+**[Wiki with pictures](https://access.proidentity.cloud/wiki/)** in English and Slovak, for administrators and users.
+
+| Topic | |
 | --- | --- |
-| [Settings](server/docs/settings.md) | Which file has what, and every setting |
-| [A domain and a web proxy](server/docs/reverse-proxy.md) | Nginx with a public certificate |
+| [Settings](server/docs/settings.md) | All configuration files and options |
+| [Domain and web proxy](server/docs/reverse-proxy.md) | Nginx with a public certificate |
 | [Ports and firewall](server/docs/firewall.md) | What has to be open, and what never |
-| [Docker](server/docs/docker.md) | What runs, settings, a Compose file of your own |
-| [Proxmox](server/proxmox/README.md) | A finished virtual machine from one line |
-| [Updates](server/docs/update.md) | Going back, a new key of ours, older versions |
-| [Backups](server/docs/backup.md) | Every night, encrypted, by hand |
-| [Storage key](server/docs/storage-key.md) | What is encrypted, and a lost key |
-| [Installation by hand](server/docs/install-by-hand.md) | A database of your own, other systems |
-| [Check by hand](server/docs/check-by-hand.md) | The signature, without a script of ours |
-| [When something doesn't work](server/docs/troubleshooting.md) | Where to look |
-| [Building it yourself](server/docs/build.md) | Server and apps from this source |
+| [Docker](server/docs/docker.md) | Containers, settings, your own Compose file |
+| [Proxmox](server/proxmox/README.md) | A ready virtual machine with one command |
+| [Updates](server/docs/update.md) | Going back, older versions |
+| [Backups](server/docs/backup.md) | Automatic and encrypted backups |
+| [Storage key](server/docs/storage-key.md) | What is encrypted, and what to do if the key is lost |
+| [Manual installation](server/docs/install-by-hand.md) | Your own database, other systems |
+| [Checking a release by hand](server/docs/check-by-hand.md) | The signature, without our script |
+| [Troubleshooting](server/docs/troubleshooting.md) | When something doesn't work |
+| [Building from source](server/docs/build.md) | Server and apps |
 
-In this repository: `server/` (server, web panel, relay and tunnel), `client/` (app for Windows and Mac), `android/` and `ios/`.
-The agent, the program on your computers and on the scanner, comes finished and signed with every release. Its source isn't
-here for now, because with it somebody could easily build one without our warnings.
+**Source code:** `server/` (server and web panel), `client/` (Windows and Mac), `android/`, `ios/`. The agent for managed computers
+is included in each release as a signed program. Its source isn't public for now, because it would make it easy to build one without
+the warnings that protect people from fraud.
 
-## Security and privacy
+## Security
 
-- **Self-hosted, all of it.** Your server loads its updates from GitHub when you start one, and the scanner its signatures from
-  ClamAV. Only if you switch on approvals on the phone, it asks our service ProIdentity for them. Nothing else leaves your server.
-- Use the first admin's password once and change it. Give few people the role of an admin.
-- Never open port 8080 to a network: it has no encryption.
-- Keep `/etc/proidentity` and your backups private.
+- **Encryption:** each VPN connection gets new WireGuard keys and a new preshared key. The apps for Windows and Mac receive it over a
+  post-quantum key exchange (X25519 with ML-KEM-768), so recorded traffic stays unreadable even for a future quantum computer.
+  Exceptions: web proxies with OpenSSL before 3.5, and imported profiles. It hasn't been measured with the phone apps yet.
+- **Signed releases:** each release has two signatures, one of them post-quantum. Secrets in the database are encrypted.
+- **Outgoing connections:** your server contacts GitHub when you start an update, and the virus scanner loads its definitions from
+  ClamAV. If you switch on approval on the phone, the server also contacts our service ProIdentity. Nothing else leaves it.
+- **Your part:** give few people the administrator role, never open port 8080 to a network because it isn't encrypted, and keep
+  `/etc/proidentity` and your backups private.
 
 ## License
 
 ProIdentity Access is free for personal, internal, and company use under the ProIdentity Access Free Internal Use License 1.0.
 Redistribution, resale, hosted-service/MSP/provider use, white-labeling, and sharing modified builds require prior written
-permission from Pro-IT-Services. See [LICENSE](LICENSE) before using, modifying, or deploying this project. What others have made
-and we build in: [server](server/THIRD-PARTY-NOTICES.txt), [apps](client/installer/THIRD-PARTY-NOTICES.txt).
+permission from Pro-IT-Services. See [LICENSE](LICENSE) before using, modifying, or deploying this project. Third-party software:
+[server](server/THIRD-PARTY-NOTICES.txt), [apps](client/installer/THIRD-PARTY-NOTICES.txt).
 
 WireGuard is a registered trademark of Jason A. Donenfeld.
