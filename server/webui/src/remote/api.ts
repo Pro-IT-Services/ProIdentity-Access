@@ -29,6 +29,8 @@ export interface Recording {
   until: number
   size: number
   state: 'runs' | 'complete' | 'incomplete'
+  seen?: number // since when there was something to see
+  nothing?: string // why there never was
 }
 
 export interface LogEntry {
@@ -51,6 +53,8 @@ export interface Device {
   address: string
   asked: number
   connected: boolean
+  /** How it is connected now, as it says itself. */
+  way?: 'local' | 'vpn' | 'outside'
   last_seen: number
   trouble?: string
   /** So many others have to agree to each connection. */
@@ -62,6 +66,8 @@ export interface Rights {
   groups: { name: string; devices: number; rights: Right[] }[]
   /** Access for a limited time. */
   limited: { username: string; device: string; rights: string; until: number }[]
+  /** Rights on one device alone. ask: whose yes each connection needs. Empty: nobody's. */
+  rules: { who: string; device: string; rights: string; ask: string[] }[]
   /** Otherwise whatever gives something needs two people. */
   one_admin: boolean
   /** People may confirm with the code from the phone, without a security key. */
@@ -96,6 +102,8 @@ export interface Join {
   line: string
   windows?: string // missing at an IP address: an installer does it
   until: number
+  /** As in Installer.files. */
+  local_only?: boolean
 }
 
 /** One thing that has to be true before it can be switched on, or should be. */
@@ -149,7 +157,7 @@ export interface Installer {
   own?: boolean
   outside?: boolean
   /** While it works, and this server has the agent. */
-  files?: { name: string; line: string; arguments: string; unix: string }
+  files?: { name: string; line: string; arguments: string; unix: string; /** Only the server's local addresses are in them: there is no permit for its domain. */ local_only?: boolean }
 }
 
 /** Hours by the computers' own clocks. From 0 to 0: at any time. */

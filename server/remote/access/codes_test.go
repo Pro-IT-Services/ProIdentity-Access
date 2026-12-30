@@ -248,7 +248,7 @@ func TestCodesAndCritical(t *testing.T) {
 	}
 	k = x.ticket(x.Admin, why)
 	v = access.Connection(k)
-	if _, err := x.List.Agreed(x.Policy, v, dora.Sign(t, v)); !errors.Is(err, access.ErrOnlyKey) {
+	if _, err := x.List.Agreed(x.Policy, vectors.Must(access.PlaceOf(x.d.door.Device)), v, dora.Sign(t, v)); !errors.Is(err, access.ErrOnlyKey) {
 		t.Error("dora agrees with a code:", err)
 	}
 	if _, err := x.open(k, x.Admin.Sign(t, v), dora.Sign(t, v)); !errors.Is(err, access.ErrOthers) {

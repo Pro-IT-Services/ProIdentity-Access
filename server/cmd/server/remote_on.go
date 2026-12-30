@@ -43,8 +43,10 @@ func remoteCommand(args []string) (code int, known bool) {
 	return 0, true
 }
 
-func remoteHook(settings string, db *sqlx.DB, key *storagekey.Key) remotehook.Hook {
-	return remote.New(settings, db, key)
+func remoteHook(settings, certificate string, db *sqlx.DB, key *storagekey.Key) remotehook.Hook {
+	c := remote.New(settings, db, key)
+	c.Certificate = certificate
+	return c
 }
 
 func remoteCodes(s *api.Server) remotehook.Codes { return s.RemoteCodes() }

@@ -12,7 +12,7 @@ import { rt } from './texts'
 
 /** The web page of a device that somebody has asked for, or VNC. It stands in a window of its own; this tab says
  *  how it goes. */
-export interface WebOf { device: string; name: string; through: string; vnc?: boolean; why?: string /* for a critical device */ }
+export interface WebOf { device: string; name: string; through: string; vnc?: boolean; why?: string /* for others who have to agree */ }
 
 type Phase = { at: 'connecting' | 'open' } | { at: 'approve'; approve: Approve } | { at: 'end'; why: string; code: number; detail: string; other?: Other }
 
@@ -47,7 +47,7 @@ export function WebTab({ tab, visible, light, onLook, onChange }: {
     setWatch(nobody)
     let id: string
     try {
-      id = await (tab.vnc ? service.VNC(tab.device, colours.current, words(tab), wantsPhone()) : service.Page(tab.device, colours.current, words(tab), wantsPhone(), tab.why ?? ''))
+      id = await (tab.vnc ? service.VNC(tab.device, colours.current, words(tab), wantsPhone(), tab.why ?? '') : service.Page(tab.device, colours.current, words(tab), wantsPhone(), tab.why ?? ''))
     } catch (e) {
       const p = problemOf(e)
       if (mine === run.current) setPhase({ at: 'end', why: p.code, code: 0, detail: p.detail })

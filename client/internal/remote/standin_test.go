@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -57,6 +58,10 @@ const (
 // port 443, Control behind the link, a relay, agents, and an SSH server on each device. The
 // devices decide themselves about each connection, as real ones (access.Door).
 type standIn struct {
+	noRules   bool // a server from before 0.8.1
+	oldAgents bool // the same for all agents
+	tellsAll  bool // a hacked server asks everybody
+
 	*waytest.Server
 	t      testing.TB
 	URL    string
@@ -103,6 +108,8 @@ type standIn struct {
 	sessions map[text.ID]text.Signed // each device's own list
 	numbers  uint64                  // of those that were signed
 	oneTime  approval.OneTime
+	overLink bool              // its link answers what apps ask on 443, as from 0.8.1 on
+	webDown  atomic.Bool       // its web address leads nowhere any more
 	setup    *papers.Private   // while nothing is set up
 	before   func()            // happens before a step is taken, with mu held
 	newer    uint64            // number of the list that a device knows
@@ -125,6 +132,7 @@ type standIn struct {
 	connects map[text.ID]*connecting
 	wanted   []papers.AskedLimited
 	alerts   []papers.Alert
+	old      bool          // like 0.8.0: everybody in the list hears of all devices
 	NoNews   string        // code with which the calls for questions and alerts fail
 	NoAsks   *papers.Error // to every new question
 
@@ -173,7 +181,9 @@ type store struct {
 	mu     sync.Mutex
 	pieces [][]byte
 	half   text.Random
-	loaded int // bytes that somebody has loaded
+	by     text.ID           // the device
+	mark   *text.SeenSession // of the device, once it knows
+	loaded int               // bytes that somebody has loaded
 }
 
 func (s *store) Begin(piece []byte, half text.Random) error {
@@ -182,6 +192,14 @@ func (s *store) Begin(piece []byte, half text.Random) error {
 	s.pieces, s.half = [][]byte{piece}, half
 	return nil
 }
+
+func (s *store) marks(m text.SeenSession) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.mark = &m
+}
+func (s *store) Seen()              { s.marks(text.SeenSession{At: uint64(time.Now().Unix())}) }
+func (s *store) Nothing(why string) { s.marks(text.SeenSession{Why: &why}) }
 
 func (s *store) Piece(_ uint64, piece []byte) error {
 	s.mu.Lock()
@@ -234,7 +252,13 @@ func emptyStandIn(t testing.TB) *standIn {
 		apps: map[text.ID]appOf{}, net: map[string]string{}, names: map[string]string{}, pending: map[text.ID]text.TicketSession{}, besides: map[uint64]papers.NewStep{}, connects: map[text.ID]*connecting{}, open: map[text.ID]*running{}, stores: map[text.ID]*store{}, sessions: map[text.ID]text.Signed{}}
 	s.Control = s.control
 	s.testKeys()
-	web := httptest.NewServer(s.web())
+	calls := s.web()
+	web := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.webDown.Load() {
+			panic(http.ErrAbortHandler)
+		}
+		calls.ServeHTTP(w, r)
+	}))
 	t.Cleanup(web.Close)
 	s.URL = web.URL
 	s.Status = papers.Status{State: papers.StateSetup}
@@ -487,6 +511,18 @@ func (s *standIn) control(who link.Identity) http.Handler {
 	s.manyCalls(call)
 	s.codeCalls(call)
 	s.scanCalls(call)
+	if s.overLink {
+		web := s.web()
+		for path, to := range map[string]string{"GET /v1/app/status": "/remote/status", "POST /v1/app/certificate": "/remote/app/certificate", "GET /v1/app/release": "/remote/agent/release", "GET /v1/app/program": "/remote/agent/program"} {
+			m.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) {
+				s.mu.Lock()
+				r.Header.Set("Authorization", s.apps[who.ID].Username)
+				s.mu.Unlock()
+				r.URL.Path = "/api/v1" + to
+				web.ServeHTTP(w, r)
+			})
+		}
+	}
 	call("GET /v1/app/devices", func(w http.ResponseWriter, _ *http.Request, a appOf) {
 		list := []papers.Device{}
 		for _, d := range s.devices {
@@ -494,7 +530,9 @@ func (s *standIn) control(who link.Identity) http.Handler {
 				list = append(list, d.Device)
 			}
 		}
-		list = s.withTargets(list, a.ID)
+		if list = s.withTargets(list, a.ID); !s.old {
+			list = s.onlyOwn(list, a.ID)
+		}
 		if s.lie != nil {
 			list = s.lie(list)
 		}
@@ -611,8 +649,7 @@ func (s *standIn) control(who link.Identity) http.Handler {
 	})
 	call("POST /v1/app/sessions/{id}/phone", func(w http.ResponseWriter, r *http.Request, a appOf) {
 		id := must(text.ParseID(r.PathValue("id")))
-		p, _ := s.list.Person(a.ID)
-		s.ring(w, a, id.String(), must(approval.ForPhone(access.Connection(s.pending[id]), approval.Extra{Name: p.Name})), func(w http.ResponseWriter, yes papers.Approval) { approved(w, id, yes) })
+		s.ring(w, a, id.String(), must(s.list.OnPhone(a.ID, access.Connection(s.pending[id]))), func(w http.ResponseWriter, yes papers.Approval) { approved(w, id, yes) })
 	})
 	call("GET /v1/app/sessions/{id}/approval", func(w http.ResponseWriter, r *http.Request, a appOf) {
 		if c := s.connects[must(text.ParseID(r.PathValue("id")))]; c != nil {
@@ -622,6 +659,37 @@ func (s *standIn) control(who link.Identity) http.Handler {
 		s.rung(w, a, r.PathValue("id"))
 	})
 	return m
+}
+
+// onlyOwn is what the real server gives (Control.devices).
+func (s *standIn) onlyOwn(all []papers.Device, person string) (list []papers.Device) {
+	me, _ := s.list.Person(person)
+	reaches := map[text.ID]bool{}
+	for _, d := range slices.Backward(all) { // the targets stand behind the devices that reach them
+		var target *access.Target
+		e, err := s.list.Device(d.Entry)
+		at, _ := access.PlaceOf(e)
+		if d.Through != (text.ID{}) {
+			var t access.Target
+			t, err = s.list.Target(d.Entry, d.Found)
+			at, target = t.Place(), &t
+		}
+		if err != nil { // a hacked server: nobody has confirmed it so
+			list = append(list, d)
+			continue
+		}
+		switch {
+		case me.Manages || s.list.Sees(person, at, d.System, target):
+			reaches[d.Through], d.Rules = true, !s.oldAgents
+		case me.Recordings || reaches[d.ID]:
+			d = papers.Device{ID: d.ID, Name: d.Name, System: d.System, Connected: d.Connected, Entry: d.Entry, Through: d.Through}
+		default:
+			continue
+		}
+		list = append(list, d)
+	}
+	slices.Reverse(list)
+	return list
 }
 
 func (s *standIn) signed(t text.TicketSession) text.Signed {
@@ -643,7 +711,7 @@ func (s *standIn) accessCalls(call func(string, func(http.ResponseWriter, *http.
 		if other, ok := s.shows[a.ID]; ok {
 			steps = other
 		}
-		out := papers.Access{Steps: steps[min(after, len(steps)):], Locked: s.locked[a.ID], Recordings: s.keys[a.ID], Newer: s.newer, AddPhone: s.AddPhone}
+		out := papers.Access{Steps: steps[min(after, len(steps)):], Locked: s.locked[a.ID], Recordings: s.keys[a.ID], Newer: s.newer, AddPhone: s.AddPhone, Rules: !s.noRules}
 		if s.newer > 0 {
 			out.NewerOn, out.NewerBy = "SRV-DB01", []string{"jana"}
 		}
@@ -849,7 +917,16 @@ func (s *standIn) recordingCalls(call func(string, func(http.ResponseWriter, *ht
 		}
 		for id, signed := range s.sessions {
 			if d := s.byID(id); d != nil {
-				out.Sessions = append(out.Sessions, papers.DeviceSessions{Agent: id, Device: d.Name, Keys: d.Keys, Signed: signed})
+				marks := text.RecordingSeen{MainKey: s.Working.MainKey, Agent: id, Made: uint64(time.Now().Unix())}
+				for session, x := range s.stores {
+					x.mu.Lock()
+					if x.by == id && x.mark != nil {
+						x.mark.Session = session
+						marks.Sessions = append(marks.Sessions, *x.mark)
+					}
+					x.mu.Unlock()
+				}
+				out.Sessions = append(out.Sessions, papers.DeviceSessions{Agent: id, Device: d.Name, Keys: d.Keys, Signed: signed, Seen: new(must(d.way.Key.Sign(marks)))})
 			}
 		}
 		if s.Stored != nil {
@@ -996,7 +1073,7 @@ func (s *standIn) describe(id text.ID, pieces [][]byte) (r papers.Recording, ok 
 // serve is the device's side of a terminal, with a recording.
 func (s *standIn) serve(d *device, t papers.Ticket, with *access.Target, viewers text.RecordingViewers) {
 	ctx, end := context.WithCancelCause(context.Background())
-	x, recorded := &running{Ticket: t, device: d, since: time.Now(), end: end}, &store{}
+	x, recorded := &running{Ticket: t, device: d, since: time.Now(), end: end}, &store{by: d.ID}
 	s.mu.Lock()
 	if with != nil {
 		x.target = s.targetByID(with.ID)
@@ -1016,6 +1093,9 @@ func (s *standIn) serve(d *device, t papers.Ticket, with *access.Target, viewers
 	if err != nil {
 		_ = shell.Refuse(c, terminal.Ended{Why: terminal.WhyNoRecording, Detail: err.Error()})
 		return
+	}
+	if t.Kind == text.SessionDesktop || with != nil && t.Kind != text.SessionTerminal {
+		rec.Blank()
 	}
 	x.mu.Lock()
 	x.conn, x.screen, x.cast = c, shell.NewScreen(rec), desk.NewCast(rec)
@@ -1089,7 +1169,7 @@ type app struct {
 	in           SignIn
 	choose, save string
 	touches      int
-	typed, shows int // codes that the person has typed, and that the phone has shown
+	typed, shows int                  // codes that the person has typed, and that the phone has shown
 	types        func(KeyAsks) string // "" gives up. nil: the right one
 	inMu         sync.Mutex
 	*computer

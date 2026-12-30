@@ -160,7 +160,7 @@ func main() {
 	}
 
 	// HTTP server
-	remote := remoteHook(cfgPath, database, key)
+	remote := remoteHook(cfgPath, owncert.File(cfg.Database.StorageKeyFile), database, key)
 	srv := api.NewServer(cfg, database, sessMgr, registry, wa, key, remote)
 	srv.StartBackground(context.Background())
 	addr := fmt.Sprintf("%s:%d", cfg.Server.Host, cfg.Server.Port)
@@ -174,7 +174,7 @@ func main() {
 	if port := cfg.Server.HTTPSPort; port != 0 {
 		go serveHTTPS(newHTTPServer(fmt.Sprintf(":%d", port), srv), owncert.File(cfg.Database.StorageKeyFile))
 	}
-	remote.Start(registry, srv.Tell, remoteCodes(srv))
+	remote.Start(vpn{registry, sessMgr}, srv.Tell, remoteCodes(srv))
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
@@ -189,6 +189,12 @@ func main() {
 	if gone != nil {
 		log.Fatal("ended because of the storage key, see above. Started again, the server checks it")
 	}
+}
+
+// vpn is what remote management sees of the VPN.
+type vpn struct {
+	*wireguard.Registry
+	*session.Manager
 }
 
 // serveHTTPS is for a server without a web proxy. If it doesn't work, for example because a proxy has the port, the VPN goes on.

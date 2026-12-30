@@ -158,8 +158,8 @@ func TestTargets(t *testing.T) {
 
 	list, err := carla.Devices()
 	check(t, err)
-	// She sees all devices, to ask for access, and by the signed list none but the switch is hers.
-	if len(list) != 3 || list[0].Name != "SRV-ONE" || list[2].ID != id || list[2].Through != one.ID || !list[2].Connected || carla.Target(list[2]).Found == nil {
+	// She sees the switch, and the device that reaches it, because her app connects to that one.
+	if len(list) != 2 || list[0].Name != "SRV-ONE" || list[1].ID != id || list[1].Through != one.ID || !list[1].Connected || carla.Target(list[1]).Found == nil {
 		t.Errorf("carla sees %+v", list)
 	}
 	_, err = m.page(dora, "SRV-ONE")
@@ -168,11 +168,10 @@ func TestTargets(t *testing.T) {
 	}
 	_, err = dora.AsksFor(m.find(boss, "SRV-ONE"), text.SessionWeb, nil)
 	refused(t, papers.CodeInvalid, err)
-	for _, kind := range []string{text.SessionWeb, text.SessionTerminal} { // the server lists it for the boss, so dora knows it
-		refused(t, papers.CodeNotAllowed, dora.Call("POST", "/v1/app/sessions", papers.AskSession{Agent: id, Kind: kind}, nil))
+	for _, kind := range []string{text.SessionWeb, text.SessionTerminal} { // as if it weren't there
+		refused(t, papers.CodeNotFound, dora.Call("POST", "/v1/app/sessions", papers.AskSession{Agent: id, Kind: kind}, nil))
 	}
-	_, err = carla.Asks(m.find(carla, "SRV-ONE"), nil)
-	refused(t, papers.CodeNotAllowed, err)
+	refused(t, papers.CodeNotFound, carla.Call("POST", "/v1/app/sessions", papers.AskSession{Agent: one.ID, Kind: text.SessionTerminal}, nil))
 
 	for name, n := range map[string]int{"SRV-ONE": 1, "SRV-TWO": 0} { // a device hears only of those that it reaches
 		var said papers.DeviceAccess
@@ -206,7 +205,7 @@ func TestTargets(t *testing.T) {
 		t.Error(l)
 	}
 	m.runs(dora, 0) // she may watch only the server
-	refused(t, papers.CodeNotAllowed, dora.Call("POST", "/v1/app/sessions", papers.AskSession{Kind: text.SessionWatch, Watch: run.Session}, nil))
+	refused(t, papers.CodeNotFound, dora.Call("POST", "/v1/app/sessions", papers.AskSession{Kind: text.SessionWatch, Watch: run.Session}, nil))
 	check(t, boss.Call("POST", "/v1/app/sessions/"+run.Session.String()+"/end", nil, nil))
 	if e, ok := errors.AsType[*terminal.Ended](<-page.ended); !ok || e.Why != terminal.WhyEnded || e.Detail != "somebody" {
 		t.Error(e)
@@ -248,7 +247,7 @@ func TestTargets(t *testing.T) {
 	says(t, x, "still there")
 	check(t, boss.Change(t.Context(), func(c *text.ApprovalAccess) { c.Gone = []string{access.DeviceName(carla.Target(d).Stands.Keys)} }, nil))
 	reads(t, x, terminal.WhyWithdrawn, "removed or changed")
-	if list, err := carla.Devices(); err != nil || len(list) != 2 {
+	if list, err := carla.Devices(); err != nil || len(list) != 0 {
 		t.Errorf("carla still sees %+v, %v", list, err)
 	}
 	m.takeOut("SRV-ONE")

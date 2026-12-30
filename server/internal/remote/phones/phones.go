@@ -1,5 +1,6 @@
 // Package phones asks people for an approval on their phone, through ProIdentity's API v2
-// (docs/proidentity-api.md, section 4). Requests are encrypted (sealed.go).
+// (docs/proidentity-api.md, section 4), with the client that everything on this server uses (internal/pushauth). It only
+// ever asks with the second encryption.
 //
 // It only carries what a phone has signed. Whether that approves anything is for package
 // approval, here and on the device: ProIdentity's word alone never counts.
@@ -14,13 +15,13 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
 	"time"
 
+	"proidentity/internal/pushauth"
 	"proidentity/remote/approval"
 	"proidentity/remote/papers"
 	"proidentity/remote/sign"
@@ -31,25 +32,14 @@ import (
 // there is never a second one beside it.
 const Life = 2 * time.Minute
 
-var (
-	// ErrUnsupported means that no phone of this person can answer. Nothing was sent.
-	ErrUnsupported = errors.New("phones: no phone of this person can answer")
-	// ErrUnsealed means that an answer wasn't encrypted by ProIdentity, so it counts for nothing.
-	ErrUnsealed = errors.New("phones: this answer doesn't come from ProIdentity")
-)
+// ErrUnsupported means that no phone of this person can answer. Nothing was sent.
+var ErrUnsupported = errors.New("phones: no phone of this person can answer")
 
-// Refused is a no of ProIdentity.
-type Refused struct {
-	Status  int           `json:"-"`
-	Code    string        `json:"code"`
-	Message string        `json:"message"`
-	Wait    time.Duration `json:"-"`
-}
+// Client asks for signed approvals.
+type Client struct{ service *pushauth.Client }
 
-// Error goes into our log, so what ProIdentity says stands there in quotation marks and is cut.
-func (r *Refused) Error() string {
-	return fmt.Sprintf("phones: %d %.200q: %.200q", r.Status, r.Code, r.Message)
-}
+// New is for the key that the panel has.
+func New(c *pushauth.Client) *Client { return &Client{c.Sealed()} }
 
 type field struct {
 	Label string `json:"label"`
@@ -114,8 +104,8 @@ func (c *Client) ask(ctx context.Context, q question, r approval.PhoneRequest) (
 		Asked
 		Code string `json:"code"`
 	}
-	err = c.call(ctx, http.MethodPost, "/api/v2/sp/auth-requests", q, &said)
-	if no, ok := errors.AsType[*Refused](err); ok && no.Status == http.StatusNotFound {
+	err = c.service.Call(ctx, http.MethodPost, "/sp/auth-requests", q, &said)
+	if no, ok := pushauth.AsAPIError(err); ok && no.Status == http.StatusNotFound {
 		return a, ErrUnsupported
 	} else if ok {
 		said.Code = no.Code
@@ -141,12 +131,12 @@ func (c *Client) Check(ctx context.Context) (state string, said error) {
 	_, reads := c.Keys(ctx, nobody)
 	_, asks := c.ask(ctx, question{User: nobody}, approval.PhoneRequest{Title: "Test", Fields: []approval.Field{{Label: "Test", Value: "test"}}})
 	for _, err := range []error{reads, asks} {
-		no, ok := errors.AsType[*Refused](err)
+		no, ok := pushauth.AsAPIError(err)
 		switch {
 		case err == nil || errors.Is(err, ErrUnsupported) || ok && no.Status == http.StatusNotFound:
 		case !ok || no.Status == http.StatusTooManyRequests || no.Status >= 500:
 			return papers.PhonesAway, err
-		case no.Code == "unauthorized" || no.Code == "forbidden":
+		case no.Status == http.StatusUnauthorized || no.Code == "forbidden" || no.Code == "address_not_allowed":
 			return papers.PhonesRefused, err
 		default:
 			return papers.PhonesRights, err
@@ -166,7 +156,7 @@ func (c *Client) Answer(ctx context.Context, id string) (a *approval.PhoneAnswer
 			Signatures []papers.PhoneSignature `json:"signatures"`
 		} `json:"signed_approval"`
 	}
-	if err := c.call(ctx, http.MethodGet, "/api/v2/sp/auth-requests/"+url.PathEscape(id), nil, &s); err != nil {
+	if err := c.service.Call(ctx, http.MethodGet, "/sp/auth-requests/"+url.PathEscape(id), nil, &s); err != nil {
 		return nil, false, err
 	}
 	switch {
@@ -202,7 +192,7 @@ func (c *Client) Keys(ctx context.Context, user string) (list []Key, err error) 
 			Via      string       `json:"registered_via"`
 		} `json:"keys"`
 	}
-	if err := c.call(ctx, http.MethodGet, "/api/v2/sp/users/"+url.PathEscape(user)+"/approval-keys", nil, &a); err != nil {
+	if err := c.service.Call(ctx, http.MethodGet, "/sp/users/"+url.PathEscape(user)+"/approval-keys", nil, &a); err != nil {
 		return nil, err
 	}
 	if a.User != user {
@@ -243,18 +233,3 @@ func (c *Client) KeyOf(ctx context.Context, user string, a approval.PhoneAnswer)
 }
 
 var b64 = base64.RawURLEncoding
-
-// New is the client for ProIdentity itself.
-func New(apiKey string) (*Client, error) {
-	var roots []Root
-	if err := json.Unmarshal(rootsFile, &roots); err != nil {
-		return nil, err
-	}
-	return NewAt("https://verify.proidentity.cloud", roots, apiKey), nil
-}
-
-// NewAt is for the stand-in, too, which has root keys of its own.
-func NewAt(base string, roots []Root, apiKey string) *Client {
-	return &Client{base: base, roots: roots, apiKey: apiKey, web: &http.Client{Timeout: 15 * time.Second,
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
-}

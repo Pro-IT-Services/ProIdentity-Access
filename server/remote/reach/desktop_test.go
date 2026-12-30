@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"slices"
 	"strings"
@@ -51,6 +52,25 @@ func vnc(c net.Conn) {
 	defer c.Close()
 	_, _ = io.WriteString(c, "RFB 003.008\n")
 	_, _ = io.Copy(c, c)
+}
+
+// vncLogin asks for a password as a real VNC server does. If it is right, it takes keys, 8 bytes each time.
+func vncLogin(right bool, keys int64) func(net.Conn) {
+	return func(c net.Conn) {
+		defer c.Close()
+		says := func(s string, then int64) {
+			_, _ = io.WriteString(c, s)
+			_, _ = io.CopyN(io.Discard, c, then)
+		}
+		says("RFB 003.008\n", 12)
+		says("\x01\x02", 1)
+		if says("the 16 byte test", 16); !right {
+			says("\x00\x00\x00\x01\x00\x00\x00\x15Authentication failed", 0)
+			return
+		}
+		says("\x00\x00\x00\x00", 1)
+		says(strings.Repeat("\x00", 23)+"\x04SRV1", 8*keys)
+	}
 }
 
 func (x *world) windows(t *testing.T) (*fake.Server, access.Target) {
@@ -135,15 +155,127 @@ func TestDesktopThroughADevice(t *testing.T) {
 		} else if _, err := io.ReadFull(c, hello); err != nil || string(hello) != "RFB 003.008\n" {
 			t.Errorf("VNC says %q, %v", hello, err)
 		}
+		if p.seen.Load() {
+			t.Errorf("%s: seen, and the app has shown nothing yet", kind)
+		}
+		if err := s.Picture(second); err != nil {
+			t.Fatal(err)
+		}
 		s.Close()
 		within(t, app)
 		within(t, device)
-		if _, n := p.play(t, x, o); n != 1 || !papers.InApp(kind, true) {
+		if _, n := p.play(t, x, o); n != 2 || !papers.InApp(kind, true) {
 			t.Errorf("%s: %d pictures of the app in the recording", kind, n)
 		}
 		if want := desktopAddress + map[string]string{text.SessionDesktop: ":3389", text.SessionVNC: ":5900"}[kind]; !slices.Equal(x.went, []string{want}) {
 			t.Errorf("%s: the device in between was at %q", kind, x.went)
 		}
+	}
+}
+
+// second is the first one with something of the target on it.
+var second = screen.Picture{Number: 2, Width: 800, Height: 600, Last: true, Data: []byte{2}}
+
+// A connection that comes to nothing has its recording, too, and says that nobody has seen anything, and why. If an app
+// hides what it shows, the bytes say it.
+func TestNothingToSee(t *testing.T) {
+	x := newWorld(t)
+	w, target := x.windows(t)
+	w.Quiet = true // no key changes the picture
+	page := x.oldSwitch(t)
+	x.listen(t, desktopAddress+":3389", func(c net.Conn) { w.Serve(c) })
+	browse := func(path string) func(*testing.T, *reach.Session) {
+		return func(t *testing.T, s *reach.Session) { _, _ = get(t, browser(s), path) }
+	}
+	why := terminal.WhyClosed
+	hacked := func(right bool, sends string) func(*testing.T, *reach.Session) { // whatever it has done, it says that the login was refused
+		return func(t *testing.T, s *reach.Session) {
+			x.listen(t, desktopAddress+":5900", vncLogin(right, 1))
+			c := vectors.Must(s.Desktop(t.Context()))
+			_, _ = io.WriteString(c, "RFB 003.008\n\x02"+strings.Repeat("r", 16)+sends)
+			_, _ = io.Copy(io.Discard, c)
+			why = terminal.WhyLogin
+		}
+	}
+	signIn := func(password string) func(*testing.T, *reach.Session) {
+		return func(t *testing.T, s *reach.Session) {
+			c := vectors.Must(s.Desktop(t.Context()))
+			if a, err := fake.SignIn(c, w.Certificate(), fake.User, password); err == nil {
+				drawn(t, a, 1)
+			} else {
+				why = terminal.WhyLogin
+			}
+		}
+	}
+	for name, c := range map[string]struct {
+		target access.Target
+		kind   string
+		do     func(*testing.T, *reach.Session)
+		seen   bool
+	}{
+		"a wrong password":                      {target, text.SessionDesktop, signIn("guess"), false},
+		"the app shows no picture of a desktop": {target, text.SessionDesktop, signIn(fake.Password), false},
+		"the same, but much comes from it":      {target, text.SessionVNC, func(t *testing.T, s *reach.Session) { much(t, vectors.Must(s.Desktop(t.Context()))) }, true},
+		"a wrong password with VNC":             {target, text.SessionVNC, hacked(false, ""), false},
+		"VNC, and a single key is typed":        {target, text.SessionVNC, hacked(true, "\x01\x04keydown"), true},
+		"VNC without a password": {target, text.SessionVNC, func(t *testing.T, s *reach.Session) {
+			c := vectors.Must(s.Desktop(t.Context()))
+			_, _ = io.WriteString(c, "RFB 003.008\n\x01")
+			_, _ = io.ReadFull(c, make([]byte, 2*12+1)) // this one says everything back
+			why = terminal.WhyLogin
+		}, true},
+		"Remote Desktop, and much is typed": {target, text.SessionDesktop, func(t *testing.T, s *reach.Session) {
+			a := vectors.Must(fake.SignIn(vectors.Must(s.Desktop(t.Context())), w.Certificate(), fake.User, fake.Password))
+			go func() { _, _ = io.Copy(io.Discard, a.C) }()
+			before := len(w.Got())
+			for range 200 {
+				_ = a.Send(fake.Key())
+			}
+			for len(w.Got()) < before+200 {
+				time.Sleep(time.Millisecond)
+			}
+			why = terminal.WhyLogin
+		}, true},
+		"a page that answers":    {page, text.SessionWeb, browse("https://" + switchAddress + "/"), true},
+		"one without encryption": {page, text.SessionWeb, browse("http://" + switchAddress + "/"), true},
+		"a page where nobody answers": {page, text.SessionWeb, func(t *testing.T, s *reach.Session) {
+			delete(x.net, switchAddress+":443")
+			browse("https://"+switchAddress+"/")(t, s)
+		}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			before := maps.Clone(x.net)
+			defer func() { x.net = before }()
+			o, err := x.opens(t, x.a.Admin, c.target, c.kind, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s, p, app, device := x.page(t, o)
+			why = terminal.WhyClosed
+			c.do(t, s)
+			s.End(why)
+			within(t, app)
+			within(t, device)
+			if _, n := p.play(t, x, o); n != 1 || p.seen.Load() != c.seen {
+				t.Errorf("%d pictures, seen: %v", n, p.seen.Load())
+			}
+			if c.seen {
+				why = ""
+			} else if why != terminal.WhyClosed { // the device can't read it
+				why = reach.ByApp + why
+			}
+			if p.nothing != why {
+				t.Errorf("it came to nothing because of %q, not %q", p.nothing, why)
+			}
+		})
+	}
+}
+
+// much makes the VNC server of these tests, which says everything back, say more than any login needs.
+func much(t *testing.T, c net.Conn) {
+	go func() { _, _ = c.Write(make([]byte, 100<<10)) }()
+	if _, err := io.ReadFull(c, make([]byte, 100<<10)); err != nil {
+		t.Error(err)
 	}
 }
 

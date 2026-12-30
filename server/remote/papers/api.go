@@ -58,10 +58,14 @@ const (
 	CodeNeedsPermit  = "needs-permit"  // an installer with a domain that no permit of this server names (serverid.MayGo)
 	CodeNeeded       = "code"          // the 6-digit code of the person is missing (CodeHeader)
 	CodeWrong        = "wrong-code"
-	CodeUsed         = "used-code"  // right, but it was used already. The next one counts
-	CodePause        = "code-pause" // too many wrong codes. Until says when the next one is looked at
-	CodeNewPhone     = "new-codes"  // the codes come from another phone than before, and nobody has confirmed that yet (NewCodes)
-	CodeOnlyKey      = "only-key"   // for critical devices only a security key counts
+	CodeUsed         = "used-code"     // right, but it was used already. The next one counts
+	CodePause        = "code-pause"    // too many wrong codes. Until says when the next one is looked at
+	CodeNewPhone     = "new-codes"     // the codes come from another phone than before, and nobody has confirmed that yet (NewCodes)
+	CodeOnlyKey      = "only-key"      // for critical devices only a security key counts
+	CodeOldAgent     = "no-rules"      // the right comes from a rule on this machine, and its agent doesn't know rules yet. It updates itself
+	CodeRoles        = "roles-changed" // the panel has taken this person out of a role through which nobody had to agree, and nobody has confirmed that yet
+	CodeSamePC       = "same-computer" // the yes comes from the same computer as the question
+	CodeNobody       = "nobody-left"   // a rule asks for somebody's yes, and nobody is left who could give it. Those who confirm changes hear of it
 )
 
 // Status is GET /api/v1/remote/status. Without the permission remote.use the app shows nothing of
@@ -75,6 +79,8 @@ type Status struct {
 	// Permit is the one that the server shows its devices. Whether it is good, the app decides itself (serverid.Judge).
 	Permit  *text.Signed `json:"permit,omitempty"`
 	*Server              // main_key and papers
+	// Local are the addresses of the private port for installers (ForInstaller), while somebody without a certificate gets an answer there.
+	Local []string `json:"local,omitempty"`
 }
 
 const (
@@ -85,8 +91,8 @@ const (
 )
 
 const (
-	// Since stage 3 the page is shown with PermissionUse: people in the access list, full admins, and
-	// those whom somebody has invited to register a security key.
+	// The page is shown with PermissionUse: full admins, those whom somebody has invited or who still have to register a security key or a
+	// phone, and people of the access list who may do anything there. Whoever has no right gets nothing, not even the server's name.
 	PermissionUse    = "remote.use"
 	PermissionManage = "remote.access.manage" // may confirm steps of the access list
 	PermissionList   = "remote.sessions.read" // the running connections
@@ -101,6 +107,8 @@ const (
 // (JoinSettings).
 type Settings struct {
 	Address string `json:"address"` // where the device asks its questions, as in the browser
+	// Local are the addresses of the server's private port in its installer (Local). It asks there first.
+	Local []string `json:"local,omitempty"`
 	Server
 	Installer text.ID  `json:"installer"`
 	JoinCode  string   `json:"join_code"`
@@ -108,7 +116,12 @@ type Settings struct {
 	Secret    *text.ID `json:"secret,omitempty"` // of its installer (WithSecret). It never leaves the device, only ProofOf does
 }
 
-// Device is one line of GET /v1/app/devices, which gives []Device sorted by name.
+// Device is one line of GET /v1/app/devices, which gives []Device sorted by name: the devices on which this person has a right that counts
+// now. Whoever may confirm changes gets all of them.
+//
+// Two kinds stand there for another reason, only with ID, Name, System, Connected, Entry and Through, and the app shows no line for them
+// (access.List.Sees): the one that reaches a device without a program of ours, because the app connects to it, checks its keys and says who
+// sees a password there; and for whoever sees recordings every device, because only so the app notices that the server hides some of them.
 type Device struct {
 	ID        text.ID `json:"id"`
 	Name      string  `json:"name"`
@@ -127,10 +140,14 @@ type Device struct {
 	Found   *text.Signed `json:"found,omitempty"`  // text.AccessFound. Missing: nobody has looked there yet
 	// Desktop: a Windows Server with our agent on which Remote Desktop is switched on now (Can).
 	Desktop bool `json:"desktop,omitempty"`
+	// Rules: its agent, or that of the one that reaches it, knows rules (Can). Without that nothing opens that comes only from one, until
+	// it has updated itself.
+	Rules bool `json:"rules,omitempty"`
 	// Outside: it is connected through the tunnel now. Blocked, if it isn't: since when it reaches us over 443, but not the tunnel. Then
 	// its network lets no UDP through, or our router doesn't forward the port.
-	Outside bool  `json:"outside,omitempty"`
-	Blocked int64 `json:"blocked,omitempty"`
+	Outside bool   `json:"outside,omitempty"`
+	Blocked int64  `json:"blocked,omitempty"`
+	Way     string `json:"way,omitempty"` // Can.Way, while it is connected. None: an agent before 0.8.1
 	// Shut is our private port, if it reaches us over 443, but not that port, and computers outside are switched off. POST /v1/app/outside
 	// switches them on, with the address of the server.
 	Shut uint16 `json:"shut,omitempty"`
@@ -140,7 +157,16 @@ type Device struct {
 // new link and whenever it has changed. It is only for the button in the app: the device decides itself.
 type Can struct {
 	Desktop bool `json:"desktop"`
+	Rules   bool `json:"rules,omitempty"` // it gives what comes only from a rule on one machine (access.Rule). Agents before 0.8.1 don't say it
+	// Way is how its link goes: Way…. The device sees that itself, by the network card that the link goes through (package direct).
+	Way string `json:"way,omitempty"`
 }
+
+const (
+	WayLocal   = "local"   // to the private port, directly in the local network
+	WayVPN     = "vpn"     // to the private port, through a VPN or anything that isn't a real network card
+	WayOutside = "outside" // through the tunnel
+)
 
 // AskSession is the body of POST /v1/app/sessions.
 type AskSession struct {
@@ -150,7 +176,8 @@ type AskSession struct {
 	// Abilities are those that this person has on the device (access.List.Abilities). One touch
 	// approves them together with the session.
 	Abilities []string `json:"abilities,omitempty"`
-	// Why is the person's own line, exactly with a critical device (text.CheckWhy).
+	// Why is the person's own line, exactly if others have to agree (access.List.Asks): with a critical device (text.CheckWhy), or by a rule
+	// (text.CheckName, so that a phone can show it).
 	Why string `json:"why,omitempty"`
 }
 
@@ -166,7 +193,7 @@ type Event struct {
 	Ticket  *text.Signed `json:"ticket,omitempty"`
 	// Approval of the session's person, with DoTicket. The device checks it itself.
 	Approval *Approval `json:"approval,omitempty"`
-	// Others have said yes to a connection with a critical device. The device checks these, too.
+	// Others have said yes to it, for a critical device or by a rule. The device checks these, too.
 	Others []Approval `json:"others,omitempty"`
 
 	Target text.ID `json:"target,omitzero"` // with DoLook
@@ -221,6 +248,9 @@ type Value struct {
 type GoOn struct {
 	Session text.ID `json:"session"`
 	Gap     bool    `json:"gap,omitempty"` // the device can't store the recording now
+	// Nothing is the last word about a session that has ended before anybody could see something: why, as in
+	// text.SeenSession. It is for the log.
+	Nothing string `json:"nothing,omitempty"`
 }
 
 // Copying is the body of POST /v1/agent/files, before the first byte of each copy. Without 204
@@ -278,6 +308,10 @@ type Recording struct {
 	Size     int64   `json:"size"`
 	State    string  `json:"state"`
 
+	// What the device has signed about it (text.RecordingSeen), for the panel. The app reads that itself. Seen: since when there was
+	// something to see. Nothing: why there never was. Neither: nobody knows, so it counts as seen.
+	Seen    int64  `json:"seen,omitempty"`
+	Nothing string `json:"nothing,omitempty"`
 	// Shows is the keys hash of the device without our program that it shows, if there is one (Through). Nil: nobody knows it any more. Not in the panel.
 	Shows *text.Hash `json:"shows,omitempty"`
 	// Critical: what it shows is a critical device, or was at any time since then. So no code from the phone opens it. Only in the app's list.
@@ -305,6 +339,8 @@ type DeviceSessions struct {
 	Device string      `json:"device"`
 	Keys   Bytes       `json:"keys"`
 	Signed text.Signed `json:"signed"`
+	// Seen is text.RecordingSeen, if the device's program is newer than 0.8.0.
+	Seen *text.Signed `json:"seen,omitempty"`
 }
 
 // OpenRecording is the body of POST /v1/app/recordings/open.

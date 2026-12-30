@@ -4,9 +4,9 @@ set -eu
 # The release this script belongs to, written here before every release. It
 # installs exactly this one, unless the command names another. The server's
 # program takes its version and day from here too.
-release_version="0.8.0"
+release_version="0.8.1"
 # shellcheck disable=SC2034
-release_date="2026-12-29"
+release_date="2026-12-30"
 # The half of the release key that OpenSSL can check, and the ID of the whole
 # key. Empty until the keys are made: then nothing gets installed.
 release_key="-----BEGIN PUBLIC KEY-----

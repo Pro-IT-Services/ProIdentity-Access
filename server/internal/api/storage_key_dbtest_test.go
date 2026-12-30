@@ -246,7 +246,7 @@ func TestNewSecretsAreStoredEncrypted(t *testing.T) {
 	}
 	resetTOTPUse()
 	h.expect(200, "PUT", "/api/v1/admin/settings", boss, map[string]string{"push_auth_api_key": "pi_live_new", "admin_totp_code": mustCode(t, setup.Secret)})
-	if got := h.srv.pushAPIKey(); got != "pi_live_new" {
+	if got := h.srv.pushAccount().APIKey; got != "pi_live_new" {
 		t.Errorf("API key = %q", got)
 	}
 	// The same one again is no change, so nothing has to be confirmed.
@@ -298,7 +298,7 @@ func TestForeignValuesInTheDatabaseAreNotUsed(t *testing.T) {
 
 	// An API key of their own would let them approve everyone's sign-ins.
 	h.db.MustExec("UPDATE settings SET `value`='pi_live_intruder' WHERE `key`='push_auth_api_key'")
-	if h.srv.pushAuthClient() != nil || h.srv.notificationClient() != nil {
+	if h.srv.pushAuthClient() != nil || h.srv.pushAuthClient() != nil {
 		t.Error("a foreign API key is used")
 	}
 	before := cloud.count("auth-requests")

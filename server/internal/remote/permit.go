@@ -17,7 +17,7 @@ import (
 	"proidentity/remote/text"
 )
 
-// With a free permit nobody is warned of this server, and its installers may use a domain. Every device and every app judges it itself (package
+// With a free permit nobody is warned of this server, and its installers may use a domain. Without one they carry only its local addresses (door.go). Every device and every app judges it itself (package
 // serverid). This server only keeps it, brings it along, and says in time that it ends.
 
 const filePermit = "permit"
@@ -134,7 +134,7 @@ func (c *Control) permitEnds(now time.Time) {
 	if at >= next.Until {
 		what = "the permit of this server has ended on " + date(next.Until)
 	}
-	c.note(store.Event{Kind: papers.AlertPermit, Detail: what + ". From 30 days after that on people at your computers see a warning at every connection. Ask for a new permit in the Access app, page Remote management. It is free"})
+	c.note(store.Event{Kind: papers.AlertPermit, Detail: what + ". From 30 days after that on people at your computers see a warning at every connection over a VPN or from outside. Ask for a new permit in the Access app, page Remote management. It is free"})
 }
 
 func (p *permit) load(folder string) { load(folder, filePermit, p) }

@@ -246,9 +246,12 @@ func (s *Session) File(f files.Fact) error { return s.m.Send(link.ReachFile, f.B
 
 // Close lets the device in between end the session. If the app closed the connection at once, the last notes
 // and pictures could be lost on their way to the recording.
-func (s *Session) Close() error {
+func (s *Session) Close() error { return s.End(terminal.WhyClosed) }
+
+// End is Close with a reason that only the app knows, for example a login that was refused (refusals).
+func (s *Session) End(why string) error {
 	_ = s.c.SetWriteDeadline(time.Now().Add(2 * time.Second))
-	if terminal.Send(s.m, link.End, terminal.Ended{Why: terminal.WhyClosed}) == nil && s.runs.Load() {
+	if terminal.Send(s.m, link.End, terminal.Ended{Why: why}) == nil && s.runs.Load() {
 		select {
 		case <-s.over:
 		case <-time.After(2 * time.Second):

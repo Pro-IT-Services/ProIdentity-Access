@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -19,7 +20,13 @@ import (
 // The whole way of a permit in the app: asking for it with the main key that this app remembers, and taking over only one that fits, before
 // the server gets it.
 func TestPermit(t *testing.T) {
-	s, owner := newStandIn(t), permittest.New(t)
+	for how, owner := range permittest.Both(t) {
+		t.Run(how, func(t *testing.T) { onePermit(t, owner) })
+	}
+}
+
+func onePermit(t *testing.T, owner *permittest.Owner) {
+	s := newStandIn(t)
 	s.Status.Permit, permitKey = nil, func() serverid.Keys { return owner.Public } // newStandIn puts it back
 	a := s.app(t, "anna")
 	if must(a.State()).Permit != nil {
@@ -184,10 +191,70 @@ func TestDomainNeedsPermit(t *testing.T) {
 	if _, err := a.NewInstaller(list.Groups[0].ID, 3, 7, false, false); code(err) != papers.CodeNeedsPermit {
 		t.Error("an installer:", err)
 	}
-	if _, err := a.NewLine(); code(err) != papers.CodeNeedsPermit {
-		t.Error("a line:", err)
+	s.release("0.9.3", "0.9.1", map[string][]byte{"windows-amd64-setup": []byte("the MSI")})
+	if l, err := a.NewLine(); err != nil || !l.NeedsPermit || l.Line+l.Windows != "" || !strings.HasSuffix(l.Scanner, "; fi") || !strings.Contains(l.Scanner, " https://vpn.example.com - scanner;") {
+		t.Errorf("a line for a computer, or none for a scanner: %+v %v", l, err)
 	}
 	if _, err := a.SetAddress(list.List, "https://access.example.com"); code(err) != papers.CodeNeedsPermit {
 		t.Error("the address of the server:", err)
+	}
+
+	// With a local place at the server nobody is stopped: everything is made with the local addresses, and without the domain.
+	s.mu.Lock()
+	s.Status.Local = []string{"192.168.1.10:7443", "203.0.113.7:7443", "10.8.0.1:7443"}
+	s.mu.Unlock()
+	i, err := a.NewInstaller(list.Groups[0].ID, 3, 7, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := must(a.InstallerLines(i.ID))
+	line := must(a.NewLine())
+	if all := l.Name + l.Script + l.Arguments + l.Unix + line.Line; !l.LocalOnly || !line.LocalOnly || line.NeedsPermit || line.Windows != "" || strings.Contains(all, "example.com") || strings.Contains(all, "203.0.113.7") {
+		t.Errorf("%+v %+v", l, line)
+	}
+	at, code1, err := papers.ReadWord(must(papers.WordOf(l.Name)))
+	if err != nil || at != "https://192.168.1.10:7443" || strings.Join(papers.Local(code1), " ") != "192.168.1.10:7443 10.8.0.1:7443" {
+		t.Error(at, papers.Local(code1), err)
+	}
+	if !strings.Contains(line.Scanner, "https://192.168.1.10:7443 https://10.8.0.1:7443 https://vpn.example.com;") {
+		t.Error("a scanner needs no permit for the domain:", line.Scanner)
+	}
+	if _, err := a.NewInstaller(list.Groups[0].ID, 3, 7, false, true); code(err) != papers.CodeNeedsPermit {
+		t.Error("outside nobody reaches a local address:", err)
+	}
+	s.verified(t, "example.com")
+	if l := must(a.InstallerLines(i.ID)); l.LocalOnly || !strings.HasPrefix(l.Name, "ProIdentity-Agent_vpn.example.com_") || !strings.Contains(l.Unix, "https://192.168.1.10:7443 https://10.8.0.1:7443 https://vpn.example.com;") {
+		t.Errorf("with a permit: %+v", l)
+	}
+}
+
+// After the sign-in the app needs the web address no more: its page, new certificates and the programs for computers come over its link.
+func TestWithoutTheWebAddress(t *testing.T) {
+	s := newStandIn(t)
+	s.overLink = true
+	s.release("0.9.3", "0.9.1", map[string][]byte{"windows-amd64-setup": []byte("the MSI")})
+	a := s.app(t, "anna")
+	s.Status.Local = []string{"192.168.1.10:7443"}
+	s.webDown.Store(true)
+	if st, err := a.State(); err != nil || st.Show != "ready" {
+		t.Errorf("%+v %v", st, err)
+	}
+	if l, err := a.NewLine(); err != nil || !strings.Contains(l.Line, "https://192.168.1.10:7443 ") {
+		t.Errorf("%+v %v", l, err)
+	}
+	s.mu.Lock()
+	before := s.asked
+	s.mu.Unlock()
+	a.Service.mu.Lock()
+	old := a.link
+	old.made = old.made.Add(-newCertificates - time.Minute)
+	a.Service.mu.Unlock()
+	if _, err := a.Devices(); err != nil {
+		t.Error("new certificates over the old link:", err)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.asked != before+1 || a.link == old || old.http != nil {
+		t.Error("the app goes on with its old certificates")
 	}
 }

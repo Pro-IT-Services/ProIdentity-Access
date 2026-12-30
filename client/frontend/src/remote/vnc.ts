@@ -53,6 +53,7 @@ rfb.addEventListener('credentialsrequired', e => {
 rfb.addEventListener('serververification', () => rfb.approveServer()) // nobody knows its key. The window says that VNC is open
 rfb.addEventListener('securityfailure', () => { void fetch('/refused', { method: 'POST' }) })
 rfb.addEventListener('connect', () => {
+  void fetch('/open', { method: 'POST' }) // the recording begins
   $('#middle').hidden = true
   $('nav').hidden = false
   rfb.focus()

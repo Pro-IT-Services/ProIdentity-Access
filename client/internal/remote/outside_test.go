@@ -87,16 +87,34 @@ func TestAppOutside(t *testing.T) {
 	if _, err := a.Devices(); code(err) != codeRelay {
 		t.Fatal("while the port for computers outside is closed:", err)
 	}
+	// With the VPN of this server connected, "connect your VPN" would be wrong.
+	inVPN := true
+	a.host.InVPN = func() bool { return inVPN }
+	if _, err := a.Devices(); code(err) != codeBlocked {
+		t.Fatal("the VPN is connected, and something blocks the port:", err)
+	}
+	may := s.Status.Permissions
+	s.Status.Permissions = nil
+	if _, err := a.Devices(); code(err) != codeShut {
+		t.Fatal("the VPN is connected, and this person has no right any more:", err)
+	}
+	s.Status.Permissions = may
 	x := s.opensTunnel()
 	s.mu.Lock()
 	s.tunnels = x
 	s.mu.Unlock()
 	silent := must(net.ListenPacket("udp4", "127.0.0.1:0")) // a firewall in front of the port
+	inVPN = false
 	right := x.address
 	x.address = silent.LocalAddr().String()
 	if _, err := a.Devices(); code(err) != codeTunnel {
 		t.Fatal("while a firewall blocks the port:", err)
 	}
+	inVPN = true
+	if _, err := a.Devices(); code(err) != codeBlocked {
+		t.Fatal("a firewall blocks both ports, and the VPN is connected:", err)
+	}
+	inVPN = false
 	silent.Close()
 	x.address = "vpn.example.net:51850" // no permit names this one, and a computer wouldn't go there either
 	if _, err := a.Devices(); code(err) != papers.CodeNeedsPermit {

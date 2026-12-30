@@ -114,11 +114,16 @@ func (s *Service) told(me string, old, now access.List, by string, step papers.S
 func withoutCodes(facts []access.Fact) []access.Fact {
 	facts = slices.Clone(facts)
 	for i, f := range facts {
-		if f.What != access.FactDevice && f.What != access.FactCritical && f.What != access.FactLimited || f.Name != "" {
+		if f.What != access.FactDevice && f.What != access.FactCritical && f.What != access.FactLimited && f.What != access.FactRule || f.Name != "" {
 			facts[i].Code = ""
 		}
 	}
 	return facts
+}
+
+// ofDevice says whether a fact names a device, or gives its code.
+func ofDevice(f access.Fact) bool {
+	return slices.Contains([]string{access.FactDevice, access.FactCritical, access.FactLimited, access.FactRule, access.FactScanner}, f.What) || f.What == access.FactCompared && f.Who == ""
 }
 
 // from is who says it: people with their signed steps, a device with its signed list, or the server.
@@ -258,6 +263,8 @@ func (s *Service) fetchAlerts(ctx context.Context, r *rights, look *beside) erro
 			continue
 		}
 		switch a.Kind {
+		case papers.AlertNobody: // a rule: Who couldn't connect to Device, because nobody is left who could say yes
+			add(Alert{ID: fmt.Sprintf("server/%d", a.ID), At: a.At, Kind: a.Kind, Who: []string{a.Username}, Device: a.Device})
 		case papers.AlertPhone, papers.AlertReset:
 			add(Alert{ID: fmt.Sprintf("server/%d", a.ID), At: a.At, Kind: a.Kind, Who: []string{a.Username}, Device: a.Computer})
 		case papers.AlertStopped, papers.AlertAgents, papers.AlertCleared, papers.AlertFull, papers.AlertPermit:

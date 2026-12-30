@@ -63,6 +63,7 @@ var questions = map[string]func([]byte) (text.QuestionHead, error){
 	text.Label(text.QuestionStatus{}):      headOf[text.QuestionStatus],
 	text.Label(text.QuestionCertificate{}): headOf[text.QuestionCertificate],
 	text.Label(text.QuestionTunnel{}):      headOf[text.QuestionTunnel],
+	text.Label(text.QuestionVPN{}):         headOf[text.QuestionVPN],
 	text.Label(text.QuestionUpdate{}):      headOf[text.QuestionUpdate],
 	text.Label(text.QuestionGone{}):        headOf[text.QuestionGone],
 }

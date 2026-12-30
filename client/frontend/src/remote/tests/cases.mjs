@@ -49,7 +49,7 @@ export const standIn = `(() => {
   let then = () => {}
   const approves = wish => {
     if (!scenario.approve) return
-    const key = access().keys?.length !== 0, may = !!access().phone && !scenario.approve.why, phone = may && (wish || !key)
+    const key = access().keys?.length !== 0, may = !!access().phone && (!scenario.approve.why || scenario.byRule), phone = may && (wish || !key)
     steps.push({ do: 'approve', approve: { ...scenario.approve, ...(phone && { phone: scenario.onPhone }), ...(key && may && { other: phone ? 'key' : 'phone' }) } })
   }
   // Whoever confirms with the code from the phone: the right one begins with a 9 and counts once. scenario.byCode: this person does.
@@ -101,9 +101,13 @@ export const standIn = `(() => {
     RemovePhone: change((person, key) => { access().phones = access().phones?.filter(k => k.id !== key) }),
     AnswerChange: change((number, yes) => { if (yes) scenario.later?.(); access().news.changes = access().news.changes.filter(c => c.number !== number) }),
     GiveAccess: change(id => { access().news.limited = access().news.limited.filter(w => w.id !== id) }),
+    GiveFor: change(() => {}),
+    SetRule: change((id, old, n) => { const d = scenario.devices.find(d => d.id === id); d.rules = [...(d.rules ?? []).filter(r => r.id !== old), ...(scenario.others === 0 ? [scenario.made(n)] : [])] }),
+    RemoveRule: change(id => { for (const d of scenario.devices) d.rules = d.rules?.filter(r => r.id !== id) }),
     AskAccess: (device, kinds, hours, why) => { if (scenario.askFails) throw new Error(scenario.askFails); access().news = { ...none, limited: [{ id: 'w9', username: 'anna', name: '', device, on: 'x', kinds, hours, why, asked: 0, mine: true }] } },
     RefuseAccess: id => { access().news.limited = access().news.limited.filter(w => w.id !== id) },
     Agree: async id => { await touch(); access().news.connections = access().news.connections.filter(c => c.id !== id) },
+    AgreeOnPhone: id => { then = () => { access().news.connections = access().news.connections.filter(c => c.id !== id) }; return asksPhone('Let somebody else connect', { 'Requested by': 'Peter Novák (peter)', Code: 'FFFF-1111-2222-3333', Reason: 'The backup has failed since Friday' }) },
     RefuseConnection: id => { access().news.connections = access().news.connections.filter(c => c.id !== id) },
     SeenAlerts: ids => { access().news.alerts.forEach(a => { a.seen ||= ids.includes(a.id) }) },
     PhoneAnswers: async () => {
@@ -117,6 +121,7 @@ export const standIn = `(() => {
     OpenPermit: async () => { if (scenario.permitFails) throw new Error(scenario.permitFails); scenario.state.permit = { state: 'good', until: 1829800000, company: 'Example Ltd', domain: 'example.com' }; return true },
     Access: () => {
       if (scenario.badAccess) throw new Error('access: an older list')
+      if (scenario.accessFails) throw new Error(scenario.accessFails)
       return { list: list(), server: '1111-2222-3333-4444', registered: true, manage: true, recordings: true, phone: false, colleague: true, two: true, confirm: 3, keys: [{ id: 'k1', model: 'YubiKey 5 Series with NFC', code: 'KKKK-1111-2222-3333' }], own: '', next: false,
         waiting: [], people: [], roles: [], groups: [{ id: 'g1', name: 'Servers' }], news: none, ...scenario.access }
     },
@@ -145,7 +150,7 @@ export const standIn = `(() => {
     NewInstaller: (group, computers, days, own, outside) => { if (scenario.needsPermit && scenario.state.permit.state !== 'good') throw new Error('needs-permit: '); const i = { id: 'i9', group: 'Servers', by: 'anna', until: 1798900000, computers, used: 0, stopped: false, own, outside, works: true }; scenario.installers = [i, ...(scenario.installers || [])]; return i },
     StopInstaller: id => { scenario.installers = scenario.installers.map(i => i.id === id ? { ...i, stopped: true, works: false } : i) },
     InstallerLines: () => { if (scenario.linesFail) throw new Error(scenario.linesFail); const word = 'vpn.example.com_MMMM-NNNN-PPPP-QQQQ-AAAA-BBBB-CCCC-DDDD-EEEE-FFFF-GGGG-HHHH-1cd40fae5e246317181d00ff5d06729f', name = 'ProIdentity-Agent_' + word + '.msi'
-      return { version: '0.9.3', name, script: 'msiexec /i "' + name + '" /qn', arguments: 'JOIN=' + word, unix: 's=$(curl -fsS https://vpn.example.com/api/v1/remote/agent/install) && … sudo sh -c "$s" sh https://vpn.example.com ' + word.slice(16) } },
+      return { version: '0.9.3', name, script: 'msiexec /i "' + name + '" /qn', arguments: 'JOIN=' + word, unix: 's=$(curl -fsS https://vpn.example.com/api/v1/remote/agent/install) && … sudo sh -c "$s" sh https://vpn.example.com ' + word.slice(16), local_only: scenario.localOnly } },
     SaveInstaller: async () => { await wait(300); if (scenario.saveFails) throw new Error(scenario.saveFails); return 'C:/Users/anna/Downloads/ProIdentity-Agent_vpn.example.com_MMMM-NNNN.msi' },
     Updates: () => structuredClone({ list: list(), version: '0.9.3', problem: '', detail: '', state: 'testing', stopped: '', no_news: false, devices: [], address: 'https://vpn.example.com', moved: false, unheard: [], ...scenario.updates }),
     UpdateNow: () => { scenario.updates.state = 'wide' },
@@ -283,7 +288,7 @@ const noNews = { changes: [], connections: [], limited: [], new_key: false, aler
 function waitsForMe() {
   const now = Math.floor(Date.now() / 1000)
   return { ...noNews, new_key: true,
-    connections: [{ id: 'c1', device: 'SRV-DB01', username: 'peter', name: 'Peter Novák', computer: 'PC-PETER', kind: 'terminal', until: now + 28800, why: 'The backup has failed since Friday', late: now + 700 }],
+    connections: [{ id: 'c1', critical: true, direct: false, by: ['key'], device: 'SRV-DB01', username: 'peter', name: 'Peter Novák', computer: 'PC-PETER', kind: 'terminal', until: now + 28800, why: 'The backup has failed since Friday', late: now + 700 }],
     changes: [
       { number: 12, by: ['jana'], since: now - 4000, others: 1, who: ['anna', 'peter'], can: true, mine: false, part: false,
         facts: [{ what: 'person', more: true, who: 'martin', name: 'Martin Kováč' }, { what: 'key', more: true, who: 'martin', code: 'MMMM-1111-2222-3333' }, { what: 'right', more: true, who: 'martin', group: 'Servers', kinds: ['terminal', 'watch'] }] },
@@ -299,6 +304,7 @@ const alerts = () => [ // the newest first
   alert('a2', 'access.refused', { who: ['peter'], of: 'jana', facts: [{ what: 'quiet', more: true }] }),
   alert('a3', 'critical.alone', { who: ['peter'], device: 'SRV-DB01' }),
   alert('a4', 'recording.failed', { device: 'SRV-DB01' }),
+  alert('a14', 'rule.nobody', { who: ['peter'], device: 'SRV-DB01' }),
   alert('a5', 'silent-1', { kind: 'device.silent', device: 'SRV-OLD', at: 1798000000 }),
   alert('a6', 'phone.pause', { who: ['jana'] }),
   alert('a7', 'phone.reset', { who: ['peter'] }),
@@ -315,6 +321,7 @@ const everything = [true, false].flatMap(more => [
   { what: 'role', more, role: true, who: 'Technicians' }, { what: 'role', more: true, role: true, who: 'Admins', was: 'Technicians' }, { what: 'member', more, who: 'peter', name: 'Technicians' },
   { what: 'group', more, name: 'Servers' }, { what: 'group', more: true, name: 'PCs', was: 'Servers' }, { what: 'unscanned', more, name: 'Servers' }, { what: 'scanner', more, name: 'SCAN-1' }, { what: 'checked', more },
   { what: 'right', more, who: 'peter', group: 'Servers', kinds: ['terminal', 'watch', 'screen', 'screen-view', 'screen-direct', 'web', 'desktop', 'vnc', 'copy-to', 'copy-from'] }, { what: 'limited', more, who: 'peter', name: 'SRV-DB01', kinds: ['terminal'], until: 1798300000 },
+  { what: 'rule', more, who: 'peter', name: 'SRV-DB01', group: 'Servers', kinds: ['terminal', 'copy-to'], ask: true, yes: [{ who: 'jana' }, { who: 'Admins', role: true }] }, { what: 'rule', more, who: 'Technicians', role: true, name: 'SRV-DB01', group: 'Servers', kinds: ['watch'] },
   { what: 'device', more, name: 'SRV-DB01', group: 'Servers' }, { what: 'device', more: true, name: 'SRV-DB02', was: 'SRV-DB01', group: 'Servers', was_group: 'PCs' }, { what: 'critical', more, name: 'SRV-DB01', ...(more && { others: 2 }), was_others: 1 },
   { what: 'recordings-key', more: true }, { what: 'recovery-key', more: true },
 ])
@@ -1288,7 +1295,7 @@ export const cases = {
   'remote: the phone at every kind of connection': {
     scenario: { remote: { devices: [pc(), target()], access: { phone: true }, running: connections(), onPhone, approve: { device: 'PC-RECEPTION', username: 'anna', computer: 'PC-1', kind: 'screen', until: 1798300000 } } },
     async run(p) {
-      const wishes = async name => (await p.calls(name)).map(a => a.at({ Screen: 2, Page: 3 }[name] ?? -1))
+      const wishes = async name => (await p.calls(name)).map(a => a.at({ Screen: 2, Page: 3 }[name] ?? 1))
       await p.clickInTopBar(title)
       await p.clickInTopBar('Screen: PC-RECEPTION')
       await p.shows('Touch your security key')
@@ -2161,7 +2168,7 @@ export const cases = {
     scenario: { lang: 'sk', remote: { access: { people: [somebody('anna', { me: true, manages: true })], news: { ...noNews, problem: 'server', alerts: alerts() } } } },
     async run(p) {
       await p.clickInTopBar('Vzdialená správa')
-      await p.click('Čaká na vás\n11')
+      await p.click('Čaká na vás\n12')
       await p.shows('Server teraz neukazuje všetko')
       await p.shows('peter smie potvrdzovať zmeny')
       await p.shows('peter: kritické zariadenie SRV-DB01 otvorené bez ostatných')
@@ -2172,7 +2179,7 @@ export const cases = {
       await p.hides('Server bol vrátený do staršieho stavu') // was seen
       await p.picture('1 new ones')
       await p.click('Označiť ako prečítané')
-      await p.calledWith('SeenAlerts', ['a1', 'a2', 'a3', 'a4', 'a5', 'a6', 'a7', 'a10', 'a11', 'a12', 'a13'])
+      await p.calledWith('SeenAlerts', ['a1', 'a2', 'a3', 'a4', 'a14', 'a5', 'a6', 'a7', 'a10', 'a11', 'a12', 'a13'])
       await p.click('Ukázať staršie')
       await p.shows('Server bol vrátený do staršieho stavu')
       await p.shows('Podľa servera je to SRV-DB01 a novšie zmeny tam potvrdili: peter.')
@@ -2253,16 +2260,209 @@ export const cases = {
       await p.type('[role=dialog] input', 'Emergency at the front desk')
       await p.picture('6 alone')
       await p.click('Connect')
-      await p.calledWith('Screen', 'pc01', true, false, '', 'Emergency at the front desk')
+      await p.calledWith('Screen', 'pc01', true, false, '', 'Emergency at the front desk', false)
+    },
+  },
+  'remote: rules for one device': {
+    scenario: { size: [1100, 800], remote: { devices: [device('db01', 'SRV-DB01', { rule_kinds: ['terminal', 'copy-to', 'copy-from', 'watch'] }), device('web02', 'SRV-WEB02')], others: 0, who: [],
+      access: { groups: [{ id: 'g1', name: 'Servers' }], people: [somebody('anna', { me: true, manages: true, groups: [right('g1', true, true)] }), somebody('peter', { name: 'Peter Novák', limited: [{ device: 'db01', name: 'SRV-DB01', kinds: ['copy-to'], until: 1798300000 }] }), somebody('jana'), somebody('eva', { keys: [] }), somebody('martin', { keys: [], computers: [{ id: 'c1', model: 'PC-MARTIN', code: '' }] })],
+        roles: [{ id: 'r1', name: 'Technicians', people: ['jana', 'martin'], manages: false, recordings: false, groups: [right('g1', false, true)] }] },
+      known: { people: [], roles: [{ id: 'r2', name: 'On call', people: ['jana'], groups: [] }] },
+      facts: [{ what: 'rule', more: true, who: 'peter', name: 'SRV-DB01', group: 'Servers', kinds: ['terminal'], ask: true, yes: [{ who: 'jana' }] }], warnings: [{ what: 'already', name: 'SRV-DB01', who: 'jana', group: 'Servers', kinds: ['terminal'], others: 0, left: 0 },
+        { what: 'without-yes', name: 'SRV-DB01', who: 'peter', kinds: ['terminal'], yes: [{ name: 'jana' }, { name: 'Technicians', role: true }], until: 1798300000, others: 0, left: 0 }, { what: 'agrees', name: 'SRV-DB01, SRV-WEB02', who: 'eva', others: 0, left: 0 }, { what: 'unseen', name: 'BT95-QDZQ-3QWN-35VM', others: 0, left: 0 }] } },
+    async run(p) {
+      await p.evaluate(`window.__scenario.remote.made = n => ({ id: 'rule1', who: { id: n.who, name: 'peter', role: false, by_code: false }, kinds: n.kinds, ask: n.ask, yes: n.yes.map(id => ({ id, name: id.split('-')[1] ?? 'Technicians', role: id.startsWith('role:'), by_code: false })), nobody: false, already: [] })`)
+      const chip = (group, text) => p.evaluate(`[...document.querySelectorAll('[role=dialog] [aria-label="${group}"] button')].find(b => b.innerText.trim() === ${JSON.stringify(text)}).click()`)
+      await p.clickInTopBar(title)
+      await p.clickInTopBar('Change: SRV-DB01')
+      await p.shows('You can also let somebody use only this device.')
+      await p.picture('1 pencil')
+      await p.clickInTopBar('Change: Who may use it')
+      await p.shows('anna: Terminal, Live view')
+      await p.shows('The role Technicians (jana, martin): Live view')
+      await p.shows('peter: Copy to the device (access until')
+      await p.shows('None yet. With a rule somebody may use only this device')
+      await p.picture('2 who may')
+      // Four clicks for a terminal that needs a yes: new, who, whose yes, go on.
+      await p.click('New rule')
+      p.check(await p.blocked('Go on'), 'it goes on without a person')
+      await chip('Who?', 'peter')
+      p.check(!await p.evaluate(`[...document.querySelectorAll('[role=dialog] [aria-label="Yes, one of these:"] button')].some(b => b.innerText.trim() === 'peter')`), 'peter could say yes to himself')
+      p.check(await p.evaluate(`[...document.querySelectorAll('[role=dialog] [aria-label="Yes, one of these:"] button')].find(b => b.innerText.trim() === 'eva').disabled`), 'eva has nothing to say yes with')
+      await chip('Yes, one of these:', 'jana')
+      await p.hides('less secure than a security key')
+      await p.picture('3 new rule')
+      await p.click('Go on')
+      await p.calledWith('SetRule', 7, 'db01', '', { who: 'person:id-peter', kinds: ['terminal'], ask: true, yes: ['person:id-jana'] })
+      await p.shows('peter gets rights only on the device SRV-DB01: Terminal, each connection with the yes of jana')
+      await p.shows('SRV-DB01: jana has the right for the group Servers and so connects without approval: Terminal')
+      await p.shows('peter connects to SRV-DB01 without the yes of jana or the role Technicians: Terminal')
+      await p.shows('eva can then say yes when others connect to SRV-DB01, SRV-WEB02')
+      await p.shows('whether a connection to BT95-QDZQ-3QWN-35VM still needs a yes after this')
+      await p.picture('4 what is signed')
+      await p.click('Confirm')
+      // Back in the window, with the rule. Another one in its place: also files, and the yes of a role in which somebody has only the code.
+      await p.shows('peter: Terminal, each connection with the yes of jana')
+      await p.picture('5 there it stands')
+      await p.clickInTopBar('Change the rule: peter')
+      await p.pick('Copy to the device')
+      await chip('Yes, one of these:', 'the role Technicians')
+      await p.shows('Code from your phone: less secure than a security key (YubiKey)')
+      await p.shows('A harmful program on the computer of whoever agrees could say yes, too.')
+      await chip('Yes, one of these:', 'jana')
+      await p.picture('6 a role with a code')
+      await p.click('Go on')
+      await p.calledWith('SetRule', 7, 'db01', 'rule1', { who: 'person:id-peter', kinds: ['terminal', 'copy-to'], ask: true, yes: ['role:r1'] })
+      await p.click('Confirm')
+      await p.shows('peter: Terminal, Copy to the device, each connection with the yes of the role Technicians')
+      await p.click('Close')
+
+      // The same at the person, and whoever gives the yes.
+      await p.click('Who may what')
+      await p.shows('SRV-DB01: Terminal, Copy to the device, each connection with the yes of the role Technicians')
+      await p.shows('says yes to connections of others: SRV-DB01')
+      await p.picture('7 who may what')
+      await p.clickInTopBar('Change: peter')
+      await p.shows('Rules for single devices')
+      await p.picture('8 at the person')
+      await p.clickInTopBar('Remove: peter, SRV-DB01')
+      await p.shows('Remove this rule?')
+      await p.calledWith('RemoveRule', 7, 'rule1')
+      await p.click('Cancel')
+      await p.clickInTopBar('Change: peter')
+      await p.clickInTopBar('Change the rule: peter, SRV-DB01')
+      await p.shows('Change the rule: SRV-DB01')
+      await p.pick('No, without approval')
+      await p.click('Go on')
+      await p.calledWith('SetRule', 7, 'db01', 'rule1', { who: 'person:id-peter', kinds: ['terminal', 'copy-to'], ask: false, yes: [] })
+      await p.click('Confirm')
+      await p.shows('SRV-DB01: Terminal, Copy to the device, without approval')
+    },
+  },
+  'remote: without asking only with a screen in the same rule': {
+    scenario: { remote: { devices: [pc({ rule_kinds: ['screen', 'screen-view', 'copy-to', 'watch', 'screen-direct'] })], access: { people: [somebody('anna', { me: true, manages: true }), somebody('peter')] }, known: { people: [], roles: [] } } },
+    async run(p) {
+      const box = text => `[...document.querySelectorAll('[role=dialog] label')].find(l => l.innerText.trim() === ${JSON.stringify(text)}).querySelector('input')`
+      await p.clickInTopBar(title)
+      await p.clickInTopBar('Change: PC-RECEPTION')
+      await p.clickInTopBar('Change: Who may use it')
+      await p.click('New rule')
+      await p.pick('Screen without asking')
+      p.check(await p.evaluate(`${box('Screen without asking')}.checked`), 'the screen is chosen, so it can be')
+      await p.evaluate(`document.querySelector('[role=dialog] label input[type=checkbox]:checked').click()`)
+      await sleep(50)
+      p.check(await p.evaluate(`${box('Screen without asking')}.disabled && !${box('Screen without asking')}.checked`), 'without a screen it says nothing')
+    },
+  },
+  'remote: a rule with somebody who can say yes no longer, and an old agent': {
+    scenario: { lang: 'sk', size: [1100, 800], remote: { access: { people: [somebody('anna', { me: true, manages: true }), somebody('peter'), somebody('jana')], news: { ...noNews, changes: [{ number: 12, by: ['anna'], since: 1798200000, others: 1, who: ['jana'], can: false, mine: true, part: false, facts: [{ what: 'rule', more: true, who: 'jana', name: 'SWITCH-3', kinds: ['web'] }] }] } },
+      devices: [web, target({ rule_kinds: ['terminal', 'web', 'watch'], rules_wait: true, critical: 1, rules: [{ id: 'rule1', who: { id: 'person:id-peter', name: 'peter', role: false, by_code: false }, kinds: ['web'], ask: true, yes: [{ id: 'person:id-eva', name: 'eva', role: false, by_code: false }], nobody: true, already: [{ who: 'peter', kinds: ['web'], group: 'Servers' }] }] })],
+      known: { people: [], roles: [] } } },
+    async run(p) {
+      await p.clickInTopBar('Vzdialená správa')
+      await p.shows('Najprv sa musí aktualizovať SRV-WEB01.')
+      await p.clickInTopBar('Zmeniť: SWITCH-3')
+      await p.shows('a 1 pravidlo len pre toto zariadenie')
+      await p.clickInTopBar('Zmeniť: Kto ho smie používať')
+      await p.shows('peter: Webová stránka, každé pripojenie so súhlasom: eva')
+      await p.shows('Teraz nemá kto súhlasiť')
+      await p.shows('peter má právo na skupinu Servers, preto sa pripája bez súhlasu ďalších: Webová stránka')
+      await p.shows('Čaká na druhého človeka: jana dostáva práva len na zariadenie SWITCH-3: Webová stránka, bez súhlasu ďalších')
+      await p.shows('S každým pripojením musí súhlasiť ešte jeden človek.')
+      await p.shows('Na túto skupinu nemá právo nikto.')
+      await p.picture('')
+    },
+  },
+  'remote: a connection that needs a yes by a rule': {
+    scenario: { remote: { devices: [device('db01', 'SRV-DB01', { approval: { terminal: ['jana', 'martin'], 'copy-to': ['jana', 'martin'] } }), pc({ approval: { 'copy-to': ['jana'], 'copy-from': ['jana'] } }), server({ approval: { desktop: [] } })], byRule: true, onPhone, access: { phone: true, manage: false, recordings: false },
+      running: [{ id: 's2', kind: 'terminal', name: 'SRV-DB01', watch: true, asks: ['jana'], username: 'eva', computer: 'PC-EVA', since: 1798200000, watchers: [], gap: false, mine: false }],
+      approve: { device: 'SRV-DB01', username: 'peter', computer: 'PC-1', kind: 'terminal', copy_to: true, until: 1798300000, why: 'The backup has failed since Friday', others: 1 } } },
+    async run(p) {
+      const reason = 'The backup has failed since Friday', field = '[role=dialog] input[maxlength="200"]'
+      await p.clickInTopBar(title)
+      await p.clickInTopBar('Terminal: SRV-DB01')
+      await p.shows('jana or martin reads this line and has to agree, within 15 minutes.')
+      await p.hides('Also copy files.')
+      await p.type('[role=dialog] input[maxlength="255"]', 'root')
+      await sleep(80)
+      p.check(await p.blocked('Connect'), 'it goes on without a reason')
+      await p.type(field, `${reason}${'!'.repeat(80)}`)
+      p.check(await p.evaluate(`document.querySelector('[role=dialog] input[maxlength="200"]').value.length`) === 80, 'a phone could not show all of it')
+      await p.type(field, reason)
+      await p.pick('Phone').catch(() => {})
+      await p.picture('1 why')
+      await p.click('Connect')
+      await p.shows('another person has to agree')
+      const [[, login]] = await p.calls('Connect')
+      p.check(login.why === reason && login.files === false, JSON.stringify(login))
+      await step(p, { do: 'approve', approve: { device: 'SRV-DB01', username: 'peter', computer: 'PC-1', kind: 'terminal', until: 1798300000, why: reason, others: 1, waits: { agreed: [], who: ['jana', 'martin'], until: 1798300800 } } })
+      await p.shows('Now a colleague has to agree')
+      await p.shows('jana or martin can do it, in the app on the page Waiting for you. Best call them. There is time until')
+      await p.picture('2 waits')
+      await step(p, { do: 'end', why: 'nobody-left' })
+      await p.shows('Nobody is left who may agree to this connection. Whoever manages access has just been told.')
+
+      // The screen needs nobody, but the files do.
+      await p.clickInTopBar('Devices')
+      await p.clickInTopBar('Screen: PC-RECEPTION')
+      p.check(await p.has('Connect'), 'the screen alone waits for a reason')
+      await p.pick('Also copy files. jana has to agree to that.')
+      await p.shows('jana reads this line and has to agree')
+      p.check(await p.blocked('Connect'), 'files without a reason')
+      await p.type(field, 'New price list')
+      await p.picture('3 files')
+      await p.click('Connect')
+      await p.calledWith('Screen', 'pc01', true, false, '', 'New price list', true)
+      await p.clickInTopBar('Devices')
+      await p.clickInTopBar('Remote desktop: SRV-WIN')
+      await p.shows('Nobody is left who may agree to this. Whoever manages access hears of it as soon as you try.')
+      await p.type(field, 'New certificate')
+      await p.click('Connect')
+      await p.calledWith('Desktop', 'win01', false, '', 'New certificate', false)
+
+      await p.clickInTopBar('Running')
+      await p.clickInTopBar('Watch: SRV-DB01, eva')
+      await p.type(field, 'Training')
+      await p.click('Connect')
+      await p.calledWith('Watch', 's2', false, 'Training')
+    },
+  },
+  'remote: somebody without any device says yes': {
+    scenario: { remote: { devices: [], access: { manage: false, agrees: true, recordings: false, phone: true, keys: [], news: { ...noNews, connections: [
+      { id: 'c1', critical: false, direct: true, by: ['phone'], device: 'PC-RECEPTION', username: 'peter', name: 'Peter Novák', computer: 'PC-PETER', kind: 'screen', until: 1798300000, why: 'The backup has failed since Friday', late: 1798300800 },
+      { id: 'c2', critical: false, direct: false, by: [], device: 'SRV-DB01', username: 'eva', name: '', computer: 'PC-EVA', kind: 'terminal', until: 1798300000, why: 'A new version', late: 1798300800 }] } } } },
+    async run(p) {
+      await p.clickInTopBar(title)
+      await p.shows('peter wants to connect to PC-RECEPTION') // the page opens there, because it doesn't wait for long
+      await p.picture('1 waits')
+      await p.evaluate(`[...document.querySelectorAll('button')].filter(b => b.innerText.trim() === 'Look at it')[0].click()`)
+      await p.shows('Peter Novák) needs your yes for this connection.')
+      await p.shows('Nobody at the computer has to allow it then.')
+      await p.hides('only with a security key')
+      await p.picture('2 look at it')
+      await p.click('Agree')
+      await p.shows('Let somebody else connect')
+      await p.picture('3 on the phone')
+      await p.toast('You have agreed.')
+      await p.calledWith('AgreeOnPhone', 'c1')
+      await p.gone('peter wants to connect')
+      await p.click('Look at it')
+      await p.shows('You can’t say yes on this computer, only refuse.')
+      p.check(await p.blocked('Agree'), 'it could be agreed')
+      await p.click('Refuse')
+      await p.calledWith('RefuseConnection', 'c2')
+      await p.shows('Nothing waits for you.')
+      await p.clickInTopBar('Devices')
+      await p.shows('When a connection needs your yes, it stands on the page Waiting for you.')
+      await p.picture('4 no device')
     },
   },
   'remote: somebody asks for access': {
-    scenario: { lang: 'sk', remote: { devices: [device('web01', 'SRV-WEB01', { until: 1798300000, watch: false }), pc({ screen: false, see: false, watch: false, ask: ['screen', 'screen-view', 'desktop', 'copy-to', 'copy-from'] }), device('db01', 'SRV-DB01', { terminal: false, watch: false, critical: 1, ask: ['terminal'] })],
+    scenario: { lang: 'sk', remote: { devices: [device('web01', 'SRV-WEB01', { until: 1798300000, watch: false }), pc({ screen: false, see: false, ask: ['screen', 'screen-view', 'desktop', 'copy-to', 'copy-from'] })],
       access: { manage: false, recordings: false } } },
     async run(p) {
       await p.clickInTopBar('Vzdialená správa')
       await p.shows('prístup do')
-      await p.shows('Na tieto nemáte právo. Môžete oň požiadať')
       await p.picture('1 list')
       await p.clickInTopBar('Požiadať o prístup: PC-RECEPTION')
       await p.shows('Prístup k PC-RECEPTION')
@@ -2280,6 +2480,93 @@ export const cases = {
       await p.click('Vziať späť')
       await p.calledWith('RefuseAccess', 'w9')
       await p.gone('Vaše žiadosti')
+    },
+  },
+  'remote: whoever may confirm gives access without a question': {
+    scenario: { remote: { devices: [device('web01', 'SRV-WEB01', { kinds: ['terminal', 'copy-to', 'copy-from'] }), device('db01', 'SRV-DB01', { terminal: false, watch: false, ask: ['terminal'], kinds: ['terminal'] }), device('scan', 'SCAN-1', { scanner: true, terminal: false })],
+      access: { two: true, one_admin: false, people: [somebody('anna', { me: true, manages: true }), somebody('peter', { name: 'Peter Novák' })] },
+      others: 0, who: [], facts: [{ what: 'limited', more: true, who: 'peter', name: 'SRV-WEB01', kinds: ['terminal', 'copy-to', 'copy-from'], until: 1798300000 }] } },
+    async run(p) {
+      const who = () => p.evaluate(`[...document.querySelectorAll('[role=dialog] select')[0].options].map(o => o.text).join('|')`)
+      const choose = id => p.evaluate(`(() => { const s = document.querySelector('[role=dialog] select'); s.value = '${id}'; s.dispatchEvent(new Event('change', { bubbles: true })) })()`)
+      await p.clickInTopBar(title)
+      await p.hides('Ask for access')
+      await p.hides('Give access for a limited time: SCAN-1')
+      await p.clickInTopBar('Give access for a limited time: SRV-WEB01')
+      await p.shows('What may this person do there?')
+      p.check(await who() === '|peter (Peter Novák)', `whoever has the right already gets it: ${await who()}`)
+      p.check(await p.blocked('Go on'), 'it goes on without a person')
+      await choose('id-peter')
+      await p.pick('Copy to the device and from it')
+      await p.picture('1 for whom')
+      await p.click('Go on')
+      await p.shows('Give peter access to SRV-WEB01?')
+      await p.shows('It counts as soon as you confirm.')
+      await p.calledWith('GiveFor', 7, 'id-peter', 'web01', ['terminal', 'copy-to', 'copy-from'], 4)
+      await p.picture('2 what is signed')
+      await p.click('Give access')
+      await p.shows('Touch your security key')
+      await p.calledWith('Sign', 'd1', false)
+      await p.gone('Give peter access to SRV-WEB01?')
+
+      // For herself it is a question, because two people confirm changes here.
+      await p.clickInTopBar('Give access for a limited time: SRV-DB01')
+      p.check(await who() === '|anna (you)|peter (Peter Novák)', await who())
+      await p.shows('What do you need?')
+      await p.type('[role=dialog] input[maxlength="200"]', 'New certificate')
+      await p.picture('3 for oneself')
+      await p.click('Ask')
+      await p.calledWith('AskAccess', 'db01', ['terminal'], 4, 'New certificate')
+    },
+  },
+  'remote: the last right ends while the window is open, and comes back': {
+    scenario: { remote: { devices: [web], access: { manage: false, recordings: false } } },
+    async run(p) {
+      const there = async () => (await p.evaluate(inTopBar)).some(b => b.endsWith(title))
+      await p.clickInTopBar(title)
+      await p.shows('SRV-WEB01')
+      await p.evaluate(`window.__scenario.remote.state = { show: '', none: true }; window.__scenario.remote.fails = 'not-allowed: '`)
+      await sleep(4000) // the list is asked for every five seconds
+      await p.toast('You have no right in remote management any more, so it was closed.')
+      await p.gone('SRV-WEB01')
+      p.check(!await there(), 'the button is still there')
+      await p.neverShowed('You aren’t allowed to do this.')
+      await p.evaluate(`window.__scenario.remote.state = {}; window.__scenario.remote.fails = ''; window.dispatchEvent(new Event('focus'))`)
+      await sleep(500)
+      p.check(await there(), 'the button doesn’t come back')
+      await p.hides('SRV-WEB01') // and nothing opens by itself
+      await p.clickInTopBar(title)
+      await p.shows('SRV-WEB01')
+    },
+  },
+  'remote: the last right ends while a terminal is open': {
+    scenario: { remote: { devices: [web], noPassword: true, access: { manage: false, recordings: false } } },
+    async run(p) {
+      const there = async () => (await p.evaluate(inTopBar)).some(b => b.endsWith(title))
+      await terminal(p)
+      await p.evaluate(`window.__output('the last line\\r\\n')`)
+      await p.evaluate(`window.__scenario.remote.state = { show: '', none: true }; window.__scenario.remote.fails = window.__scenario.remote.accessFails = 'not-allowed: '`)
+      await p.evaluate(`window.__step({ do: 'end', why: 'withdrawn', detail: 'the access for a limited time is over' })`)
+      await sleep(6000) // the server is asked every five seconds
+      await p.shows('the access for a limited time is over')
+      p.check(await there(), 'the button is gone while something is open')
+      p.check(!await p.evaluate(`[...document.querySelectorAll('[role=tab]')].some(b => ['Devices', 'Security keys', 'Running'].includes(b.title))`), 'the lists are still there')
+      p.check((await p.evaluate(`document.querySelector('.fixed.bottom-4')?.innerText ?? ''`)) === '', 'it says that it was closed')
+      await p.picture('1 what is left')
+      await p.clickInTopBar('Close SRV-WEB01')
+      await p.toast('You have no right in remote management any more, so it was closed.')
+      await sleep(300)
+      p.check(!await there(), 'the button is still there')
+    },
+  },
+  'remote: a key counts, and there is no right yet': {
+    scenario: { remote: { access: nothing } },
+    async run(p) {
+      await p.clickInTopBar(title)
+      await p.shows('Security keys')
+      await p.evaluate(`window.__scenario.remote.state = { show: '', none: true }; window.__scenario.remote.accessFails = 'not-allowed: '`)
+      await sleep(5500)
+      await p.toast('You have no right in remote management yet. It comes back as soon as somebody gives you one.')
     },
   },
   'remote: the server was put back to an older state': {
@@ -2408,7 +2695,7 @@ export const cases = {
       await p.shows('PC-RECEPTION')
       await p.picture('1 devices')
       await p.clickInTopBar('Screen: PC-RECEPTION')
-      await p.calledWith('Screen', 'pc01', true, false, '', '')
+      await p.calledWith('Screen', 'pc01', true, false, '', '', false)
       await p.shows('See and control the screen')
       await p.picture('2 touch')
       await step(p, { do: 'approved' })
@@ -2578,7 +2865,7 @@ export const cases = {
     async run(p) {
       await p.clickInTopBar(title)
       await p.clickInTopBar('See the screen: PC-RECEPTION')
-      await p.calledWith('Screen', 'pc01', false, false, '', '')
+      await p.calledWith('Screen', 'pc01', false, false, '', '', false)
       await step(p, state('open'))
       await step(p, { do: 'pictures', pictures: samples.pictures })
       await seen(p)
@@ -3532,7 +3819,7 @@ export const cases = {
       await p.shows('192.0.2.20 · through SRV-WEB01')
       await p.picture('1 devices')
       await p.clickInTopBar('Remote desktop: SRV-WIN')
-      await p.calledWith('Desktop', 'win01', false, '')
+      await p.calledWith('Desktop', 'win01', false, '', '', false)
       await p.shows('Touch your security key')
       await p.picture('2 touch')
       await step(p, { do: 'approved' })
@@ -3618,6 +3905,59 @@ export const cases = {
       await p.picture('6 forbidden')
     },
   },
+  'remote: attempts without a picture': {
+    scenario: { size: [1000, 760], remote: { recordings: { recordings: [...recordings(), ...[['app:login', 'SRV-WIN'], ['not-opened', 'SRV-SLOW'], ['closed', 'SWITCH-9']].map(([nothing, name], i) => ({ ...recordings()[2], id: `a${i}`, name, kind: 'desktop', nothing }))] } } },
+    async run(p) {
+      await p.clickInTopBar(title)
+      await p.clickInTopBar('Recordings')
+      await p.shows('Attempts without a picture: 3')
+      const visible = name => p.evaluate(`[...document.querySelectorAll('[data-page] li')].some(e => e.innerText.includes('${name}') && e.checkVisibility())`)
+      p.check(!await visible('SRV-SLOW'), 'an attempt stands among the recordings')
+      p.check(await visible(recordings()[2].name), 'a recording is hidden')
+      await p.picture('1 list')
+      await p.evaluate(`[...document.querySelectorAll('summary')].find(e => e.innerText.includes('without a picture')).click()`)
+      p.check(await visible('SRV-SLOW') && await visible('SRV-WIN'), 'the attempts can’t be opened')
+      for (const words of ['Login refused, by the word of the app', 'Not opened in time', 'Ended before that']) await p.shows(words)
+      p.check(!await p.has('Not opened in time, by'), 'what the device knows itself is called the word of the app')
+      await p.picture('2 attempts')
+    },
+  },
+
+  'remote: a slow remote desktop': {
+    scenario: { size: [1180, 720], lang: 'sk', remote: { devices: [server()] } },
+    async run(p) {
+      await p.clickInTopBar('Vzdialená správa')
+      const signIn = async n => {
+        await p.called('Desktop', n)
+        await p.type('[data-page] form input:not([type=password])', 'anna')
+        await p.type('[data-page] form input[type=password]', 'secret')
+        await p.click('Prihlásiť')
+        await p.shows('Prihlasuje sa…')
+      }
+      await p.clickInTopBar('Vzdialená plocha: SRV-WIN')
+      await signIn(1)
+      await sleep(3_500)
+      p.check(!await p.has('Windows ešte otvára plochu…'), 'it is said before it takes long')
+      await sleep(2_000)
+      await p.shows('Windows ešte otvára plochu…')
+      await p.shows('až dve minúty')
+      await p.picture('1 still opens')
+      await step(p, state('open', { monitors: monitors.slice(0, 1) }))
+      await step(p, { do: 'pictures', pictures: samples.pictures })
+      await seen(p)
+      p.check(!await p.has('Windows ešte otvára plochu…'), 'it is open')
+      await step(p, { do: 'end', why: 'desktop-not-opened' })
+      await p.shows('Windows na zariadení SRV-WIN neotvoril plochu ani za dve minúty.')
+      p.check(!await p.has('nahrať'), 'it blames the recording')
+      await p.picture('2 not opened')
+      await p.click('Pripojiť znova')
+      await signIn(2)
+      await sleep(5_500)
+      await p.click('Zrušiť')
+      await p.calledWith('Close', 's1')
+    },
+  },
+
   'remote: files with a remote desktop': {
     scenario: { size: [1180, 720], lang: 'sk', remote: { devices: [server()], approve: { device: 'SRV-WIN', username: 'anna', computer: 'PC-1', kind: 'desktop', copy_to: true, copy_from: true, until: 1798300000 }, clipboardFiles: 'press' } },
     async run(p) {
@@ -3975,6 +4315,48 @@ export const cases = {
       await p.picture('3 files')
     },
   },
+  'remote: over which way a computer is connected': {
+    scenario: { size: [1180, 820], remote: { installers: [], devices: [{ ...web, id: 'pc1', name: 'PC-HERE', way: 'local' }, { ...web, id: 'pc2', name: 'PC-VPN', way: 'vpn' }, { ...web, id: 'pc3', name: 'PC-HOME', way: 'outside', outside: true },
+      { ...web, id: 'pc4', name: 'PC-OLD' }, { ...web, id: 'pc5', name: 'PC-GONE', connected: false, way: '' }] } },
+    async run(p) {
+      await p.clickInTopBar(title)
+      await p.shows('PC-GONE')
+      const said = await p.evaluate(`[...document.querySelectorAll('li')].filter(x => x.innerText.includes('PC-')).map(x => x.innerText.match(/PC-\\w+/)[0] + ' ' + (x.innerText.match(/onnected(?: · (local|VPN|outside))?/) || [])[1]).join(', ')`)
+      p.check(said === 'PC-HERE local, PC-VPN VPN, PC-HOME outside, PC-OLD undefined, PC-GONE undefined', 'the ways are: ' + said)
+      await p.picture('1 devices')
+    },
+  },
+  'remote: a line and an installer without a permit': {
+    scenario: { size: [1180, 900], remote: { access: { manage: true, two: true }, updates: versions(), devices: [web], state: { domain: 'example.com', permit: { state: 'none', until: 0, company: '', domain: '' } },
+      installers: [{ id: 'i1', group: 'Servers', by: 'anna', until: 1798900000, computers: 30, used: 12, stopped: false, own: false, outside: false, works: true }], localOnly: true,
+      line: { line: 'for a in https://192.168.1.10:7443; do ...', windows: '', scanner: 'the line of a scanner', until: 1798900000, local_only: true } } },
+    async run(p) {
+      await p.clickInTopBar(title)
+      await p.click('Add a device')
+      await p.shows('It works in the network of your server and in its VPN. With a free permit it also works under your domain, from everywhere.')
+      await p.picture('1 line')
+      await p.evaluate(`[...document.querySelectorAll('[role=dialog] [role=radio]')].find(b => b.innerText.trim() === 'Windows').click()`)
+      await p.shows('There is no line for Windows, because this one leads to an IP address of the server.')
+      await p.evaluate(`[...document.querySelectorAll('[role=dialog] [role=radio]')].find(b => b.innerText.trim() === 'Scanner').click()`)
+      await p.shows('the line of a scanner')
+      p.check(!await p.has('With a free permit it also works'), 'a scanner needs no permit')
+      await p.click('Close')
+      // A server that has no local place: a scanner still gets its line.
+      await p.evaluate(`window.__scenario.remote.line = { line: '', windows: '', scanner: 'the line of a scanner', until: 1798900000, needs_permit: true }`)
+      await p.click('Add a device')
+      await p.shows('For a domain you need a free permit.')
+      await p.picture('2 no line')
+      await p.evaluate(`[...document.querySelectorAll('[role=dialog] [role=radio]')].find(b => b.innerText.trim() === 'Scanner').click()`)
+      await p.shows('the line of a scanner')
+      await p.click('Close')
+      await p.click('Installation')
+      await p.click('Show')
+      await p.shows('With a free permit it also works under your domain, from everywhere.')
+      await p.picture('3 installer')
+      await p.click('Ask for a free permit')
+      await p.shows('Save the request and send it')
+    },
+  },
   'remote: a server with only a public address': {
     scenario: { size: [1180, 820], remote: { updates: versions(), outside: { to: '' }, installers: [], devices: [web],
       arrived: [{ group_id: 'g1', group: 'Servers', list: [{ id: 'n1', code: 'NNNN-1111-2222-3333', name: 'PC-07', user: 'peter', system: 'Windows 11 Pro 25H2', address: '198.51.100.7', asked: 1798200000, outside: false, no_local: true, proven: true }] }] } },
@@ -4101,7 +4483,7 @@ export const cases = {
     async run(p) {
       await p.clickInTopBar(title)
       await p.shows('This server isn’t verified')
-      await p.shows('People at your computers see a warning at every connection. A free permit takes it away.')
+      await p.shows('People at your computers see a warning at each connection over a VPN or from outside, but not in the server’s own local network. A free permit takes it away.')
       await p.shows('Beta')
       await p.picture('1 list')
       await p.click('Installation') // an installer with a domain
@@ -4135,7 +4517,7 @@ export const cases = {
     scenario: { size: [1180, 900], remote: { line: { windows: '' }, state: { domain: '', permit: { state: 'over', until: 1798000000, company: 'Example Ltd', domain: '' } }, access: { manage: true, two: true }, devices: [web] } },
     async run(p) {
       await p.clickInTopBar(title)
-      await p.shows('on people at your computers see a warning at every connection')
+      await p.shows('on people at your computers see a warning at each connection over a VPN or from outside')
       await p.click('Ask for a free permit')
       await p.type('[role=dialog] label:nth-child(2) input', 'company.duckdns.org')
       await p.click('Save the request')
@@ -4144,7 +4526,7 @@ export const cases = {
       await p.click('Close')
       await p.click('Add a device')
       await p.click('Windows')
-      await p.shows('so there is no line for Windows')
+      await p.shows('There is no line for Windows, because this one leads to an IP address')
       await p.picture('2 no line')
     },
   },

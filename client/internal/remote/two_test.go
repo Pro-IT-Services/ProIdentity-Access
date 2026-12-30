@@ -342,6 +342,13 @@ func TestTwoPeople(t *testing.T) {
 	if err := jana.SetGroup("", "Office"); err != nil {
 		t.Fatal(err)
 	}
+	in, _ := jana.signedIn()
+	about := func(n Alert) bool {
+		return n.Of != "jana" && (n.Device != "" || slices.ContainsFunc(n.Facts, ofDevice))
+	}
+	if !slices.ContainsFunc(must(jana.memory.alerts(in.Address, "id-jana")), about) {
+		t.Error("jana has heard of no device")
+	}
 	if err := a.SetPerson("id-jana", Rights{Groups: give.Groups}); err != nil {
 		t.Fatal(err)
 	}
@@ -349,7 +356,95 @@ func TestTwoPeople(t *testing.T) {
 	if len(jana.access(t).News.Changes) != 0 || n[0].Seen || n[1].Kind != alertFallen || n[0].Facts[0].What != access.FactManages || n[0].Facts[0].More {
 		t.Errorf("jana isn't told: %+v", n[:2])
 	}
+	// What she heard of devices while she could confirm changes, her app doesn't show any more and has forgotten, apart from her own proposals.
+	if left := must(jana.memory.alerts(in.Address, "id-jana")); slices.ContainsFunc(n, about) || slices.ContainsFunc(left, about) || len(left) != len(n) {
+		t.Errorf("jana still reads of devices: %+v, and in the file: %+v", n, left)
+	}
 	_ = srv
+}
+
+// Whoever may confirm changes gives access for a limited time also without a question: one touch, and everybody hears of it.
+func TestGiveUnasked(t *testing.T) {
+	s, a, jana := twoAdmins(t)
+	s.whole(t, func(l *text.ApprovalAccess) { l.People = append(l.People, s.people["peter"].AccessPerson) })
+	s.locked["id-peter"] = []papers.Locked{s.people["peter"].Locked}
+	peter := s.app(t, "peter")
+	s.add2(t, a, jana, "SRV-DB01")
+	x := a.one(t, "SRV-DB01")
+	if !slices.Equal(x.Kinds, []string{text.SessionTerminal, text.AbilityCopyTo, text.AbilityCopyFrom}) || len(peter.devices(t)) != 0 {
+		t.Fatalf("%v, peter sees %+v", x.Kinds, peter.devices(t))
+	}
+	give := func(person string, hours int, kinds ...string) (Draft, error) {
+		return a.GiveFor(a.newest(), person, x.ID, kinds, hours)
+	}
+	for name, try := range map[string]func() (Draft, error){
+		"to herself":     func() (Draft, error) { return give("id-anna", 4, text.AbilityCopyTo) },
+		"for no time":    func() (Draft, error) { return give("id-peter", 0, text.SessionTerminal) },
+		"for eight days": func() (Draft, error) { return give("id-peter", 8*24, text.SessionTerminal) },
+		"to watch":       func() (Draft, error) { return give("id-peter", 4, text.SessionWatch) },
+		"to nobody":      func() (Draft, error) { return give("id-nobody", 4, text.SessionTerminal) },
+		"by peter": func() (Draft, error) {
+			return peter.GiveFor(peter.newest(), "id-peter", x.ID, []string{text.SessionTerminal}, 4)
+		},
+	} {
+		if g, err := try(); err == nil {
+			t.Errorf("anna gives access %s: %+v", name, g)
+		}
+	}
+	touches := a.touches
+	g := must(give("id-peter", 4, text.SessionTerminal))
+	if until := int64(g.Facts[0].Until) - time.Now().Unix(); g.Others != 0 || says(g) != "+limited peter SRV-DB01 terminal" || until < 4*3600-5 || until > 4*3600 {
+		t.Fatalf("%+v", g)
+	}
+	if err := a.signs(g, nil); err != nil || a.touches != touches+1 {
+		t.Fatal(err)
+	}
+	if p := peter.one(t, "SRV-DB01"); !p.Terminal || p.Until != int64(g.Facts[0].Until) || len(p.Kinds) != 0 {
+		t.Errorf("%+v", p)
+	}
+	if n := jana.access(t).News.Alerts; n[0].Facts[0].What != access.FactLimited || !slices.Equal(n[0].Who, []string{"anna"}) || n[0].Seen {
+		t.Errorf("jana isn't told: %+v", n[0])
+	}
+	if err := a.signs(a.EndLimited(a.newest(), "id-peter", x.ID)); err != nil {
+		t.Fatal(err)
+	}
+	if len(peter.devices(t)) != 0 {
+		t.Error("he still sees it after the end")
+	}
+	s.whole(t, func(l *text.ApprovalAccess) {
+		l.Grants = append(slices.Clone(l.Grants), text.AccessGrant{Who: access.PersonName("id-peter"), Group: l.Groups[0].ID, Kinds: []string{text.SessionTerminal}})
+	})
+	if _, err := give("id-peter", 4, text.SessionTerminal); code(err) != codeHasIt {
+		t.Error("he has it for good:", err)
+	}
+}
+
+// Without any right there is nothing, and the page can close at once. A server that is just starting says something else.
+func TestNoRight(t *testing.T) {
+	s := newStandIn(t)
+	jana := s.app(t, "jana")
+	if st := must(jana.State()); st.Show != "ready" || st.None {
+		t.Errorf("%+v", st)
+	}
+	s.mu.Lock()
+	before := s.Status
+	s.Status = papers.Status{State: papers.StateOn}
+	s.mu.Unlock()
+	if st := must(jana.State()); st != (State{None: true}) {
+		t.Errorf("%+v", st)
+	}
+	s.mu.Lock()
+	s.Status = papers.Status{State: papers.StateOff}
+	s.mu.Unlock()
+	if st := must(jana.State()); st != (State{}) {
+		t.Errorf("%+v", st)
+	}
+	s.mu.Lock()
+	s.Status = before
+	s.mu.Unlock()
+	if st := must(jana.State()); st.Show != "ready" || st.None { // it comes back without a new sign-in
+		t.Errorf("%+v", st)
+	}
 }
 
 // add2 adds a device as it goes: anna compares the code, jana agrees.
@@ -594,7 +689,7 @@ func TestCriticalDevice(t *testing.T) {
 			t.Errorf("%q: %+v", why, st)
 		}
 	}
-	if st := a.last(must(a.Desktop(x.ID, false, ""))); st.Why != codeNoRight && st.Why != codeCritical {
+	if st := a.last(must(a.Desktop(x.ID, false, "", "", false))); st.Why != codeNoRight && st.Why != codeCritical {
 		t.Errorf("%+v", st)
 	}
 
@@ -715,10 +810,13 @@ func (s *standIn) whole(t *testing.T, change func(*text.ApprovalAccess)) {
 	}
 }
 
-// Somebody without the right asks for it, and gets it for some hours with one yes.
+// Somebody who may only watch asks for more, and gets it for some hours with one yes.
 func TestAskAccess(t *testing.T) {
 	s, a, _ := twoAdmins(t)
-	s.whole(t, func(l *text.ApprovalAccess) { l.People = append(l.People, s.people["peter"].AccessPerson) })
+	s.whole(t, func(l *text.ApprovalAccess) {
+		l.People = append(l.People, s.people["peter"].AccessPerson)
+		l.Grants = append(slices.Clone(l.Grants), text.AccessGrant{Who: access.PersonName("id-peter"), Group: l.Groups[0].ID, Kinds: []string{text.SessionWatch}})
+	})
 	s.locked["id-peter"] = []papers.Locked{s.people["peter"].Locked}
 	jana, peter := s.app(t, "jana"), s.app(t, "peter")
 	d := s.add2(t, a, jana, "SRV-DB01")

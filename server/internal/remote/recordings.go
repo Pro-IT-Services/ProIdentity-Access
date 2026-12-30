@@ -435,19 +435,24 @@ func (r *recordings) delete(id text.ID) error {
 }
 
 // sessions keeps a device's own signed list of its sessions.
-func (r *recordings) sessions(agent text.ID, s text.Signed) error {
+func (r *recordings) sessions(agent text.ID, s text.Signed) error { return r.keep("sessions", agent, s) }
+
+func (r *recordings) sessionsOf(agent text.ID) (text.Signed, error) { return r.kept("sessions", agent) }
+
+// keep stores what a device has signed last, in one of the two folders: sessions (text.RecordingSessions) or seen (text.RecordingSeen).
+func (r *recordings) keep(folder string, agent text.ID, s text.Signed) error {
 	b, err := json.Marshal(s)
 	if err == nil {
-		err = os.MkdirAll(r.path("sessions"), 0o700)
+		err = os.MkdirAll(r.path(folder), 0o700)
 	}
 	if err == nil {
-		err = host.Write(r.path("sessions", agent.String()), b, 0o600)
+		err = host.Write(r.path(folder, agent.String()), b, 0o600)
 	}
 	return err
 }
 
-func (r *recordings) sessionsOf(agent text.ID) (s text.Signed, err error) {
-	b, err := os.ReadFile(r.path("sessions", agent.String()))
+func (r *recordings) kept(folder string, agent text.ID) (s text.Signed, err error) {
+	b, err := os.ReadFile(r.path(folder, agent.String()))
 	if err == nil {
 		err = json.Unmarshal(b, &s)
 	}
@@ -568,6 +573,51 @@ func (c *Control) deviceSessions(w http.ResponseWriter, r *http.Request, d *devi
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// deviceSeen takes the marks of a device: in which sessions there was something to see.
+func (c *Control) deviceSeen(w http.ResponseWriter, r *http.Request, d *device) {
+	k := c.working()
+	var s text.Signed
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxStep)).Decode(&s); err != nil || k == nil {
+		refuseWith(w, invalid("%v", err))
+		return
+	}
+	l, err := sign.Open[text.RecordingSeen](d.keys.Keys, s)
+	if err != nil || l.MainKey != k.MainKey || l.Agent != d.ID {
+		refuseWith(w, invalid("these aren't this device's marks: %v", err))
+		return
+	}
+	if err := c.recordings.keep("seen", d.ID, s); err != nil {
+		refuseWith(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// panelRecordings is the list for the panel, with the marks of the devices.
+func (c *Control) panelRecordings() []papers.Recording {
+	type of struct { // a mark counts only for what this very device has recorded
+		keys    string
+		session text.ID
+	}
+	list, marks := c.listRecordings(), map[of]text.SeenSession{}
+	for _, d := range c.signedSessions() {
+		if d.Seen != nil {
+			l, _ := text.Read[text.RecordingSeen](d.Seen.Text)
+			for _, s := range l.Sessions {
+				marks[of{string(d.Keys), s.Session}] = s
+			}
+		}
+	}
+	for i := range list {
+		if m, ok := marks[of{string(list[i].Keys), list[i].Session}]; ok {
+			if list[i].Seen = int64(m.At); m.Why != nil {
+				list[i].Nothing = wordsOf(*m.Why)
+			}
+		}
+	}
+	return list
+}
+
 // --- calls of the apps ---------------------------------------------------------------------
 
 func (c *Control) listRecordings() []papers.Recording {
@@ -601,7 +651,11 @@ func (c *Control) signedSessions() []papers.DeviceSessions {
 	c.mu.Unlock()
 	for _, d := range devices {
 		if s, err := c.recordings.sessionsOf(d.ID); err == nil {
-			list = append(list, papers.DeviceSessions{Agent: d.ID, Device: d.Name, Keys: d.Keys, Signed: s})
+			x := papers.DeviceSessions{Agent: d.ID, Device: d.Name, Keys: d.Keys, Signed: s}
+			if m, err := c.recordings.kept("seen", d.ID); err == nil {
+				x.Seen = &m
+			}
+			list = append(list, x)
 		}
 	}
 	return list
@@ -790,7 +844,7 @@ func give(w http.ResponseWriter, file string, at, size int64) {
 	}
 	defer f.Close()
 	w.Header().Set("Content-Type", "application/octet-stream")
-	_, _ = io.Copy(w, io.NewSectionReader(f, at, size))
+	_, _ = io.Copy(atOnce(w), io.NewSectionReader(f, at, size))
 }
 
 // --- every hour ----------------------------------------------------------------------------
@@ -828,7 +882,8 @@ func (c *Control) tidy() {
 	}
 	// The list of a device that is gone. One that is here sends a new one with each new link.
 	files, _ := filepath.Glob(c.recordings.path("sessions", "*"))
-	for _, f := range files {
+	marks, _ := filepath.Glob(c.recordings.path("seen", "*"))
+	for _, f := range append(files, marks...) {
 		if i, err := os.Stat(f); err == nil && now.Sub(i.ModTime()) > recording.Keep {
 			_ = os.Remove(f)
 		}

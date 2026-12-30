@@ -69,7 +69,7 @@ func (h *harness) sealDevice(id, private string) string {
 
 // sealSetting encrypts the settings that are secrets.
 func (h *harness) sealSetting(name, value string) string {
-	if name != storagekey.PushAPIKey && name != storagekey.ProfileKey {
+	if name != storagekey.PushAPIKey && name != storagekey.PushProtection && name != storagekey.ProfileKey {
 		return value
 	}
 	return h.sealed(storagekey.Setting, name, value)
@@ -310,7 +310,7 @@ func TestN11GuardedSettings(t *testing.T) {
 	// Resubmitting the unchanged value needs no password.
 	h.expect(200, "PUT", "/api/v1/admin/settings", delegate, map[string]string{"push_auth_enabled": "true", "vpn_name": "Corp"})
 
-	if h.srv.pushAPIKey() != "" {
+	if h.srv.pushAccount().APIKey != "" {
 		t.Fatal("delegate replaced the push auth API key")
 	}
 }

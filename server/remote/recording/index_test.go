@@ -82,7 +82,7 @@ func TestLong(t *testing.T) {
 	if s.loaded > MaxPiece {
 		t.Error("opening has loaded", s.loaded)
 	}
-	if len(r.Marks) != 2 || r.Marks[0].Kind != File || r.Marks[0].At != 100*time.Second || string(r.Marks[1].Data) != "end closed" {
+	if len(r.Marks) != 3 || r.Marks[0].Kind != Seen || r.Marks[1].Kind != File || r.Marks[1].At != 100*time.Second || string(r.Marks[2].Data) != "end closed" {
 		t.Error(r.Marks)
 	}
 	enough := errors.New("enough")
@@ -234,6 +234,9 @@ func TestManyFiles(t *testing.T) {
 	}
 	lines := func(marks []Event) (list []string) {
 		for _, m := range marks {
+			if m.Kind == Seen {
+				continue
+			}
 			f, err := files.ReadFact(m.Data)
 			if m.Kind == Note {
 				list = append(list, string(m.Data))

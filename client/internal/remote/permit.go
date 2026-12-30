@@ -1,10 +1,12 @@
 package remote
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"net/netip"
 	"os"
 	"strings"
 	"time"
@@ -92,6 +94,24 @@ func mayGo(address string, p *text.PermitServer) error {
 	return problem(papers.CodeNeedsPermit, nil)
 }
 
+// leads says where an installer or a line leads that somebody makes for this address: to it, with the server's local addresses beside it. Without a
+// permit for its domain only to those (only). An error says that nothing is left: the server has no local place that answers.
+func leads(address string, p *text.PermitServer, local []string) (to string, at []netip.AddrPort, only bool, err error) {
+	at, err = papers.ForInstaller(local), mayGo(address, p)
+	if x, ok := errors.AsType[*Problem](err); ok && x.Code == papers.CodeNeedsPermit && len(at) > 0 {
+		return "https://" + at[0].String(), at, true, nil
+	}
+	return address, at, false, err
+}
+
+func (s *Service) leads(in SignIn, address string) (to string, at []netip.AddrPort, only bool, err error) {
+	status, p, err := s.judged(in)
+	if err != nil || status == nil {
+		return address, nil, false, cmp.Or(err, mayGo(address, nil))
+	}
+	return leads(address, p, status.Local)
+}
+
 func (s *Service) mayGoTo(in SignIn, address string) error {
 	if serverid.IsIP(address) { // nobody has to be asked for that
 		return nil
@@ -105,16 +125,21 @@ func (s *Service) mayGoTo(in SignIn, address string) error {
 
 // permit is the one that counts now, or nil.
 func (s *Service) permit(in SignIn) (*text.PermitServer, error) {
+	_, p, err := s.judged(in)
+	return p, err
+}
+
+func (s *Service) judged(in SignIn) (*papers.Status, *text.PermitServer, error) {
 	status, _, err := s.status(in)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	known, err := s.memory.server(in.Address)
 	if err != nil || status == nil || status.Server == nil || known == nil {
-		return nil, err
+		return nil, nil, err
 	}
 	p, _ := judge(known.MainKey, status.Papers, status.Permit)
-	return p, nil
+	return status, p, nil
 }
 
 func (s *Service) verified(in SignIn) bool {

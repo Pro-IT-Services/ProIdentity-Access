@@ -95,6 +95,9 @@ func Path(run string) string { return filepath.Join(run, "control.sock") }
 // LinkPath is where Control takes the links of apps and devices that the relay passes on.
 func LinkPath(run string) string { return filepath.Join(run, "link.sock") }
 
+// DoorPath is where it takes those who come to the relay's port without a certificate (relay/door_linux.go).
+func DoorPath(run string) string { return filepath.Join(run, "door.sock") }
+
 func Dial(path string) (*Conn, error) {
 	c, err := net.DialUnix("unixpacket", nil, &net.UnixAddr{Name: path, Net: "unixpacket"})
 	if err != nil {

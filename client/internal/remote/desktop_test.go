@@ -2,6 +2,8 @@ package remote
 
 import (
 	"bufio"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
@@ -9,6 +11,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -182,7 +186,7 @@ func behindWindows(t *testing.T) (s *standIn, w *fakewindows.Server, a *app, h *
 // desktop opens one until Windows waits for the login.
 func (a *app) desktop(t *testing.T, device string) *page {
 	t.Helper()
-	id, err := a.Desktop(device, false, "")
+	id, err := a.Desktop(device, false, "", "", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -255,7 +259,7 @@ func TestDesktop(t *testing.T) {
 	if len(running) != 1 || running[0].Kind != text.SessionDesktop || running[0].Name != "OLD-SRV" || running[0].Through != "SRV-01" || !running[0].Watch {
 		t.Fatalf("%+v", running)
 	}
-	v := &page{TB: t, app: j, id: must(j.Watch(running[0].ID, false))}
+	v := &page{TB: t, app: j, id: must(j.Watch(running[0].ID, false, ""))}
 	p.until("who watches", func() bool { return slices.Equal(p.watched, []string{"jana"}) })
 	v.until("the desktop, for jana", func() bool { return v.image != nil })
 	if err := a.Close(p.id); err != nil {
@@ -294,7 +298,7 @@ func TestOwnDesktop(t *testing.T) {
 	p.until("the desktop", func() bool { return p.image != nil })
 	s.may("jana", text.SessionWatch)
 	j := s.app(t, "jana")
-	v := &page{TB: t, app: j, id: must(j.Watch(j.running(t)[0].ID, false))}
+	v := &page{TB: t, app: j, id: must(j.Watch(j.running(t)[0].ID, false, ""))}
 	v.until("the desktop, for jana", func() bool { return v.image != nil })
 	d.rdp.Ends = 5
 	p.does(Act{Do: "key", Code: 30, Down: true})
@@ -334,32 +338,152 @@ func TestVNC(t *testing.T) {
 	if d = a.one(t, "OLD-SRV"); !d.VNC {
 		t.Fatalf("%+v", d)
 	}
-	id := must(a.VNC(d.ID, true, map[string]string{"plain": "not encrypted"}, false))
+	id := must(a.VNC(d.ID, true, map[string]string{"plain": "not encrypted"}, false, ""))
 	if st := a.Next(id); st.Do != doApprove || st.Approve.Kind != text.SessionVNC || st.Approve.Device != "OLD-SRV" {
 		t.Fatalf("%+v", st)
 	}
 	expect(t, a.Next(id), doApproved, "")
 	expect(t, a.Next(id), doReady, "")
 	w := <-windows
+	before, connects := w, func(w *pageWindow) io.Writer { // as the page in the window does
+		roots := x509.NewCertPool()
+		roots.AddCert(must(x509.ParseCertificate(w.Certificate)))
+		w.Client = &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(&url.URL{Scheme: "http", Host: w.Proxy, User: url.UserPassword(w.User, w.Password)}), TLSClientConfig: &tls.Config{RootCAs: roots}}}
+		q := must(http.NewRequest("GET", w.Start+"vnc", nil))
+		q.Header = http.Header{"Connection": {"Upgrade"}, "Upgrade": {"websocket"}, "Origin": {strings.TrimSuffix(w.Start, "/")}, "Sec-Websocket-Version": {"13"}, "Sec-Websocket-Key": {"dGhlIHNhbXBsZSBub25jZQ=="}}
+		r := must(w.Do(q))
+		if r.StatusCode != http.StatusSwitchingProtocols {
+			t.Fatal("VNC:", r.Status)
+		}
+		return r.Body.(io.Writer)
+	}
 	if w.Start != "https://192.0.2.20/" || !w.Ours || w.Unsafe != "not encrypted" || !slices.Equal(w.Own, []string{"https://192.0.2.20 443"}) {
 		t.Errorf("%+v", w.Begin)
 	}
 	w.shows(1, 200, true)
 	w.news <- browse.News{Do: browse.Opened, Address: w.Start} // our own page. The device would end the session with it
-	w.shows(2, 90, false)
+	connects(w)
+	w.shows(2, 90, false) // the page asks for the password
 	time.Sleep(200 * time.Millisecond)
 	w.news <- browse.News{Do: browse.Closed}
 	if st := a.last(id); st.Why != terminal.WhyClosed {
 		t.Errorf("%+v", st)
 	}
 	s.quiet()
+	s.signsVersion(s.devices[0], "0.9.0", time.Now(), nil)
+	if all := a.recordings(t).Recordings; len(all) != 1 || all[0].Nothing != terminal.WhyClosed {
+		t.Errorf("VNC hasn't taken a login, so there was nothing to see: %+v", all)
+	}
+
+	// It is open as soon as the page says so, or more passes than a refused login has, whatever the page says. Then every picture counts.
+	for n, how := range []string{"the page says so", "much is sent", "much comes"} {
+		if how == "much comes" {
+			s.opens(oldAddress+":5900", func(c net.Conn) { _, _ = c.Write(make([]byte, 300)); _, _ = io.Copy(io.Discard, c) })
+		}
+		id = must(a.VNC(d.ID, true, map[string]string{"plain": "not encrypted"}, false, ""))
+		if w = <-windows; w == before {
+			t.Fatal("the same window")
+		}
+		go a.last(id)
+		w.shows(1, 200, true)
+		switch to := connects(w); how {
+		case "the page says so":
+			must(w.Post(w.Start+"open", "", nil)).Body.Close()
+		case "much is sent":
+			must(to.Write([]byte("\x82\x9e\x00\x00\x00\x00RFB 003.008\n\x02the 16 byte test\x01"))) // one message of a web socket
+		}
+		for asked := false; !asked; {
+			select {
+			case o := <-w.orders:
+				asked = o.Do == browse.Whole
+			case <-time.After(5 * time.Second):
+				t.Fatal("the app doesn't want a whole picture, although VNC is open:", how)
+			}
+		}
+		for i := range uint32(5) {
+			w.shows(2+i, byte(90+i), i == 0)
+		}
+		time.Sleep(200 * time.Millisecond)
+		w.news <- browse.News{Do: browse.Closed}
+		s.quiet()
+		all := slices.DeleteFunc(a.recordings(t).Recordings, func(r Recording) bool { return r.Nothing != "" })
+		if len(all) != n+1 || all[0].Kind != text.SessionVNC || all[0].State != papers.RecordingComplete {
+			t.Fatalf("%+v", all)
+		}
+		o := must(a.Open(all[0].ID, "a test"))
+		if !o.Complete {
+			t.Errorf("%+v", o)
+		}
+		must(0, a.Play(o.ID, 0))
+		pictures := 0
+		for _, x := range must(a.Shown(o.ID)) {
+			if x.Picture != nil {
+				pictures++
+			}
+		}
+		if pictures != 6 {
+			t.Errorf("%s, and of 6 pictures %d are recorded", how, pictures)
+		}
+	}
+}
+
+// A slow server: the desktop is open for the page only with its first picture, and until then nothing is done there. The
+// recording counts from then on. If it doesn't come, the page hears exactly that, and the recording is one of an attempt.
+func TestSlowDesktop(t *testing.T) {
+	s, w, a, _, d := behindWindows(t)
+	before := opening
+	defer func() { opening = before }()
+	opening = 3 * time.Second
+	w.Late = time.Second
+	p := a.desktop(t, d.ID)
+	begun := time.Now()
+	p.logIn(fakewindows.Password)
+	time.AfterFunc(w.Late/2, func() {
+		if err := a.Act(p.id, []Act{{Do: "key", Code: 30, Down: true}}); err == nil {
+			t.Error("a key goes to a desktop that nobody sees")
+		}
+	})
+	s.signsVersion(s.devices[0], "0.9.0", time.Now(), nil)
+	p.until("a first step", func() bool { return p.state.Now == screen.Open })
+	if time.Since(begun) < w.Late {
+		t.Error("the page believes that it is open already")
+	}
+	p.until("the desktop", func() bool { return p.image != nil })
+	s.quietly(a, p.id)
 	all := a.recordings(t).Recordings
-	if len(all) != 1 || all[0].Kind != text.SessionVNC || all[0].State != papers.RecordingComplete {
+	if len(all) != 1 || all[0].State != papers.RecordingComplete || all[0].Nothing != "" || all[0].Began < begun.Add(w.Late/2).Unix() {
 		t.Fatalf("%+v", all)
 	}
-	if o := must(a.Open(all[0].ID, "a test")); !o.Complete {
-		t.Errorf("%+v", o)
+	o := must(a.Open(all[0].ID, "a test"))
+	if o.Began < begun.Add(w.Late).UnixMilli() || o.Until < o.Began || slices.ContainsFunc(o.Marks, func(m Mark) bool { return m.At > o.Until-o.Began }) {
+		t.Errorf("it doesn't count from the first picture: %+v, asked at %d", o, begun.UnixMilli())
 	}
+	must(0, a.Play(o.ID, 0))
+	if list := must(a.Shown(o.ID)); !slices.ContainsFunc(list, func(x Shown) bool { return x.Picture != nil && x.Picture.Number > 1 && x.At < 500 }) {
+		t.Errorf("%d steps, and no picture at the beginning", len(list))
+	}
+
+	w.Late, w.Empty = 0, true
+	p = a.desktop(t, d.ID)
+	begun = time.Now()
+	p.logIn(fakewindows.Password)
+	p.until("the end", func() bool { return p.end != nil })
+	if waited := time.Since(begun); waited < opening/2 || waited > opening*9/10 {
+		t.Errorf("an empty desktop, and the app has waited for %v", waited)
+	}
+	if p.end.Why != ofDesktop+reach.WhyNotOpened || p.state.Now != "" {
+		t.Errorf("%+v %+v", p.end, p.state)
+	}
+	s.quiet()
+	if all := a.recordings(t).Recordings; len(all) != 2 || !slices.ContainsFunc(all, func(r Recording) bool { return r.Nothing == reach.ByApp+reach.WhyNotOpened }) {
+		t.Errorf("%+v", all)
+	}
+}
+
+// quietly closes a session and waits until its recording is there.
+func (s *standIn) quietly(a *app, id string) {
+	_ = a.Close(id)
+	s.quiet()
 }
 
 // Why there is no desktop, in words that the page has. The password goes only to the right server.
@@ -406,13 +530,27 @@ func TestNoDesktop(t *testing.T) {
 		t.Errorf("nothing answers there: %+v", p.end)
 	}
 
+	s.quiet()
+	s.signsVersion(s.devices[0], "0.9.0", time.Now(), nil)
+	why := map[string]int{}
+	for _, r := range a.recordings(t).Recordings {
+		why[r.Nothing]++
+	}
+	if why[""] != 0 || why[reach.ByApp+terminal.WhyLogin] != 1 || why[reach.ByApp+reach.WhyChanged] != 1 || len(why) != 3 {
+		t.Errorf("there was nothing to see each time: %v", why)
+	}
+
 	s.may("jana", text.SessionTerminal, text.SessionWeb, text.SessionScreen)
 	j := s.app(t, "jana")
 	j.host.Desktop = h.start
-	if x := j.one(t, "OLD-SRV"); x.Desktop || x.VNC {
-		t.Errorf("%+v", x)
+	if _, err := j.Desktop(d.ID, false, "", "", false); len(j.devices(t)) != 1 || code(err) != papers.CodeNotFound { // only SRV-01, on which she has something
+		t.Errorf("without the right: %+v, %v", j.devices(t), err)
 	}
-	if st := j.last(must(j.Desktop(d.ID, false, ""))); st.Why != codeNoRight {
+	s.old = true // an older server still names it
+	if list := j.devices(t); len(list) != 1 {
+		t.Errorf("%+v", list)
+	}
+	if st := j.last(must(j.Desktop(d.ID, false, "", "", false))); st.Why != codeNoRight {
 		t.Errorf("without the right: %+v", st)
 	}
 }

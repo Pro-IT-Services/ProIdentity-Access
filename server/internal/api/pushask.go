@@ -142,7 +142,11 @@ func (s *Server) sendPushAuth(ctx context.Context, pc *pushauth.Client, ask *pho
 		s.notePushAccount(userID, u.Email, err)
 		t := pushFailure(err, linked)
 		log.Printf("push auth create failed for user %s (%s): %v", userID, t.reason, err)
-		s.recordPushEvent("auth.push.create_failed", userID, ask.ClientIP, t.reason)
+		why := t.reason
+		if why == "key_refused" { // something for an admin to do
+			why = pushauth.Explain(err)
+		}
+		s.recordPushEvent("auth.push.create_failed", userID, ask.ClientIP, why)
 		return nil, t
 	}
 	ttl := pushTTLSeconds

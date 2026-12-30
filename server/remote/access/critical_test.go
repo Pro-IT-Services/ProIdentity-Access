@@ -109,7 +109,7 @@ func TestCritical(t *testing.T) {
 			t.Error("the phone shows it:", err)
 		}
 		phone := papers.ByPhone(approval.PhoneAnswer{Payload: []byte("{}")})
-		if _, err := x.List.Agreed(x.Policy, access.Connection(k), phone); !errors.Is(err, access.ErrPhones) {
+		if _, err := x.List.Agreed(x.Policy, vectors.Must(access.PlaceOf(x.d.door.Device)), access.Connection(k), phone); !errors.Is(err, access.ErrPhones) {
 			t.Error("a colleague's phone:", err)
 		}
 		on := *x.List.Settings
@@ -129,7 +129,7 @@ func TestCritical(t *testing.T) {
 		k := x.ticket(x.peter, why)
 		v := access.Connection(k)
 		device, own := x.d.door.Device, x.peter.Sign(t, v)
-		if p, err := x.List.ToAgree(x.Policy, dora.ID, device, nil, v, own); err != nil || p.ID != x.peter.ID {
+		if p, err := x.List.ToAgree(x.Policy, dora.ID, &device, nil, v, own); err != nil || p.ID != x.peter.ID {
 			t.Error(err)
 		}
 		otherName, foreign := v, device
@@ -146,7 +146,7 @@ func TestCritical(t *testing.T) {
 			"asked is peter himself":       {x.peter.ID, device, v, own},
 			"asked is nobody":              {"id-eve", device, v, own},
 		} {
-			if _, err := x.List.ToAgree(x.Policy, c.me, c.device, nil, c.v, c.own); err == nil {
+			if _, err := x.List.ToAgree(x.Policy, c.me, &c.device, nil, c.v, c.own); err == nil {
 				t.Errorf("%s: the app shows it", name)
 			}
 		}
@@ -315,6 +315,55 @@ func TestLimited(t *testing.T) {
 	facts, err := x.List.Facts(changed(x.List, limited(x.peter.ID, now.Add(time.Hour), text.SessionTerminal)), x.entry)
 	if err != nil || len(facts) != 1 || facts[0].What != access.FactLimited || facts[0].Who != "peter" || facts[0].Name != "SRV-DB01" || facts[0].Until == 0 {
 		t.Errorf("%+v, %v", facts, err)
+	}
+}
+
+// Somebody hears of a device only with a right that does something there. Whatever else he may, he isn't told that it exists.
+func TestSees(t *testing.T) {
+	x := newOpening(t)
+	eve := x.Person(t, "eve")
+	x.Add(t, x.Step(t, x.Admin, func(c *text.ApprovalAccess) { c.People = []text.AccessPerson{eve.AccessPerson} }))
+	at := vectors.Must(access.PlaceOf(x.d.door.Device))
+	page := &access.Target{AccessTarget: text.AccessTarget{Web: []uint64{443}, SSH: 22}, Found: &text.Found{Web: []text.FoundWeb{{Port: 443}}}}
+	for name, of := range map[string]struct {
+		system string
+		target *access.Target
+		with   []string // each of these rights alone shows it
+	}{
+		"a server":   {"linux-amd64", nil, []string{text.SessionTerminal, text.SessionWatch}},
+		"a Mac":      {"darwin-arm64", nil, []string{text.SessionTerminal, text.SessionWatch}},
+		"a PC":       {"windows-amd64", nil, []string{text.SessionScreen, text.SessionScreenView, text.SessionDesktop, text.SessionWatch}},
+		"a web page": {"", page, []string{text.SessionWeb, text.SessionWatch}},
+		// Nobody has looked there yet, or not since it got another name: what somebody has typed.
+		"a page and SSH": {"", &access.Target{AccessTarget: page.AccessTarget}, []string{text.SessionWeb, text.SessionTerminal, text.SessionWatch}},
+		"RDP":            {"", &access.Target{AccessTarget: text.AccessTarget{RDP: 3389}}, []string{text.SessionDesktop, text.SessionWatch}},
+		"VNC":            {"", &access.Target{AccessTarget: text.AccessTarget{VNC: 5900}}, []string{text.SessionDesktop, text.SessionVNC, text.SessionWatch}},
+	} {
+		for _, kind := range []string{text.SessionTerminal, text.SessionScreen, text.SessionScreenView, text.SessionWeb, text.SessionDesktop, text.SessionWatch, text.RightDirect, text.AbilityCopyTo, text.AbilityCopyFrom} {
+			l := x.List
+			l.Grants = []text.AccessGrant{{Who: access.PersonName(eve.ID), Group: at.Group, Kinds: []string{kind}}}
+			if l.Sees(eve.ID, at, of.system, of.target) != slices.Contains(of.with, kind) {
+				t.Errorf("%s with %q: %v", name, kind, !slices.Contains(of.with, kind))
+			}
+			if l.Sees(x.Second.ID, at, of.system, of.target) || l.Sees(eve.ID, access.Place{Keys: at.Keys, Group: text.ID{9}}, of.system, of.target) {
+				t.Errorf("%s: somebody else sees it, or it is seen in another group", name)
+			}
+			if some := kind != text.RightDirect && kind != text.AbilityCopyTo && kind != text.AbilityCopyFrom; l.Anywhere(eve.ID) != some {
+				t.Errorf("with %q she has a right: %v", kind, !some)
+			}
+		}
+	}
+	// One for a limited time shows only this device, and only until its end.
+	x.Next(t, x.Step(t, x.Admin, func(c *text.ApprovalAccess) {
+		c.Limited = []text.AccessLimited{{Person: eve.ID, Device: at.Keys, Kinds: []string{text.SessionTerminal}, Until: c.Made + 3600}}
+	}))
+	sees := func() bool { return x.List.Sees(eve.ID, at, "linux-amd64", nil) }
+	if !sees() || !x.List.Anywhere(eve.ID) || x.List.Sees(eve.ID, access.Place{Keys: text.Hash{1}, Group: at.Group}, "linux-amd64", nil) {
+		t.Error("for a limited time she sees nothing, or another device")
+	}
+	defer access.SetWall(func() time.Time { return time.Now().Add(2 * time.Hour) })()
+	if sees() || x.List.Anywhere(eve.ID) {
+		t.Error("she sees it after the end")
 	}
 }
 

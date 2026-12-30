@@ -107,6 +107,10 @@ func TestForPhone(t *testing.T) {
 	}
 	behind := of(text.SessionWeb)
 	behind.Target = &text.Target{Entry: hash("entry"), Name: "SWITCH-3"}
+	why, longest := of(text.SessionTerminal), of(text.SessionDesktop, text.AbilityCopyTo)
+	why.Why, longest.Why, longest.Target = ptr("Databáza je plná"), ptr("Databáza je plná"), behind.Target
+	asked, colleague := unnamed, unnamed
+	asked.Why, colleague.Why, colleague.Colleague = true, true, true
 	connection := func(by string, rest ...string) []string {
 		return append(append([]string{"Requested by", by, "From computer", "PC-ČITÁREŇ", "Code", text.ShortCode(hash("app"))}, rest...), "Until", "2026-12-26 12:00 UTC")
 	}
@@ -135,6 +139,8 @@ func TestForPhone(t *testing.T) {
 		{of(text.SessionScreenView), unnamed, "Remote connection", connection("ann", "Device", "SRV-DB01", "Session", "Only see the screen")},
 		{of(text.SessionWatch), unnamed, "Remote connection", connection("ann", "Device", "SRV-DB01", "Session", "Live view")},
 		{behind, unnamed, "Remote connection", connection("ann", "Device", "SWITCH-3", "Through", "SRV-DB01", "Session", "Web page")},
+		{why, asked, "Remote connection", append(connection("ann", "Device", "SRV-DB01", "Session", "Terminal", "Files", "no"), "Reason", "Databáza je plná")},
+		{longest, colleague, "Let somebody else connect", append(connection("ann", "Device", "SWITCH-3", "Through", "SRV-DB01", "Session", "Remote desktop", "Files", "to the device"), "Reason", "Databáza je plná")},
 	} {
 		r := forPhone(t, c.v, c.x)
 		if len(r.Fields) > 10 || slices.ContainsFunc(r.Fields, func(f approval.Field) bool { return len(f.Label) > 30 }) {
@@ -174,8 +180,8 @@ func TestForPhone(t *testing.T) {
 		"a value with a hidden character": {hidden, ann, approval.ErrNotOnPhone}, "no server": {texts[1], approval.Extra{Username: "ann"}, approval.ErrNotOnPhone},
 		"a first right for two people": {several, ann, approval.ErrNotOnPhone}, "a first right without an email": {noEmail, ann, approval.ErrNotOnPhone},
 		"a first right through a role": {role, ann, approval.ErrNotOnPhone}, "a first right for somebody else than the phone shows": {other, ann, approval.ErrNotOnPhone},
-		"a mark on our quotation mark": {mark, ann, approval.ErrNotOnPhone},
-		"a new phone of nobody":        {texts[1], nobody, approval.ErrNotOnPhone}, "a new key of nobody": {texts[2], nobody, approval.ErrNotOnPhone},
+		"a mark on our quotation mark": {mark, ann, approval.ErrNotOnPhone}, "a reason, for a critical device": {why, ann, approval.ErrNotOnPhone},
+		"a new phone of nobody": {texts[1], nobody, approval.ErrNotOnPhone}, "a new key of nobody": {texts[2], nobody, approval.ErrNotOnPhone},
 		"nobody has counted the critical devices": {texts[6], uncounted, approval.ErrNotOnPhone}, "a text without contents": {text.ApprovalChange{}, ann, nil},
 	} {
 		if r, err := approval.ForPhone(c.v, c.x); err == nil || c.want != nil && !errors.Is(err, c.want) || r.Title != "" {

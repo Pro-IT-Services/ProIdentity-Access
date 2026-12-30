@@ -52,6 +52,9 @@ type Recording struct {
 	Until    int64  `json:"until"`
 	Size     int64  `json:"size"`
 	State    string `json:"state"`
+	// Nothing: the device has signed that nobody could see anything in this session, or do anything, and this is why it has ended. The page
+	// doesn't show it among the others.
+	Nothing string `json:"nothing,omitempty"`
 }
 
 type Recordings struct {
@@ -92,6 +95,7 @@ func (s *Service) Recordings() (Recordings, error) {
 	}
 	list, have := map[string]papers.Recording{}, map[string][]text.ID{} // have: by the device that has recorded them
 	last := map[string]int64{}                                          // when it was there the last time, by its recordings
+	marks := map[string]text.SeenSession{}                              // by the device and the session
 	for _, x := range got.Recordings {
 		id := x.Session.String()
 		_, h, ok := r.known.device(x.Keys)
@@ -123,6 +127,13 @@ func (s *Service) Recordings() (Recordings, error) {
 			continue
 		}
 		lists[h] = sessions
+		if d.Seen != nil { // without it all of them count as seen, as in 0.8.0
+			if l, err := sign.Open[text.RecordingSeen](keys.Keys, *d.Seen); err == nil && l.MainKey == keys.MainKey && l.Agent == d.Agent {
+				for _, m := range l.Sessions {
+					marks[h+m.Session.String()] = m
+				}
+			}
+		}
 		for _, x := range sessions.Sessions { // two devices never have the same session, so one of them lies
 			if other, ok := whose[x.Session]; ok && other != h {
 				out.Doubtful = append(out.Doubtful, shown[other], name)
@@ -163,6 +174,19 @@ func (s *Service) Recordings() (Recordings, error) {
 			out.Doubtful = append(out.Doubtful, cmp.Or(name, codeOf(h)))
 		case signed[h]:
 			out.Lists = append(out.Lists, DeviceList{Name: name})
+		}
+	}
+	for i := range out.Recordings {
+		x := &out.Recordings[i]
+		_, h, _ := r.known.device(list[x.ID].Keys)
+		m, ok := marks[h+x.ID]
+		switch {
+		case !ok || x.State == stateMissing || x.State == stateCleared:
+		case m.At > 0: // its length counts from there
+			x.Began = max(x.Began, int64(m.At))
+			x.Until = max(x.Until, x.Began)
+		case m.Why != nil:
+			x.Nothing = *m.Why
 		}
 	}
 	slices.Sort(out.Doubtful)
@@ -284,6 +308,7 @@ type player struct {
 	signIn *managed.Client
 	screen bool // shows pictures, and nothing else
 	*recording.Recording
+	from time.Duration // when there was something to see. All times on the page count from there
 
 	mu   sync.Mutex
 	stop context.CancelFunc
@@ -424,13 +449,16 @@ func (s *Service) Open(id, reason string) (Opened, error) {
 	}
 	t := got.Ticket
 	p := &player{signIn: rights.Client, screen: ofScreen(t.Kind), Recording: got}
+	if i := slices.IndexFunc(got.Marks, func(e recording.Event) bool { return e.Kind == recording.Seen }); i >= 0 {
+		p.from = got.Marks[i].At
+	}
 	name, through := t.Device, ""
 	if t.Target != nil {
 		name, through = t.Target.Name, t.Device
 	}
 	out := Opened{ID: papers.NewID().String(), Kind: t.Kind, Device: name, Through: through, Username: t.Username, Computer: t.Computer,
 		Differs: name != r.Device || through != r.Through || t.Username != r.Username || t.Computer != r.Computer,
-		Began:   got.Began.UnixMilli(), Until: got.Until.UnixMilli(), Complete: got.Complete, Problem: got.Problem, Marks: p.marks(got.Marks), More: got.More}
+		Began:   got.Began.Add(p.from).UnixMilli(), Until: got.Until.UnixMilli(), Complete: got.Complete, Problem: got.Problem, Marks: p.marks(got.Marks), More: got.More}
 	if t.Why != nil {
 		out.Why = *t.Why
 	}
@@ -472,7 +500,7 @@ func (p *player) marks(list []recording.Event) []Mark {
 }
 
 func (p *player) mark(e recording.Event) *Mark {
-	m := &Mark{At: e.At.Milliseconds()}
+	m := &Mark{At: max(e.At-p.from, 0).Milliseconds()}
 	switch e.Kind {
 	case recording.Note:
 		m.Note = escaped(string(e.Data))
@@ -499,7 +527,7 @@ func (p *player) mark(e recording.Event) *Mark {
 }
 
 func (p *player) shown(e recording.Event) (x Shown, ok bool) {
-	x.At, x.Mark = e.At.Milliseconds(), p.mark(e)
+	x.At, x.Mark = max(e.At-p.from, 0).Milliseconds(), p.mark(e)
 	switch {
 	case p.screen && e.Kind == recording.Picture:
 		if v, err := screen.ReadPicture(e.Data); err == nil {
@@ -592,7 +620,7 @@ func (s *Service) Play(id string, at int64) error {
 	out := make(chan part, partsAhead)
 	p.run, p.stop = context.WithCancel(context.Background())
 	p.next = out
-	go p.play(p.run, time.Duration(at)*time.Millisecond, out)
+	go p.play(p.run, p.from+time.Duration(at)*time.Millisecond, out)
 	return nil
 }
 

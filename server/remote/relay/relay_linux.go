@@ -21,6 +21,7 @@ import (
 type relay struct {
 	own     string // the address of the port that it opens itself, only in Docker
 	control string // the socket on which Control takes links
+	agents  string // the one on which it takes those without a certificate
 	locked  bool
 
 	mu       sync.Mutex
@@ -37,7 +38,7 @@ type relay struct {
 
 // Run ends when Control wants a new start.
 func Run(run string) error {
-	r := &relay{own: os.Getenv("PROIDENTITY_RELAY_LISTEN"), control: local.LinkPath(run), tunnel: -1, ports: map[local.Socket]*net.TCPListener{},
+	r := &relay{own: os.Getenv("PROIDENTITY_RELAY_LISTEN"), control: local.LinkPath(run), agents: local.DoorPath(run), tunnel: -1, ports: map[local.Socket]*net.TCPListener{},
 		conns: map[net.Conn]*visit{}, meetings: map[text.ID]*meeting{}, changed: make(chan struct{}, 1)}
 	if r.own != "" {
 		if err := checkBind(os.Getenv("PROIDENTITY_REMOTE_BIND")); err != nil {

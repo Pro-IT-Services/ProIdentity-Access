@@ -15,3 +15,5 @@ func SetWall(f func() time.Time) (back func()) {
 	wall = f
 	return func() { wall = old }
 }
+
+var SameName = sameName

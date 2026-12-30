@@ -3,7 +3,7 @@ set -Eeuo pipefail
 
 # The release this script belongs to, written here before every release. The
 # installer comes from exactly this one.
-release_version="0.8.0"
+release_version="0.8.1"
 
 TITLE="ProIdentity Access VM Installer"
 DEFAULT_REPO="Pro-IT-Services/ProIdentity-Access"

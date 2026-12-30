@@ -26,6 +26,7 @@ import (
 	"proidentity/remote/securitykey/softkey"
 	"proidentity/remote/sign"
 	"proidentity/remote/text"
+	"proidentity/remote/webauthn"
 )
 
 var request = text.ApprovalRegisterKey{Server: vectors.ID("server"), Person: "ann", Username: "Ann", OneTimeValue: value("one")}
@@ -500,4 +501,38 @@ func FuzzCheck(f *testing.F) {
 			t.Fatal("accepted another key")
 		}
 	})
+}
+
+// The same rules for a key that is registered on the owner's page for permits.
+func TestCheckPage(t *testing.T) {
+	const page = "https://permits.example.com"
+	maker := softkey.NewMaker("Software")
+	p, challenge := maker.Policy(), []byte("0123456789abcdef0123456789abcdef")
+	k := softkey.New(maker)
+	k.Name = "permits.example.com"
+	client, object := k.RegisterOn(page, challenge)
+	got, err := p.CheckPage(page, challenge, client, object, nil)
+	if refused(t, "good", got, err, nil); got.Public != k.Record("").Public || got.Firmware != "5.7.4" {
+		t.Errorf("%+v", got)
+	}
+	got, err = p.CheckPage(page, challenge, client, object, [][]byte{k.Credential})
+	refused(t, "registered already", got, err, attest.ErrRegistered)
+	got, err = p.CheckPage("https://other.example.com", challenge, client, object, nil)
+	refused(t, "another page", got, err, webauthn.ErrPage)
+	got, err = p.CheckPage(page, []byte("another"), client, object, nil)
+	refused(t, "another challenge", got, err, webauthn.ErrText)
+	got, err = p.CheckPage(page, challenge, softkey.ClientData("webauthn.get", page, challenge), object, nil)
+	refused(t, "a signature", got, err, webauthn.ErrKind)
+	got, err = p.CheckPage(page, challenge, append(client[:len(client)-1:len(client)-1], `,"x":1}`...), object, nil)
+	refused(t, "changed on its way", got, err, attest.ErrProof)
+	got, err = attest.Default().CheckPage(page, challenge, client, object, nil)
+	refused(t, "a key of software", got, err, attest.ErrUnlisted)
+	k.Name = approval.Names[0]
+	_, object = k.RegisterOn(page, challenge)
+	got, err = p.CheckPage(page, challenge, client, object, nil)
+	refused(t, "under another name", got, err, approval.ErrName)
+	k.Name, k.Outputs = "permits.example.com", nil
+	client, object = k.RegisterOn(page, challenge)
+	got, err = p.CheckPage(page, challenge, client, object, nil)
+	refused(t, "it would sign without PIN", got, err, attest.ErrUnprotected)
 }

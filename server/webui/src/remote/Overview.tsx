@@ -17,6 +17,7 @@ const NEEDS: Record<string, string> = {
   port: 'The port is free',
   disk: 'There is room for recordings',
   containers: 'The containers run',
+  filter: 'In the VPN, only people with rights reach it',
   agents: 'The programs for your computers came with this server',
 }
 

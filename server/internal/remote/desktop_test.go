@@ -59,6 +59,7 @@ func TestDesktop(t *testing.T) {
 			return d
 		}
 	})
+	m.windows("SRV-WIN")
 	boss, carla, dora := m.boss(), m.newcomer("u3"), m.newcomer("u4")
 	m.lets(carla, false, text.SessionDesktop)
 	m.lets(dora, false, text.SessionTerminal, text.SessionScreen, text.SessionWeb)
@@ -81,8 +82,8 @@ func TestDesktop(t *testing.T) {
 			refused(t, papers.CodeInvalid, boss.Call("POST", "/v1/app/sessions", papers.AskSession{Agent: m.find(boss, name).ID, Kind: kind}, nil))
 		}
 	}
-	for _, name := range []string{"SRV-WIN", "OLD-SRV"} {
-		refused(t, papers.CodeNotAllowed, dora.Call("POST", "/v1/app/sessions", papers.AskSession{Agent: m.find(boss, name).ID, Kind: text.SessionDesktop}, nil))
+	for name, code := range map[string]string{"SRV-WIN": papers.CodeNotAllowed, "OLD-SRV": papers.CodeNotFound} { // there is nothing for her on the second one, so it isn't there
+		refused(t, code, dora.Call("POST", "/v1/app/sessions", papers.AskSession{Agent: m.find(boss, name).ID, Kind: text.SessionDesktop}, nil))
 	}
 	for name, x := range map[string]struct{ kind, code string }{"SRV-WIN": {text.SessionDesktop, papers.CodeOldList}, "OLD-SRV": {text.SessionVNC, papers.CodeInvalid}} { // no right to copy, and never with VNC
 		refused(t, x.code, carla.Call("POST", "/v1/app/sessions", papers.AskSession{Agent: m.find(boss, name).ID, Kind: x.kind, Abilities: []string{text.AbilityCopyTo}}, nil))

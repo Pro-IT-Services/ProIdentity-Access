@@ -6,7 +6,7 @@ import { toast } from '../components/ui/Toast'
 import { t } from '../i18n'
 import { cn } from '../lib/cn'
 import { problemOf, service, type Draft, type Effect, type Problem, type Warning } from './api'
-import { Code, dateTime, kindName, Mine, Notice, oneOf, ProblemText, TouchDialog, useTouch } from './parts'
+import { Code, dateTime, inside, kindName, Mine, Notice, oneOf, ProblemText, roleOr, TouchDialog, useTouch } from './parts'
 import { rt, warningText } from './texts'
 
 /** The rights in a list of kinds, in words. undefined: this app has none for one of them. */
@@ -20,10 +20,14 @@ export function kindsText(kinds: string[]): string | undefined {
   return all.every(Boolean) ? all.join(', ') : undefined
 }
 
+/** What a rule for one device says, without its person. */
+export const ruleText = (kinds: string[], ask: boolean, yes: { name: string; role?: boolean }[]) =>
+  rt(ask ? 'ruleAsk' : 'ruleFree', { kinds: kindsText(kinds) ?? kinds.join(', '), yes: yesOf(yes) })
+
 /** One thing that a change does, as a sentence. undefined: this app has no words for it. */
 export function effectText(f: Effect): string | undefined {
   const kinds = kindsText(f.kinds ?? []), others = f.others ?? 0
-  const p = { who: f.role && f.what === 'right' ? rt('theRole', { name: f.who ?? '' }) : [f.who, f.what === 'person' && f.more && f.name && `(${f.name})`].filter(Boolean).join(' '), name: f.name || f.code || '', was: f.was ?? '', group: f.group ?? '' }
+  const p = { who: f.role && (f.what === 'right' || f.what === 'rule') ? rt('theRole', { name: f.who ?? '' }) : [f.who, f.what === 'person' && f.more && f.name && `(${f.name})`].filter(Boolean).join(' '), name: f.name || f.code || '', was: f.was ?? '', group: f.group ?? '' }
   // name is the name of a new one, or of a renamed one.
   const named = (what: 'role' | 'group') => rt(!f.more ? `f.${what}-` : f.was ? `f.${what}=` : `f.${what}`, p)
   switch (f.what) {
@@ -34,6 +38,7 @@ export function effectText(f: Effect): string | undefined {
     case 'role': case 'group': return named(f.what)
     case 'right': return kinds && rt(f.more ? 'f.right' : 'f.right-', { ...p, name: f.group ?? '', kinds })
     case 'limited': return kinds && rt(f.more ? 'f.limited' : 'f.limited-', { ...p, kinds, until: dateTime(f.until ?? 0) })
+    case 'rule': return kinds && rt(f.more ? 'f.rule' : 'f.rule-', { ...p, rule: ruleText(f.kinds ?? [], !!f.ask, (f.yes ?? []).map(y => ({ name: y.who, role: y.role }))) })
     case 'device': {
       const opens = f.opens?.map(x => { const [kind, port] = x.split(' '); return `${kindName(kind)} ${port}` }).join(', ') ?? ''
       return rt(!f.more ? 'f.device-' : f.was ? 'f.device=' : f.not_compared || f.proven ? 'f.device?' : 'f.device', p) + (f.more && f.address ? `. ${rt('f.address', { address: f.address, through: f.through ?? '', opens })}` : '')
@@ -75,8 +80,11 @@ export function Effects({ list, className }: { list: Effect[]; className?: strin
   )
 }
 
+const yesOf = (list: { name: string; role?: boolean }[]) => oneOf(list.map(y => y.role ? inside(roleOr(y)) : y.name))
+
 const Warned = ({ list }: { list: Warning[] }) => <>
-  {list.map((w, i) => <div key={i} className="mt-3"><Notice><p>{warningText(w.what, { ...w }) ?? rt('warn.unknown')}</p></Notice></div>)}
+  {list.map((w, i) => <div key={i} className="mt-3"><Notice><p>{w.what === 'already' && `${w.name}: ` /* it can be a change of a role, and the rule stands on some device */}
+    {warningText(w.what === 'already' && !w.group ? 'already-rule' : w.what, { name: w.name, others: w.others, left: w.left, who: w.who ?? '', group: w.group ?? '', kinds: kindsText(w.kinds ?? []) ?? '', yes: yesOf(w.yes ?? []), until: dateTime(w.until ?? 0) }) ?? rt('warn.unknown')}</p></Notice></div>)}
 </>
 
 /** Codes of what is new, for the second person: the first one could have looked away. */
@@ -162,7 +170,7 @@ export function FormDialog({ title, wide, ready = true, label, draft: d, left, p
       <Button variant="ghost" size="sm" onClick={onClose}>{t('common.cancel')}</Button>
       <Button size="sm" disabled={!ready || d.busy} onClick={onGo}>{label ?? rt('goOnStep')}</Button>
     </>}>
-      {children}
+      {wide === 'table' ? <div className="max-h-[calc(100vh-13rem)] overflow-y-auto -mr-2 pr-2">{children}</div> : children}
       {d.problem && <div className="mt-4"><ProblemText problem={d.problem} params={params} /></div>}
     </DashboardDialog>
   )

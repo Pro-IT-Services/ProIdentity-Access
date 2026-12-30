@@ -66,8 +66,14 @@ func looks(t *testing.T, a *client.App, session text.ID, password string, files 
 	c := scan.Copy{MainKey: a.List.MainKey, Random: text.Random(bytes.Repeat([]byte{7}, 32)), Scanner: a.List.Scanner}
 	var mu sync.Mutex
 	x := &scan.Carrier{Patience: 5 * time.Second, Secret: func(context.Context, string, uint32) string { return password },
-		Link: func(ctx context.Context, not []text.ID) (*link.Conn, text.ID, error) { return a.Scanner(ctx, session, not) }}
-	known := func(sum text.Hash, size uint64) (scan.Verdict, bool) { mu.Lock(); defer mu.Unlock(); return c.Known(sum, size) }
+		Link: func(ctx context.Context, not []text.ID) (*link.Conn, text.ID, error) {
+			return a.Scanner(ctx, session, not)
+		}}
+	known := func(sum text.Hash, size uint64) (scan.Verdict, bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		return c.Known(sum, size)
+	}
 	x.Begin(t.Context(), c.Random, func(b []byte) error {
 		s, err := scan.Unpack(b)
 		mu.Lock()
@@ -382,9 +388,10 @@ func TestScannerBesideInDocker(t *testing.T) {
 
 	// Taken out: it doesn't come back by itself, only when somebody clicks.
 	m.c.mu.Lock()
-	m.c.installing, m.c.scanners.Here.Keys = installing{}, nil
+	m.c.installing = installing{}
 	m.c.mu.Unlock()
 	m.c.scannerBeside()
+	m.c.scannerAgain()
 	time.Sleep(200 * time.Millisecond)
 	if _, err := os.Stat(file); err == nil {
 		t.Error("it got a second line by itself")

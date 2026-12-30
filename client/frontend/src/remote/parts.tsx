@@ -27,7 +27,7 @@ export function IconButton({ icon: Icon, label, onClick }: { icon: React.Element
 
 /** These say everything already, with the detail in it. */
 const UNTIL = ['phone-busy', 'phone-pause', 'phone-limit', 'not-again', 'code-pause']
-const SAID = ['key-firmware', 'ended', 'others-no', 'unmarked', 'shut-down', 'lost-server', 'lost-device', 'denied', 'no-answer', ...UNTIL]
+const SAID = ['key-firmware', 'ended', 'others-no', 'no-rules', 'roles-changed', 'nobody-left', 'same-computer', 'unmarked', 'shut-down', 'lost-server', 'lost-device', 'denied', 'no-answer', ...UNTIL]
 /** For the sentences that name a time: when the phone may be asked again. */
 const until = (detail: string): Record<string, string> => ({ until: Number(detail) ? new Date(Math.ceil(Number(detail) / 60) * 60_000).toLocaleTimeString(locale(), { hour: '2-digit', minute: '2-digit' }) : '…' })
 
@@ -119,6 +119,12 @@ export function Command({ text }: { text: string }) {
 /** What it means to go back to one admin, for whoever proposes it and for the colleague who agrees. */
 export const oneAdminThen = (people: Person[]) => rt('oneAdminThen', { who: people.filter(p => p.manages && signs(p)).map(p => p.username).join(', ') })
 
+/** Under an installer or a line without the domain, with the way to the permit. */
+export function LocalOnly() {
+  const permit = useContext(AskPermit)
+  return <p className="mt-4 text-xs">{rt('localOnly')}{permit && <> <button type="button" className="text-primary hover:underline cursor-pointer" onClick={permit.ask}>{rt('permitAsk')}</button></>}</p>
+}
+
 export function ProblemText({ problem, params }: { problem: Problem; params?: Record<string, string> }) {
   const permit = useContext(AskPermit), ask = permit?.ask
   const [before] = useState(permit?.got)
@@ -178,7 +184,7 @@ export function useWay(a: Access | null, every = true) {
   const ways: Other[] = [...(a?.keys.length ? ['key' as const] : []), ...(a?.phone && every ? ['phone' as const] : []), ...(a?.code && every ? ['code' as const] : [])]
   const way = ways.includes(wanted) ? wanted : ways[0]
   const set = (way: Other) => { setWanted(way); void choose(way) }
-  return { phone: way === 'phone', choice: ways.length > 1 && (
+  return { none: !way, phone: way === 'phone', choice: ways.length > 1 && (
     <div className="mt-4">
       <p className="text-xs font-medium text-foreground">{rt('approveWith')}</p>
       <div role="radiogroup" aria-label={rt('approveWith')} className={cn('mt-1.5 grid gap-1 p-1 rounded-md bg-secondary/60', ways.length > 2 ? 'grid-cols-[auto_1fr_1fr]' : 'grid-cols-2')}>
@@ -322,6 +328,11 @@ export function HowMany({ title, one, onChange, disabled }: { title: string; one
     </fieldset>
   )
 }
+
+/** Inside a sentence. Only the first letter: German nouns keep theirs. */
+export const inside = (text: string) => text[0].toLowerCase() + text.slice(1)
+/** Somebody whom a rule names: a person, or a role. */
+export const roleOr = (x: { name: string; role?: boolean }) => x.role ? rt('theRole', { name: x.name }) : x.name
 
 /** "anna or jana" */
 export const oneOf = (names: string[]) => names.length < 2 ? names.join('') : `${names.slice(0, -1).join(', ')} ${rt('or')} ${names.at(-1)}`

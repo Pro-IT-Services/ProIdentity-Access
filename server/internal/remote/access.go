@@ -160,17 +160,45 @@ func (r rights) after(number uint64) []papers.Step {
 
 func name(sum text.Hash) string { return fmt.Sprintf("%x", sum) }
 
+// today is what the tables say now about some people, by user ID. Nil: blocked or gone.
+type today map[string]*person
+
 // now is the newest list, as far as today's tables agree: whoever isn't in a role any more has
-// nothing from it. What the tables would give in addition doesn't count.
-func (c *Control) now(id string, p person) access.List {
-	l := *c.list
-	l.Roles = slices.Clone(l.Roles)
-	for i, r := range l.Roles {
-		if !slices.Contains(p.Roles, r.ID) {
-			l.Roles[i].People = slices.DeleteFunc(slices.Clone(r.People), func(o string) bool { return o == id })
+// nothing from it. What the tables would give in addition doesn't count. others are those who may have to say yes to a connection of this person.
+func (c *Control) now(id string, p person, others ...today) access.List {
+	l, all := *c.list, today{id: &p}
+	for _, t := range others {
+		for o, p := range t {
+			if o != id {
+				all[o] = p
+			}
 		}
 	}
+	l.Roles = slices.Clone(l.Roles)
+	for i, r := range l.Roles {
+		l.Roles[i].People = slices.DeleteFunc(slices.Clone(r.People), func(o string) bool {
+			p, known := all[o]
+			return known && (p == nil || !slices.Contains(p.Roles, r.ID))
+		})
+	}
+	l.People = slices.DeleteFunc(slices.Clone(l.People), func(p text.AccessPerson) bool { o, known := all[p.ID]; return known && o == nil })
 	return l
+}
+
+// lookUp asks today's tables for these people. The caller doesn't hold c.mu.
+func (c *Control) lookUp(ids []string) (today, error) {
+	t := today{}
+	for _, id := range ids {
+		p, err := c.people.account(id)
+		if errors.Is(err, errNotAllowed) {
+			t[id] = nil
+		} else if err != nil {
+			return nil, err
+		} else {
+			t[id] = &p
+		}
+	}
+	return t, nil
 }
 
 // place is a device as the signed list sees it, or t, which d only reaches.
@@ -198,19 +226,54 @@ type standing struct {
 
 func (c *Control) standing(id string, p person) (s standing) {
 	me, listed := c.list.Person(id)
-	s = standing{use: listed || p.Admin || time.Now().Unix() < c.access.Invited[id], admin: p.Admin,
-		manages: me.Manages && (len(me.Keys)+len(me.Computers) > 0 || c.list.Settings.Phones && len(me.Phones) > 0), recordings: me.Recordings}
 	l := c.now(id, p)
-	s.watch = slices.ContainsFunc(l.Groups, func(g text.AccessGroup) bool { return l.May(id, g.ID, text.SessionWatch) })
+	s = standing{admin: p.Admin, manages: confirms(l, id), recordings: me.Recordings}
+	s.use = p.Admin || time.Now().Unix() < c.access.Invited[id] || listed && uses(l, me)
+	s.watch = l.Somewhere(id, text.SessionWatch)
 	return s
 }
 
-// older names a device that has proven a newer list than this server's (takeProof): it was put back
+// uses says whether somebody in this list has anything to do with remote management: a right, a yes that he may give for others, or a key that he still has to register. The page,
+// its button and the port in the VPN (throughVPN) are only for them.
+func uses(l access.List, me text.AccessPerson) bool {
+	return !registered(l, me) || me.Manages || me.Recordings || l.Anywhere(me.ID) || l.Agrees(me.ID)
+}
+
+// registered says whether somebody has a security key, a computer or a phone that counts.
+func registered(l access.List, me text.AccessPerson) bool {
+	return len(me.Keys)+len(me.Computers) > 0 || l.Settings.Phones && len(me.Phones) > 0
+}
+
+// confirms says whether somebody may confirm changes by this list, and has something to do it with.
+func confirms(l access.List, id string) bool {
+	me, _ := l.Person(id)
+	return me.Manages && registered(l, me)
+}
+
+// sees is the one rule for which devices somebody hears of, by this list: his own, or all for whoever may confirm changes.
+func sees(l access.List, id string, at access.Place, system string, t *access.Target) bool {
+	return confirms(l, id) || l.Sees(id, at, system, t)
+}
+
+// shows gives which devices the app of somebody hears of: those on which he has a right that counts now. Whoever may confirm changes needs
+// all of them for that. For everybody else each call answers as if the device didn't exist. The caller holds c.mu.
+func (c *Control) shows(id string, p person) func(*device, *access.Target) bool {
+	l := c.now(id, p)
+	return func(d *device, t *access.Target) bool {
+		return d != nil && d.State == accepted && sees(l, id, place(d, t), d.System, t)
+	}
+}
+
+// older says that a device has proven a newer list than this server's (takeProof): it was put back
 // to an older state, or somebody hides steps from it. Then nobody sees anything until the newer ones
-// are back. Otherwise whoever was taken out since would see it again.
-func (c *Control) older() error {
+// are back. Otherwise whoever was taken out since would see it again. which: the log and root read the name of the device, too.
+func (c *Control) older(which bool) error {
 	if d := c.device(func(d *device) bool { return d.State == accepted && d.Proven > c.list.Number }); d != nil {
-		return &refusal{http.StatusConflict, papers.CodeOldList, fmt.Sprintf("%q knows a newer list of who may do what (%d, signed by %s) than this server (%d), so the server was put back to an older state. Open Remote management with the recovery file", d.Name, d.Proven, d.provenBy(), c.list.Number)}
+		name := "a device"
+		if which {
+			name = fmt.Sprintf("%q", d.Name)
+		}
+		return &refusal{http.StatusConflict, papers.CodeOldList, fmt.Sprintf("%s knows a newer list of who may do what (%d, signed by %s) than this server (%d), so the server was put back to an older state. Open Remote management with the recovery file", name, d.Proven, d.provenBy(), c.list.Number)}
 	}
 	return nil
 }
@@ -274,7 +337,17 @@ func (c *Control) takeStep(n papers.NewStep, by string, line store.Event, code f
 		return &refusal{http.StatusNotFound, papers.CodeOff, errOff.Error()}
 	}
 	// What waits may have grown meanwhile.
-	next.Invited = c.access.Invited
+	next.Invited = maps.Clone(c.access.Invited)
+	maps.DeleteFunc(next.Invited, func(id string, _ int64) bool { // it was for this key or phone, and shows nobody the page any longer
+		p, _ := l.Person(id)
+		before, _ := old.Person(id)
+		return !reflect.DeepEqual(p.Keys, before.Keys) || !reflect.DeepEqual(p.Computers, before.Computers) || !reflect.DeepEqual(p.Phones, before.Phones)
+	})
+	for _, p := range old.People { // whoever is taken out isn't invited any more either
+		if _, stays := l.Person(p.ID); !stays {
+			delete(next.Invited, p.ID)
+		}
+	}
 	next.Joins = slices.DeleteFunc(slices.Clone(c.access.Joins), func(j join) bool { // a line is for one device
 		return j.Used != nil && slices.ContainsFunc(l.Devices, func(h text.AccessDeviceHash) bool { return h.Keys == *j.Used })
 	})
@@ -311,7 +384,9 @@ func (c *Control) takeStep(n papers.NewStep, by string, line store.Event, code f
 		p, _ := l.Person(w.Person)
 		return slices.ContainsFunc(p.Phones, func(k text.AccessPhone) bool { return bytes.Equal(k.Key[:], w.Key) })
 	})
-	next.Asks = slices.DeleteFunc(slices.Clone(c.access.Asks), func(q papers.AskedLimited) bool { return c.given(l, q) })
+	next.Asks = slices.DeleteFunc(slices.Clone(c.access.Asks), func(q papers.AskedLimited) bool {
+		return c.given(l, q) || c.couldSee(*old, c.access, q) && !c.couldSee(l, next, q) // this step has taken the device away from him
+	})
 	if err := c.saveRights(next); err != nil {
 		return err
 	}
@@ -686,7 +761,7 @@ func (c *Control) checkDevices(old, l access.List, n papers.NewStep, next *right
 		if err != nil {
 			return err
 		}
-		if !slices.ContainsFunc(l.Groups, func(g text.AccessGroup) bool { return g.ID == d.Group }) {
+		if !slices.ContainsFunc(l.MachineGroups(), func(g text.AccessGroup) bool { return g.ID == d.Group }) {
 			return invalid("%q is in a group that isn't there any more. Move it first", d.Name)
 		}
 		if low := strings.ToLower(d.Name); names[low] {
@@ -728,6 +803,7 @@ func (c *Control) apply() error {
 			c.end(id, err.Error())
 		}
 	}
+	c.update()
 	return c.save()
 }
 
@@ -747,5 +823,7 @@ func (c *Control) remove(d *device) {
 			d.events.stop()
 		}
 		c.cut(d.ID)
+		d.vpn = ""
+		c.update()
 	})
 }

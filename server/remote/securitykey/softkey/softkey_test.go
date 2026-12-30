@@ -12,7 +12,7 @@ import (
 )
 
 // Only tests may contain the software key, and builds with the tag softkey, which no release may
-// have (remotecheck, K16). waytest and fakescanner have it too, so only tests may import those. Looks at this
+// have (remotecheck, K16). waytest, fakescanner and permittest have it too, so only tests may import those. Looks at this
 // module, and at server and client if they lie around it.
 func TestOnlyInTests(t *testing.T) {
 	files := 0
@@ -35,12 +35,12 @@ func TestOnlyInTests(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			if len(f.Comments) > 0 && strings.HasPrefix(f.Comments[0].List[0].Text, "//go:build softkey") || slices.Contains([]string{"waytest", "fakescanner"}, filepath.Base(filepath.Dir(path))) {
+			if len(f.Comments) > 0 && strings.HasPrefix(f.Comments[0].List[0].Text, "//go:build softkey") || slices.Contains([]string{"waytest", "fakescanner", "permittest"}, filepath.Base(filepath.Dir(path))) {
 				return nil
 			}
 			for _, i := range f.Imports {
 				switch i.Path.Value {
-				case `"proidentity/remote/securitykey/softkey"`, `"proidentity/remote/way/waytest"`, `"proidentity/remote/scan/fakescanner"`, `"proidentity/internal/remote/phones/standin"`:
+				case `"proidentity/remote/securitykey/softkey"`, `"proidentity/remote/way/waytest"`, `"proidentity/remote/scan/fakescanner"`, `"proidentity/remote/serverid/permittest"`, `"proidentity/internal/remote/phones/standin"`:
 					t.Errorf("%s contains the software key", path)
 				case `"proidentity/remote/agent/desk/fakedesk"`:
 					t.Errorf("%s contains the made-up screen, on which nobody is asked", path)

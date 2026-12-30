@@ -1,15 +1,15 @@
-// Package pushauth talks to ProIdentity Cloud: sign-in approvals
-// (/api/v1/sp/auth-requests) and company notifications
-// (/api/v1/sp/notifications), both with the organisation's API key.
+// Package pushauth talks to ProIdentity Cloud, for everything on this server: approvals of sign-ins and connections,
+// codes, company notifications, and (through internal/remote/phones) the signed approvals of remote management.
+//
+// There is one way for all of it (cloud.go): API v2 with a second encryption, and signed if the admin has set that
+// up. Only a key for which ProIdentity has never taken this goes the way of version 0.8.0, API v1 (account.go).
 package pushauth
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -17,40 +17,30 @@ import (
 	"time"
 )
 
-const baseURL = "https://verify.proidentity.cloud"
-
-// maxResponseBytes bounds what a reply may make this server hold.
-const maxResponseBytes = 1 << 20
-
+// Client asks ProIdentity with one API key, in one way that never changes.
 type Client struct {
-	apiKey     string
-	baseURL    string
-	httpClient *http.Client
-	enrolments *enrolTurns
+	cloud  *Cloud
+	apiKey string
+	signer Signer
+	plain  bool // API v1, without the second encryption
+	known  bool // ProIdentity has answered encrypted with this key before (Protection.Sealed)
+	asks   bool // it only tries which way works, so nobody has to be told (Changed)
 }
 
-func NewClient(apiKey string) *Client {
-	return NewClientWithBaseURL(apiKey, baseURL, nil)
+// Client is for one account as it counts now.
+func (c *Cloud) Client(a Account) *Client {
+	return &Client{cloud: c, apiKey: a.APIKey, signer: a.Signer, plain: !a.Sealed, known: a.Sealed}
 }
 
-func NewClientWithBaseURL(apiKey, url string, httpClient *http.Client) *Client {
-	if httpClient == nil {
-		httpClient = &http.Client{
-			Timeout: 10 * time.Second,
-			// The API doesn't redirect, and the key must not follow one elsewhere.
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-		}
-	}
-	if url == "" {
-		url = baseURL
-	}
-	return &Client{
-		apiKey:     apiKey,
-		baseURL:    url,
-		httpClient: httpClient,
-		enrolments: enrolTurnsAt(url),
-	}
+// Sealed never goes the old way, whatever is known about the key.
+func (c *Client) Sealed() *Client {
+	x := *c
+	x.plain = false
+	return &x
 }
+
+// Same says whether both ask with the same API key.
+func (c *Client) Same(o *Client) bool { return c != nil && o != nil && c.apiKey == o.apiKey }
 
 type AuthRequest struct {
 	RequestID string `json:"request_id"`
@@ -76,27 +66,26 @@ type APIError struct {
 	Status  int               `json:"-"`
 	// RetryAfter is how long to wait, when the service said so.
 	RetryAfter time.Duration `json:"-"`
+	// ServerTime comes with "sealed_clock".
+	ServerTime int64 `json:"server_time"`
+	// Sealed: it came encrypted, so it is from ProIdentity itself. Any other one can be forged on the way.
+	Sealed bool `json:"-"`
 }
 
+// Error goes into our log, so what ProIdentity says stands there in quotation marks and is cut.
 func (e *APIError) Error() string {
-	if e == nil {
-		return ""
-	}
-	if e.Code != "" && e.Message != "" {
-		return fmt.Sprintf("%s: %s", e.Code, e.Message)
-	}
-	if e.Message != "" {
-		return e.Message
-	}
-	if e.Code != "" {
-		return e.Code
-	}
-	return fmt.Sprintf("ProIdentity API error: status %d", e.Status)
+	return fmt.Sprintf("ProIdentity: %d %.200q: %.200q", e.Status, e.Code, e.Message)
 }
 
-// ErrNoAnswer means that nothing usable came back: ProIdentity can't be reached,
-// or didn't answer in time. Whether it got the request is not known.
-var ErrNoAnswer = errors.New("no answer from ProIdentity")
+func refusal(a answer) *APIError {
+	e := &APIError{}
+	_ = json.Unmarshal(a.body, e)
+	e.Status = a.status
+	if secs, err := strconv.Atoi(a.wait); err == nil && secs > 0 {
+		e.RetryAfter = min(time.Duration(secs)*time.Second, maxRetryAfter)
+	}
+	return e
+}
 
 // AsAPIError returns the refusal behind err, if it is one.
 func AsAPIError(err error) (*APIError, bool) {
@@ -127,49 +116,74 @@ func RateLimited(err error) (time.Duration, bool) {
 	return apiErr.RetryAfter, true
 }
 
-// do sends one call. Any 2xx is success and decodes into out; anything else is
-// an *APIError.
-func (c *Client) do(ctx context.Context, method, path string, payload, out any) (int, []byte, error) {
-	var body io.Reader
-	if payload != nil {
-		b, err := json.Marshal(payload)
-		if err != nil {
-			return 0, nil, err
+// Call sends one request. The path is the one behind /api/v1 or /api/v2. Any 2xx is success and is read into out;
+// anything else is an *APIError.
+func (c *Client) Call(ctx context.Context, method, path string, in, out any) error {
+	_, err := c.do(ctx, method, path, in, out)
+	return err
+}
+
+func (c *Client) do(ctx context.Context, method, path string, in, out any) (a answer, err error) {
+	var body []byte
+	if in != nil {
+		if body, err = json.Marshal(in); err != nil {
+			return a, err
 		}
-		body = bytes.NewReader(b)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, body)
-	if err != nil {
-		return 0, nil, err
-	}
-	req.Header.Set("X-API-Key", c.apiKey)
-	if payload != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return 0, nil, fmt.Errorf("%w: %w", ErrNoAnswer, err)
-	}
-	defer resp.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
-	if err != nil {
-		return resp.StatusCode, nil, fmt.Errorf("%w: %w", ErrNoAnswer, err)
-	}
-	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		apiErr := &APIError{}
-		_ = json.Unmarshal(data, apiErr)
-		apiErr.Status = resp.StatusCode
-		if secs, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil && secs > 0 {
-			apiErr.RetryAfter = time.Duration(secs) * time.Second
+	if c.plain {
+		a, err = c.cloud.plain(ctx, c.apiKey, method, path, body)
+	} else {
+		a, err = c.cloud.sealed(ctx, c.apiKey, c.signer, method, path, body)
+		if no, ok := AsAPIError(err); ok {
+			err = c.open(no)
 		}
-		return resp.StatusCode, data, apiErr
+	}
+	if err != nil {
+		return a, err
+	}
+	if a.status < 200 || a.status > 299 {
+		no := refusal(a)
+		no.Sealed = !c.plain
+		if otherWay(no) && !c.asks {
+			select {
+			case c.cloud.Changed <- struct{}{}:
+			default:
+			}
+		}
+		return a, no
 	}
 	if out != nil {
-		if err := json.Unmarshal(data, out); err != nil {
-			return resp.StatusCode, data, fmt.Errorf("unreadable reply: %w", err)
+		if err := json.Unmarshal(a.body, out); err != nil {
+			return a, fmt.Errorf("unreadable reply: %w", err)
 		}
 	}
-	return resp.StatusCode, data, nil
+	return a, nil
+}
+
+// open is what a refusal counts for that came without the second encryption, so anybody in between may have written it.
+// "Later" (429 and 5xx) counts, but not its words. Any other one counts only as long as ProIdentity has never answered
+// encrypted with this key: then its code may say that the key isn't on "Extra".
+func (c *Client) open(no *APIError) error {
+	switch {
+	case no.Status == http.StatusTooManyRequests || no.Status >= 500:
+		return &APIError{Status: no.Status, RetryAfter: no.RetryAfter}
+	case c.known || no.Code == "" && no.Status != http.StatusRequestEntityTooLarge: // ProIdentity names a code, a web filter doesn't
+		return fmt.Errorf("%w (HTTP %d %.60q)", ErrUnsealed, no.Status, no.Code)
+	case no.Status == http.StatusNotFound: // it says nothing about a person or a request
+		no.Status = http.StatusBadGateway
+	}
+	return no
+}
+
+// otherWay says whether ProIdentity may be refusing the way of a request, not what it asks for. Its documentation names
+// the code for a missing signature, but not the one for a signature that it doesn't know any more.
+func otherWay(e *APIError) bool {
+	return e.Status == http.StatusUnauthorized || e.Code == "api_v2_required" || e.Code == "sealed_required"
+}
+
+// asksProof says whether ProIdentity wants a signature.
+func asksProof(e *APIError) bool {
+	return e.Status == http.StatusUnauthorized && strings.HasPrefix(e.Code, "client_proof")
 }
 
 // CreateAuthRequest sends an approval request to the person's phone. It is
@@ -191,15 +205,13 @@ func (c *Client) CreateAuthRequest(ctx context.Context, email, displayName, titl
 		payload["display_name"] = displayName
 	}
 	var out AuthRequest
-	status, data, err := c.do(ctx, http.MethodPost, "/api/v1/sp/auth-requests", payload, &out)
+	a, err := c.do(ctx, http.MethodPost, "/sp/auth-requests", payload, &out)
 	if err != nil {
 		return nil, fmt.Errorf("push auth request: %w", err)
 	}
 	if out.RequestID == "" {
 		// 202 with a code instead of a request: the account was just created.
-		apiErr := &APIError{}
-		_ = json.Unmarshal(data, apiErr)
-		apiErr.Status = status
+		apiErr := refusal(a)
 		if apiErr.Code != "" || apiErr.Message != "" {
 			return nil, apiErr
 		}
@@ -217,48 +229,10 @@ func NeedsSetup(err error) bool {
 
 func (c *Client) PollStatus(ctx context.Context, requestID string) (*AuthStatus, error) {
 	var out AuthStatus
-	if _, _, err := c.do(ctx, http.MethodGet, "/api/v1/sp/auth-requests/"+url.PathEscape(requestID), nil, &out); err != nil {
+	if err := c.Call(ctx, http.MethodGet, "/sp/auth-requests/"+url.PathEscape(requestID), nil, &out); err != nil {
 		return nil, fmt.Errorf("poll push auth: %w", err)
 	}
 	return &out, nil
-}
-
-// Capability is what a key check found for one part of the API.
-type Capability struct {
-	OK      bool   `json:"ok"`
-	Message string `json:"message"`
-}
-
-// CheckKey reports whether the key works for approvals or notifications. The
-// API has no call for that, so it reads an ID that doesn't exist: "not found"
-// means the key was accepted for that route.
-func (c *Client) CheckKey(ctx context.Context, notifications bool) Capability {
-	path := "/api/v1/sp/auth-requests/00000000-0000-0000-0000-000000000000"
-	if notifications {
-		path = "/api/v1/sp/notifications/00000000-0000-0000-0000-000000000000"
-	}
-	status, _, err := c.do(ctx, http.MethodGet, path, nil, nil)
-	if apiErr, ok := AsAPIError(err); ok {
-		switch {
-		case apiErr.Status == http.StatusNotFound && (apiErr.Code == "not_found" || apiErr.Code == ""):
-			return Capability{OK: true, Message: "The key is accepted."}
-		case apiErr.Status == http.StatusUnauthorized:
-			return Capability{Message: "ProIdentity doesn't accept this API key."}
-		case apiErr.Code == "capability_missing":
-			return Capability{Message: "The key doesn't have this capability. Turn it on for the key in the ProIdentity panel."}
-		case apiErr.Code == "plan_feature_missing":
-			return Capability{Message: "The ProIdentity plan doesn't include this."}
-		case apiErr.Code == "api_v2_required":
-			return Capability{Message: "The key is restricted to a newer ProIdentity interface (API v2) than this server uses. In the ProIdentity panel, open the key's Protection and turn off \"Only API v2\", \"Extra, and nothing else\" and \"Signed requests\"."}
-		case apiErr.Code == "address_not_allowed":
-			return Capability{Message: "The key may not be used from this server's address. In the ProIdentity panel, open the key's Protection and clear \"Allowed addresses\", or add this server's public address there."}
-		}
-		return Capability{Message: fmt.Sprintf("ProIdentity answered %d: %s", apiErr.Status, apiErr.Error())}
-	}
-	if err != nil {
-		return Capability{Message: "ProIdentity can't be reached from this server."}
-	}
-	return Capability{OK: true, Message: fmt.Sprintf("The key is accepted (HTTP %d).", status)}
 }
 
 // IsMember reports whether email belongs to a member of the key's organisation.
@@ -305,7 +279,7 @@ func (c *Client) VerifyTOTP(ctx context.Context, email, code string) (bool, erro
 	var out struct {
 		Verified bool `json:"verified"`
 	}
-	if _, _, err := c.do(ctx, http.MethodPost, "/api/v1/sp/verify-totp",
+	if err := c.Call(ctx, http.MethodPost, "/sp/verify-totp",
 		map[string]string{"user_email": email, "code": code}, &out); err != nil {
 		return false, err
 	}
@@ -341,7 +315,7 @@ type NotificationResult struct {
 
 func (c *Client) SendNotification(ctx context.Context, n Notification) (*NotificationResult, error) {
 	var out NotificationResult
-	if _, _, err := c.do(ctx, http.MethodPost, "/api/v1/sp/notifications", n, &out); err != nil {
+	if err := c.Call(ctx, http.MethodPost, "/sp/notifications", n, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil

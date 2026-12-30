@@ -556,10 +556,10 @@ func TestWatch(t *testing.T) {
 	if len(mine) != 1 || !mine[0].Mine || mine[0].Username != "anna" || mine[0].Name != "SRV-WEB01" || !mine[0].Watch || hers[0].Mine || hers[0].Watch {
 		t.Fatalf("%+v %+v", mine, hers)
 	}
-	if _, err := jana.Watch(papers.NewID().String(), false); code(err) != codeGone {
+	if _, err := jana.Watch(papers.NewID().String(), false, ""); code(err) != codeGone {
 		t.Error("a session that the list doesn't have:", err)
 	}
-	if _, err := jana.Watch(hers[0].ID, false); code(err) != codeNoRight || jana.touches != 0 {
+	if _, err := jana.Watch(hers[0].ID, false, ""); code(err) != codeNoRight || jana.touches != 0 {
 		t.Error("watched without the right:", err)
 	}
 
@@ -576,7 +576,7 @@ func TestWatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	expect(t, jana.Next(id2), doEnd, codeNoRight)
-	w, err := jana.Watch(hers[0].ID, false)
+	w, err := jana.Watch(hers[0].ID, false, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -625,7 +625,7 @@ func TestWatch(t *testing.T) {
 	}
 
 	// The person who works closes it.
-	if w, err = jana.Watch(hers[0].ID, false); err != nil {
+	if w, err = jana.Watch(hers[0].ID, false, ""); err != nil {
 		t.Fatal(err)
 	}
 	expect(t, jana.after(w), doReady, "")
@@ -677,7 +677,7 @@ func TestOnlyWhatThePersonWants(t *testing.T) {
 		}
 	}
 	terminal := func() (string, error) { return a.Connect(a.idOf(d), Login{User: "root"}) }
-	watch := func() (string, error) { return a.Watch(running, false) }
+	watch := func() (string, error) { return a.Watch(running, false, "") }
 	for what, change := range map[string]func(*text.ApprovalConnection){
 		"another device":   func(v *text.ApprovalConnection) { v.Agent = text.Hash{1} },
 		"another name":     func(v *text.ApprovalConnection) { v.Device = "SRV-DB01" },

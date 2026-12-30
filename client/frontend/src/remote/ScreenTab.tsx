@@ -4,6 +4,7 @@ import { Button } from '../components/ui/Button'
 import { StatusDot } from '../components/ui/StatusDot'
 import { toast } from '../components/ui/Toast'
 import { cn } from '../lib/cn'
+import { t } from '../i18n'
 import { isMac } from '../lib/platform'
 import { WindowFullscreen, WindowUnfullscreen } from '../../wailsjs/runtime/runtime'
 import { problemOf, service, type Approve, type Other, type Room, type ScreenState } from './api'
@@ -19,7 +20,7 @@ import { rt, why } from './texts'
 
 /** The screen of a PC that somebody has asked for. Lives as long as its tab. control: not only seeing it.
  *  desktop: a Remote Desktop instead, a desktop of one's own. through: as with a page. */
-export interface ScreenOf { device: string; name: string; control: boolean; desktop?: boolean; through?: string; why?: string /* for a critical device */; code?: string /* nobody has compared it yet */ }
+export interface ScreenOf { device: string; name: string; control: boolean; desktop?: boolean; through?: string; why?: string /* for others who have to agree */; files?: boolean /* also those for which somebody has to agree */; code?: string /* nobody has compared it yet */ }
 
 type Phase = { at: 'connecting' | 'asking' | 'login' | 'logging-in' | 'open' } | { at: 'approve'; approve: Approve } | { at: 'end'; why: string; code: number; detail: string; other?: Other }
 
@@ -27,6 +28,7 @@ const STANDS_MS = 5_000
 const TOOK_MS = 30_000
 const RESIZE_MS = 300 // the window stands still for so long
 const HINT_MS = 6_000 // how to leave full screen
+const STILL_MS = 5_000 // then it says that Windows is still opening the desktop
 const BUTTONS = [1, 3, 2, 4, 5] // from the browser's numbers to those of the device
 /** The PC's own pointer is in the picture. This is only where ours is meanwhile. */
 const DOT = `url("data:image/svg+xml,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"><circle cx="4.5" cy="4.5" r="3" fill="#111" stroke="#fff" stroke-width="1.5"/></svg>')}") 4 4, crosshair`
@@ -107,7 +109,7 @@ export function ScreenTab({ tab, visible, shown, active, onLook, onChange }: {
     }
     let from = false
     try {
-      id = await (tab.desktop ? service.Desktop(tab.device, wantsPhone(), before()) : service.Screen(tab.device, tab.control, wantsPhone(), before(), tab.why ?? ''))
+      id = await (tab.desktop ? service.Desktop(tab.device, wantsPhone(), before(), tab.why ?? '', !!tab.files) : service.Screen(tab.device, tab.control, wantsPhone(), before(), tab.why ?? '', !!tab.files))
     } catch (e) {
       const p = problemOf(e)
       if (mine === run.current) over(p.code, 0, p.detail)
@@ -179,6 +181,15 @@ export function ScreenTab({ tab, visible, shown, active, onLook, onChange }: {
       session.current = ''
     }
   }, [connect])
+
+  // A slow server needs a while from the login to its first picture. Nobody may take that for hanging.
+  const [still, setStill] = useState(false)
+  const loggingIn = phase.at === 'logging-in'
+  useEffect(() => {
+    if (!loggingIn) return
+    const timer = setTimeout(() => setStill(true), STILL_MS)
+    return () => { clearTimeout(timer); setStill(false) }
+  }, [loggingIn])
 
   const running = phase.at === 'open', open = running && state?.now === 'open', control = open && tab.control
   useEffect(() => { onChange({ running, watched: watch.now.length > 0 }) }, [running, watch.now.length > 0])
@@ -366,8 +377,12 @@ export function ScreenTab({ tab, visible, shown, active, onLook, onChange }: {
               {phase.at === 'approve' ? <Approving approve={phase.approve} onCancel={() => void service.Close(session.current)} onAgain={() => void connect()} />
                 : phase.at === 'login' ? <DesktopLogin name={tab.name} user={user.current} onDone={logIn} onCancel={() => void service.Close(session.current)} /> : (
                 <div role="status" className="text-center">
-                  <p className="flex items-center justify-center gap-2 text-sm text-foreground"><Loader2 className="w-4 h-4 animate-spin text-muted-foreground" />{phase.at === 'asking' ? rt('waitsForPerson') : phase.at === 'logging-in' ? rt('loggingIn') : rt('connecting', { name: tab.name })}</p>
+                  <p className="flex items-center justify-center gap-2 text-sm text-foreground"><Loader2 className="w-4 h-4 animate-spin text-muted-foreground" />{phase.at === 'asking' ? rt('waitsForPerson') : loggingIn ? rt(still ? 'stillOpens' : 'loggingIn') : rt('connecting', { name: tab.name })}</p>
                   {phase.at === 'asking' && <p className="mt-1.5 text-xs text-muted-foreground">{rt(tab.desktop ? 'warnedFirstText' : 'waitsForPersonText')}</p>}
+                  {still && <>
+                    <p className="mt-1.5 text-xs text-muted-foreground">{rt('stillOpensText')}</p>
+                    <Button size="sm" variant="outline" className="mt-5" onClick={() => void service.Close(session.current)}>{t('common.cancel')}</Button>
+                  </>}
                   {phase.at === 'asking' && tab.code && <div className="mt-6 max-w-md text-xs text-muted-foreground"><p>{rt('askForCode')}</p><Code code={tab.code} /></div>}
                 </div>
               )}

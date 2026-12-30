@@ -76,6 +76,10 @@ the question on the phone. The line goes into the same file as above. Change the
   the last line of the example.
 - An `Environment=` line in the systemd unit doesn't work for these, because the file counts before it, also if its value is empty.
 
+**Remote management behind the proxy:** computers in the network of the server and in its VPN don't need the proxy. They ask at the server
+itself, at `7443/tcp` ([firewall](firewall.md)), and go through the proxy only if they don't reach it there. So they also work while the proxy or
+the domain doesn't. Signing in to app and panel always goes through the proxy.
+
 A proxy on another machine reaches the server only if it listens there: `server.host: "0.0.0.0"` in `config.yaml`, with Docker
 `PROIDENTITY_HTTP_BIND` with the address of this machine. Then let only the proxy reach port 8080 in your firewall, because this port
 has no encryption.

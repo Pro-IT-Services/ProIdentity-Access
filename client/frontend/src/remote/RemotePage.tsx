@@ -10,7 +10,7 @@ import { formatHandshake } from '../lib/format'
 import { openWiki } from '../lib/wiki'
 import { AcceptDevice, ChangeDevice, NewLine } from './AddDevice'
 import { ArrivedList } from './Arrived'
-import { lonely, problemOf, service, type Access, type Device, type Devices as List, type Problem, type Scanner, type State, type WaitingDevice } from './api'
+import { lonely, needsOf, problemOf, service, stops, type Access, type Device, type Devices as List, type Problem, type Scanner, type State, type WaitingDevice } from './api'
 import { Asked, type KeyAsks } from './CodeNow'
 import { FileHere, FirstComputer, JoinComputer } from './Codes'
 import { InstallPage } from './Install'
@@ -28,9 +28,10 @@ import { LookDialog, TargetDialog } from './Target'
 import { ClipboardGetText } from '../../wailsjs/runtime/runtime'
 import { TerminalTab, type TerminalOf, usedUsers } from './TerminalTab'
 import { rt, scanWhy } from './texts'
-import { AskAccess, newsOf, waitingFor, WaitingPage, WhyField } from './Waiting'
+import { AskAccess, asksOthers, ForOthers, newsOf, saidIt, waitingFor, WaitingPage, WhyDialog, type Said } from './Waiting'
 import { WatchTab, type WatchOf } from './WatchTab'
 import { WebTab, type WebOf } from './WebTab'
+import { WhoMay } from './Who'
 import './remote.css'
 
 const LIGHT_KEY = 'proidentity:remoteLight'
@@ -41,9 +42,12 @@ type Page = 'devices' | 'waiting' | 'running' | 'recordings' | 'keys' | 'rights'
 /** So often the app asks while nobody looks at this page: a colleague may wait for a yes. */
 const HIDDEN_EVERY_MS = 60_000
 
+/** busy: something is open in which somebody works, or it has ended and can still be read. registered: this person has something that counts. */
+export interface Holds { busy: boolean; registered: boolean }
+
 /** The whole of remote management in the app. release.ps1 looks for the mark in data-page. */
-export function RemotePage({ state, askAgain, visible, onNews, onClose }: {
-  state: State; askAgain: () => Promise<void>; visible: boolean; onNews: (n: number) => void; onClose: () => void
+export function RemotePage({ state, askAgain, visible, onNews, onHolds, onClose }: {
+  state: State; askAgain: () => Promise<void>; visible: boolean; onNews: (n: number) => void; onHolds: (holds: Holds) => void; onClose: () => void
 }) {
   const [light, setLight] = useState(() => { try { return localStorage.getItem(LIGHT_KEY) === '1' } catch { return false } })
   const [tabs, setTabs] = useState<Tab[]>([])
@@ -71,21 +75,27 @@ export function RemotePage({ state, askAgain, visible, onNews, onClose }: {
       setAccess(now)
       setProblem(null)
       if (first.current && !now.registered) setShown('keys') // nothing else works before that
+      else if (first.current && !now.manage && newsOf(now).connections.length) setShown('waiting') // perhaps all that this person has here, and it doesn't wait for long
       first.current = false
     } catch (e) {
       const p = problemOf(e)
+      if (stops.includes(p.code)) await askAgain() // shows another page then, or none
       setProblem(p)
-      if (stops.includes(p.code)) askAgain() // shows another page then
     }
   }, [askAgain])
   usePolling(state.show === 'ready', load, visible ? undefined : HIDDEN_EVERY_MS)
   useEffect(() => { if (access?.manage && !state.permit) void askAgain() }, [access?.manage]) // now this person may put a permit there
   const waits = waitingFor(access), news = newsOf(access)
   useEffect(() => { onNews(waits) }, [waits])
-  const hasWaiting = !!access?.manage || news.changes.length + news.limited.length + news.alerts.length > 0
+  const hasWaiting = !!access?.manage || !!access?.agrees || news.changes.length + news.connections.length + news.limited.length + news.alerts.length > 0
   useEffect(() => { // a right may go while its page is open
     if (access && (shown === 'recordings' && !access.recordings || (shown === 'rights' || shown === 'install') && !access.manage || shown === 'waiting' && !hasWaiting)) setShown('devices')
   }, [access, shown])
+
+  // The last right has ended (state.none): only what is open stays, without any list, and with the last of it the page closes.
+  const busy = tabs.some(works), registered = access?.registered ?? true
+  useEffect(() => { onHolds({ busy, registered }); if (state.none && !busy) void askAgain() }, [busy, registered])
+  useEffect(() => { if (state.none && busy && typeof shown !== 'number') setShown(tabs.filter(works).at(-1)!.key) }, [state.none, busy, shown])
 
   // A file or a link that somebody lets go beside a place for it: the browser would open it instead of the app.
   useEffect(() => {
@@ -116,7 +126,7 @@ export function RemotePage({ state, askAgain, visible, onNews, onClose }: {
   // A terminal takes something with it that runs, and for a screen somebody has to be asked again.
   const askToClose = (tab: Tab) => works(tab) && now[tab.key]?.running ? setClosing(tab) : close(tab)
   const pages: [Page, React.ElementType, string, number?][] = []
-  if (state.show === 'ready') {
+  if (state.show === 'ready' && !state.none) {
     pages.push(['devices', Server, rt('devices')])
     if (hasWaiting) pages.push(['waiting', Bell, rt('waitingPage'), waits])
     if (state.running) pages.push(['running', Activity, rt('runningPage')])
@@ -154,7 +164,8 @@ export function RemotePage({ state, askAgain, visible, onNews, onClose }: {
       </div>
 
       <div className={cn('flex-1 min-h-0 overflow-y-auto', typeof shown === 'number' && 'hidden')}>
-        {state.show === 'compare' ? <CompareServer state={state} onCompared={() => void askAgain()} />
+        {state.none ? null
+          : state.show === 'compare' ? <CompareServer state={state} onCompared={() => void askAgain()} />
           : state.show === 'changed' ? <ServerChanged />
           : state.show === 'setup' || state.show === 'confirm' ? <SetupPage state={state} visible={visible} askAgain={askAgain} />
           : <>
@@ -206,9 +217,6 @@ export function RemotePage({ state, askAgain, visible, onNews, onClose }: {
 
 /** A tab in which somebody works, and doesn't only look at something. */
 const works = (tab: Tab) => 'terminal' in tab || 'screen' in tab || 'web' in tab
-
-/** With these the whole page says something else: State knows what. */
-const stops = ['off', 'other-key', 'not-compared']
 
 function TabButton({ active, title, onClick, onClose, closeLabel, children }: {
   active: boolean; title?: string; onClick: () => void; onClose?: () => void; closeLabel?: string; children: React.ReactNode
@@ -270,11 +278,9 @@ function ServerChanged() {
 
 /** What somebody can open there. */
 type Opens = 'terminal' | 'screen' | 'desktop' | 'web' | 'vnc'
-/** This person can do something with it, or it stands in no signed list and everybody has to see that. */
-const usable = (d: Device) => !d.ok || d.terminal || d.screen || d.see || d.watch || !!d.page || !!d.desktop || !!d.vnc
 
 function Devices({ active, access, own, askAgain, onOpen, onScreen, onWeb, onKeys, onRights, onAsked, look, onLooked, login, onLogin }: {
-  active: boolean; access: Access | null; own: boolean; askAgain: () => void; onOpen: (tab: TerminalOf) => void; onScreen: (tab: ScreenOf) => void; onWeb: (tab: WebOf) => void; onKeys: () => void; onRights: () => void; onAsked: () => Promise<void>; look: string; onLooked: () => void; login: TerminalOf | null; onLogin: () => void
+  active: boolean; access: Access | null; own: boolean; askAgain: () => Promise<void>; onOpen: (tab: TerminalOf) => void; onScreen: (tab: ScreenOf) => void; onWeb: (tab: WebOf) => void; onKeys: () => void; onRights: () => void; onAsked: () => Promise<void>; look: string; onLooked: () => void; login: TerminalOf | null; onLogin: () => void
 }) {
   const [list, setList] = useState<List | null>(null)
   const [scanners, setScanners] = useState<Scanner[]>([]) // how they are, for whoever manages access
@@ -282,7 +288,7 @@ function Devices({ active, access, own, askAgain, onOpen, onScreen, onWeb, onKey
   asksThem.current = !!access?.manage
   const [problem, setProblem] = useState<Problem | null>(null)
   const [search, setSearch] = useState('')
-  const [dialog, setDialog] = useState<{ open: Device; user?: string } | { why: Device; what: Opens } | { ask: Device } | { look: Device } | { change: Device; from: List } | { accept: WaitingDevice; from: List } | { through: Device; from: List } | { line: List } | 'own' | null>(null)
+  const [dialog, setDialog] = useState<{ open: Device; user?: string } | { why: Device; what: Opens } | { who: string } | { ask: Device; from: List } | { look: Device } | { change: Device; from: List } | { accept: WaitingDevice; from: List } | { through: Device; from: List } | { line: List } | 'own' | null>(null)
 
   const load = useCallback(async () => {
     try {
@@ -292,8 +298,8 @@ function Devices({ active, access, own, askAgain, onOpen, onScreen, onWeb, onKey
       if (asksThem.current && now.devices.some(d => d.scanner)) setScanners(await service.Scanners().catch(() => []))
     } catch (e) {
       const p = problemOf(e)
+      if (stops.includes(p.code)) await askAgain()
       setProblem(p)
-      if (stops.includes(p.code)) askAgain()
     }
   }, [askAgain])
   usePolling(active, load)
@@ -305,24 +311,25 @@ function Devices({ active, access, own, askAgain, onOpen, onScreen, onWeb, onKey
   }, [list, search])
   const manage = !!access?.manage, waiting = list?.waiting ?? [], alone = manage && (!access || lonely(access))
   const arrived = list?.arrived ?? []
-  const mayUse = manage ? found : found.filter(usable), others = manage ? [] : found.filter(d => !usable(d) && !d.scanner) // nobody opens a scanner
   const asked = newsOf(access).limited.filter(w => w.mine)
   const come = newsOf(access).changes.flatMap(c => c.facts.filter(f => f.what === 'device' && f.more && !f.was)).map(f => f.name).join(', ')
-  const go = (d: Device, what: Opens, why = '') => {
-    if (d.critical && !why) setDialog({ why: d, what })
+  const go = (d: Device, what: Opens, said?: Said) => {
+    const { why = '', files } = said ?? {}
+    if (!said && asksOthers(needsThere(d, what))) setDialog({ why: d, what })
     else {
       setDialog(null)
-      if (what === 'screen') onScreen({ device: d.id, name: d.name, control: d.screen && !d.code, code: d.code, why })
-      else if (what === 'desktop') onScreen({ device: d.id, name: d.name, control: true, desktop: true, through: d.target?.through })
+      if (what === 'screen') onScreen({ device: d.id, name: d.name, control: d.screen && !d.code, code: d.code, why, files })
+      else if (what === 'desktop') onScreen({ device: d.id, name: d.name, control: true, desktop: true, through: d.target?.through, why, files })
       else onWeb({ device: d.id, name: d.name, through: d.target?.through ?? '', vnc: what === 'vnc', why })
     }
   }
   const rows = (devices: Device[]) => (
     <ul className={cn('grid grid-cols-[auto_minmax(0,3fr)_minmax(0,2fr)_auto] gap-x-4 rounded-lg border border-border bg-card/60 divide-y divide-border', problem && 'opacity-50')}>
-      {devices.map(d => <Row key={d.id} device={d} scanner={scanners.find(s => s.id === d.id)} manage={manage && !!list} people={access?.confirm ?? 0} asked={asked.some(w => w.device === d.id)} nobodyOutside={list?.nobody_outside} onGo={what => what === 'terminal' ? setDialog({ open: d }) : go(d, what)} onAsk={() => setDialog({ ask: d })} onLook={() => setDialog({ look: d })}
+      {devices.map(d => <Row key={d.id} device={d} scanner={scanners.find(s => s.id === d.id)} manage={manage && !!list} people={access?.confirm ?? 0} asked={asked.some(w => w.device === d.id)} nobodyOutside={list?.nobody_outside} onGo={what => what === 'terminal' ? setDialog({ open: d }) : go(d, what)} alone={alone} onAsk={() => setDialog({ ask: d, from: list! })} onLook={() => setDialog({ look: d })}
         onReach={() => setDialog({ through: d, from: list! })} onChange={() => setDialog({ change: d, from: list! })} />)}
     </ul>
   )
+  const whose = dialog && dialog !== 'own' && 'who' in dialog ? list?.devices.find(d => d.id === dialog.who) : undefined
   // Somebody runs the line while it is still shown: then the next question comes by itself.
   const before = useRef<string[]>([])
   const addNew = () => { before.current = waiting.map(w => w.code); if (list) setDialog({ line: list }) }
@@ -341,7 +348,7 @@ function Devices({ active, access, own, askAgain, onOpen, onScreen, onWeb, onKey
 
   return (
     <div className="max-w-4xl mx-auto px-6 py-5">
-      {problem && <div className="mb-4"><ProblemText problem={problem} /><p className="mt-1.5 text-xs text-muted-foreground">{[list && rt('refreshFailed'), ['server', 'relay'].includes(problem.code) && rt('keepsTrying')].filter(Boolean).join(' ')}</p></div>}
+      {problem && <div className="mb-4"><ProblemText problem={problem} /><p className="mt-1.5 text-xs text-muted-foreground">{[list && rt('refreshFailed'), ['server', 'relay', 'relay-blocked'].includes(problem.code) && rt('keepsTrying')].filter(Boolean).join(' ')}</p></div>}
       {!list ? (
         !problem && <p role="status" className="py-12 text-center text-sm text-muted-foreground">{rt('loading')}</p>
       ) : <>
@@ -373,31 +380,23 @@ function Devices({ active, access, own, askAgain, onOpen, onScreen, onWeb, onKey
         {!list.devices.length && manage && !alone && access?.registered && !waiting.length && !arrived.length && !come ? <FirstComputer access={access} onOther={addNew} />
         : !list.devices.length ? waiting.length + arrived.length > 0 ? null : (
           <div className="max-w-md mx-auto py-12 text-center text-sm text-muted-foreground">
-            <p>{access && !access.registered ? rt('emptyNoKey') : alone ? rt('secondShort') : manage ? rt('emptyManage') : rt('empty')}</p>
+            <p>{access && !access.registered ? rt('emptyNoKey') : alone ? rt('secondShort') : manage ? rt('emptyManage') : rt(access?.agrees ? 'emptyAgrees' : 'empty')}</p>
             {access && !access.registered ? <Button size="sm" className="mt-4" onClick={onKeys}>{rt('keysPage')}</Button> : alone && <Button size="sm" className="mt-4" onClick={onRights}>{rt('secondGo')}</Button>}
           </div>
-        ) : found.length ? <>
-          {mayUse.length > 0 && rows(mayUse)}
-          {others.length > 0 && (
-            <section aria-label={rt('otherDevices')} className={cn(mayUse.length > 0 && 'mt-8')}>
-              <h2 className="text-sm font-semibold">{rt('otherDevices')}</h2>
-              <p className="mt-0.5 mb-2 text-xs text-muted-foreground">{rt('otherDevicesText')}</p>
-              {rows(others)}
-            </section>
-          )}
-        </> : (
+        ) : found.length ? rows(found) : (
           <p className="py-8 text-center text-sm text-muted-foreground">{rt('noMatch', { text: search.trim() })}</p>
         )}
       </>}
       {dialog === 'own' ? <OwnDialog onClose={() => { setDialog(null); askAgain() }} />
         : dialog && 'line' in dialog ? <NewLine from={dialog.line} onClose={done} onDone={done} />
         : dialog && 'through' in dialog ? <TargetDialog from={dialog.from} through={dialog.through.id} onClose={done} onDone={done} />
-        : dialog && 'change' in dialog && dialog.change.target ? <TargetDialog key={dialog.change.id} from={dialog.from} access={access} device={dialog.change} onClose={done} onDone={done} />
+        : dialog && 'change' in dialog && dialog.change.target ? <TargetDialog key={dialog.change.id} from={dialog.from} access={access} device={dialog.change} onWho={() => setDialog({ who: dialog.change.id })} onClose={done} onDone={done} />
+        : dialog && 'who' in dialog ? whose && list && access && <WhoMay key={whose.id} device={whose} from={list} access={access} onClose={() => setDialog(null)} onDone={() => { void load(); void onAsked() }} />
         : dialog && 'look' in dialog ? <LookDialog device={dialog.look} onClose={done} />
-        : dialog && 'ask' in dialog ? <AskAccess device={dialog.ask} onClose={() => { setDialog(null); void onAsked() }} />
-        : dialog && 'why' in dialog ? <WhyDialog device={dialog.why} onClose={() => setDialog(null)} onGo={why => go(dialog.why, dialog.what, why)} />
+        : dialog && 'ask' in dialog ? <AskAccess device={dialog.ask} give={manage ? { list: dialog.from.list, people: access?.people ?? [], one: !!access?.one_admin } : undefined} onClose={() => { setDialog(null); void onAsked() }} onDone={done} />
+        : dialog && 'why' in dialog ? <WhyDialog title={rt('whyTitle', { name: dialog.why.name })} needs={needsThere(dialog.why, dialog.what)} onClose={() => setDialog(null)} onGo={said => go(dialog.why, dialog.what, said)} />
         : dialog && 'accept' in dialog ? <AcceptDevice device={dialog.accept} from={dialog.from} onClose={done} onDone={done} />
-        : dialog && 'change' in dialog ? <ChangeDevice device={dialog.change} from={dialog.from} access={access} onClose={done} onDone={done} />
+        : dialog && 'change' in dialog ? <ChangeDevice device={dialog.change} from={dialog.from} access={access} onWho={() => setDialog({ who: dialog.change.id })} onClose={done} onDone={done} />
         : dialog && <OpenDialog device={dialog.open} before={dialog.user} access={access} onClose={() => setDialog(null)} onOpen={tab => { setDialog(null); onOpen(tab) }} />}
     </div>
   )
@@ -439,11 +438,12 @@ function ScannerLine({ of: s }: { of?: Scanner }) {
   </>
 }
 
-function Row({ device: d, scanner, manage, people, asked, nobodyOutside, onGo, onAsk, onLook, onReach, onChange }: { device: Device; scanner?: Scanner; manage: boolean; people: number /* who may confirm changes */; asked: boolean; nobodyOutside?: boolean; onGo: (what: Opens) => void; onAsk: () => void; onLook: () => void; onReach: () => void; onChange: () => void }) {
+function Row({ device: d, scanner, manage, alone, people, asked, nobodyOutside, onGo, onAsk, onLook, onReach, onChange }: { device: Device; scanner?: Scanner; manage: boolean; alone: boolean /* the second person isn't there yet, so nobody can give anything */; people: number /* who may confirm changes */; asked: boolean; nobodyOutside?: boolean; onGo: (what: Opens) => void; onAsk: () => void; onLook: () => void; onReach: () => void; onChange: () => void }) {
   const Icon = !d.ok ? ShieldAlert : d.scanner ? ScanLine : d.target && !d.target.rdp && !d.target.vnc ? Router : d.target || d.windows || d.mac ? Monitor : Server, look = d.screen && !d.code ? rt('screen') : rt('seeScreen')
   const more = d.target ? `${where(d.target.address, d.target.at)} · ${rt('through', { name: d.target.through })}` : `${d.computer} · ${d.system}`, unseen = d.target && !d.target.found
   // What this person can't open here, apart from only seeing what others control, and copying.
   const lacks = (d.ask ?? []).filter(k => !k.startsWith('copy-') && !(k === 'screen-view' && !d.ask!.includes('screen'))), nothing = !d.terminal && !d.see && !d.page && !d.desktop && !d.vnc
+  const gives = manage && !alone && !!d.kinds?.length // to others, or for himself: one window for both
   return (
     <li className="col-span-full grid grid-cols-subgrid items-center px-4 py-3">
       <span className={cn('w-8 h-8 rounded-lg flex items-center justify-center border',
@@ -460,25 +460,27 @@ function Row({ device: d, scanner, manage, people, asked, nobodyOutside, onGo, o
           <p className="flex items-center gap-1.5 min-w-0">
             <StatusDot status={d.connected ? 'connected' : 'disconnected'} className="shrink-0" />
             <span className={d.connected ? 'text-success font-medium' : 'text-muted-foreground truncate'}>
-              {d.connected ? <>{rt('connected')}{d.outside && <span className="font-normal text-muted-foreground"> · {rt('deviceOutside')}</span>}</> : <>{rt('notConnected')}{d.last_seen > 0 && <> · {rt('lastSeen', { when: formatHandshake(d.last_seen) })}</>}</>}
+              {d.connected ? <>{rt('connected')}{(d.outside || d.way) && <span className="font-normal text-muted-foreground"> · {rt(d.outside ? 'deviceOutside' : d.way === 'local' ? 'deviceLocal' : 'deviceVPN')}</span>}</> : <>{rt('notConnected')}{d.last_seen > 0 && <> · {rt('lastSeen', { when: formatHandshake(d.last_seen) })}</>}</>}
             </span>
           </p>
         )}
         {!!d.until && <p className="mt-0.5 text-[11px] text-muted-foreground">{rt('accessUntil', { when: dateTime(d.until) })}</p>}
         {manage && !!d.critical && people <= d.critical && <p className="mt-0.5 text-[11px] text-warning">{rt('criticalTooFew', { n: d.critical + 1, k: people })}</p>}
         {d.gone && <p className="mt-0.5 text-[11px] text-warning">{rt('agentGone')}</p>}
+        {d.rules_wait && <p className="mt-0.5 text-[11px] text-warning">{rt('rulesWait', { name: d.target?.through ?? d.name })}</p>}
         {d.blocked && !d.gone && <p className="mt-0.5 text-[11px] text-warning">{rt('blocked', { name: d.name })}{nobodyOutside && ` ${rt('blockedRouter')}`}</p>}
         {d.scanner && <ScannerLine of={scanner} />}
         {!!d.code && !d.gone && <p className="mt-0.5 text-[11px] text-warning">{rt('notCompared')}</p>}
         {asked && <p className="mt-0.5 text-[11px] text-primary">{rt('askedWaits')}</p>}
       </div>
       <div className="flex items-center gap-1 justify-end">
-        {!asked && lacks.length > 0 && !nothing && <IconButton icon={Hourglass} label={`${rt('askAccess')}: ${d.name}`} onClick={onAsk} />}
+        {gives ? <IconButton icon={Hourglass} label={`${rt('giveAccess')}: ${d.name}`} onClick={onAsk} />
+          : !asked && lacks.length > 0 && !nothing && <IconButton icon={Hourglass} label={`${rt('askAccess')}: ${d.name}`} onClick={onAsk} />}
         {manage && d.ok && !d.target && !d.scanner && d.connected && <IconButton icon={Waypoints} label={`${rt('reachOthers')}: ${d.name}`} onClick={onReach} />}
         {manage && d.ok && <IconButton icon={Pencil} label={`${rt('change')}: ${d.name}`} onClick={onChange} />}
         {unseen && (d.target?.mine ? <Button size="sm" disabled={!d.connected} onClick={onLook} aria-label={`${rt('lookThere')}: ${d.name}`}>{rt('lookThere')}</Button>
           : manage && <Button variant="outline" size="sm" disabled={!d.connected} onClick={onChange} aria-label={`${rt('lookAgain')}: ${d.name}`}>{rt('lookAgain')}</Button>)}
-        {nothing && !asked && lacks.length > 0 && <Button variant="outline" size="sm" onClick={onAsk} aria-label={`${rt('askAccess')}: ${d.name}`}><Hourglass className="w-3.5 h-3.5" />{rt('askAccess')}</Button>}
+        {!gives && nothing && !asked && lacks.length > 0 && <Button variant="outline" size="sm" onClick={onAsk} aria-label={`${rt('askAccess')}: ${d.name}`}><Hourglass className="w-3.5 h-3.5" />{rt('askAccess')}</Button>}
         {d.page && <Button variant="outline" size="sm" disabled={!d.connected} onClick={() => onGo('web')} aria-label={`${rt('web')}: ${d.name}`}>
           <Globe className="w-3.5 h-3.5" />{rt('web')}
         </Button>}
@@ -502,37 +504,26 @@ function Row({ device: d, scanner, manage, people, asked, nobodyOutside, onGo, o
 /** What a critical device means for whoever connects now. */
 const whyThen = (d: Device) => d.alone ? rt('whyAlone') : d.critical === 1 ? rt('whyThen1') : rt('whyThen', { n: d.critical ?? 0 })
 
-/** Before anything else than a terminal is opened on a critical device: the line for the others. */
-function WhyDialog({ device: d, onClose, onGo }: { device: Device; onClose: () => void; onGo: (why: string) => void }) {
-  const [text, setText] = useState('')
-  const ready = text.trim().length >= 3
-  return (
-    <DashboardDialog open title={rt('whyTitle', { name: d.name })} onClose={onClose} footer={<>
-      <Button variant="ghost" size="sm" onClick={onClose}>{t('common.cancel')}</Button>
-      <Button size="sm" disabled={!ready} onClick={() => onGo(text.trim())}>{t('common.connect')}</Button>
-    </>}>
-      <form onSubmit={e => { e.preventDefault(); if (ready) onGo(text.trim()) }}><p>{whyThen(d)}</p><WhyField focus value={text} onChange={setText} /></form>
-    </DashboardDialog>
-  )
-}
+/** Whom this connection needs beside the person who opens it. */
+const needsThere = (d: Device, what: Opens) => ({ ...needsOf(d, what === 'screen' && (!d.screen || d.code) ? 'screen-view' : what), critical: d.critical ? whyThen(d) : undefined })
 
 /** Before a terminal: who logs in and how. The security key or the phone is asked after it, for exactly this. */
 function OpenDialog({ device, before = '', access, onClose, onOpen }: { device: Device; before?: string /* a user name that was refused */; access: Access | null; onClose: () => void; onOpen: (tab: TerminalOf) => void }) {
   const [problem, setProblem] = useState<Problem | null>(null)
-  const { target } = device, way = useWay(access, !device.critical)
-  const [line, setLine] = useState('')
+  const { target } = device, way = useWay(access, !device.critical), needs = needsThere(device, 'terminal')
+  const [said, setSaid] = useState<Said>({ why: '', files: false })
   const [user, setUser] = useState(before)
   const [asked, setAsked] = useState('') // whether this name isn't the password
   const [withKey, setWithKey] = useState(false)
   const [keyFile, setKeyFile] = useState('')
   const failed = (e: unknown) => setProblem(problemOf(e))
 
-  const ready = user.trim() !== '' && (!withKey || keyFile !== '') && (!device.critical || line.trim().length >= 3)
+  const ready = user.trim() !== '' && (!withKey || keyFile !== '') && saidIt(needs, said)
   const connect = async () => {
     if (!ready) return
     const name = user.trim()
     if (asked !== name && !usedUsers.has(name) && (await ClipboardGetText().catch(() => '')).trim() === name) { setAsked(name); return }
-    onOpen({ device: device.id, name: device.name, user: user.trim(), keyFile: withKey ? keyFile : '', through: target?.through, mac: device.mac, why: line.trim() })
+    onOpen({ device: device.id, name: device.name, user: user.trim(), keyFile: withKey ? keyFile : '', through: target?.through, mac: device.mac, why: said.why.trim(), files: said.files })
   }
   const doubt = asked !== '' && asked === user.trim()
   return (
@@ -560,7 +551,7 @@ function OpenDialog({ device, before = '', access, onClose, onOpen }: { device: 
         ) : <p className="mt-3 text-xs">{rt('passwordLater')}</p>}
         <p className="mt-3 text-xs">{!target ? rt('notStored') : !withKey && rt('seesPassword', { through: target.through })}</p>
         {way.choice}
-        {!!device.critical && <div className="mt-4 pt-1 border-t border-border"><WhyField value={line} onChange={setLine} /><p className="mt-1.5 text-xs">{whyThen(device)}</p></div>}
+        {asksOthers(needs) && <div className="mt-4 pt-1 border-t border-border"><ForOthers needs={needs} value={said} onChange={setSaid} /></div>}
         {problem && <div className="mt-3"><ProblemText problem={problem} /></div>}
         <button type="submit" className="hidden" />
       </form>

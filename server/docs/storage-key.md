@@ -38,6 +38,7 @@ For the release that brings the storage key, for administrators:
 | `openvpn_profiles.config_encrypted` | Assigned OpenVPN profiles | Connects with the keys and passwords in them |
 | `wireguard_profiles.config_encrypted` | Assigned WireGuard profiles | Connects with their private keys |
 | `settings`: `push_auth_api_key` | API key of ProIdentity | Asks for approvals and sends alerts in your name |
+| `settings`: `push_auth_protection` | Key that signs the requests to ProIdentity, from 0.8.1 on, and how the API key is used | Together with the API key: the same |
 | `settings`: `openvpn_profile_key` | Key with which assigned profiles were encrypted before the storage key | Opens those from old backups |
 
 Assigned profiles keep that older encryption inside the new one, so that going back to an older version works. The key of the profiles that a person stored was in
@@ -201,7 +202,7 @@ systemd unit or the shell names. A damaged file at one of these places also stop
 - Everyone is signed out, and each device registers again by itself at the next sign-in.
 - Profiles that people stored themselves are deleted. They import them again. Only those that an older version stored with a key of its own, while it ran without `decrypt`, can still be opened and stay.
 - Assigned OpenVPN and WireGuard profiles stay in the list. Upload their files again.
-- Enter the ProIdentity API key again.
+- Enter the ProIdentity API key again. If the requests to ProIdentity were signed, first remove the server's key there under "Your own keys", then set that up again.
 - WireGuard servers have new keys. People just connect again.
 
 Users, passwords, passkeys, roles, resources and logs stay. A key file that doesn't fit is renamed and not deleted.

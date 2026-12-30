@@ -66,6 +66,10 @@ const (
 	atOnce       = 2 // pictures on their way to the page
 )
 
+// opening is how long it may take from the password to the first picture, and half of it from the empty desktop to that. Tests
+// are faster. Our agent and the helper wait 2 minutes for each part of it, and know more, so they are the first ones.
+var opening = 4 * time.Minute
+
 // desktop is one session.
 type desktop struct {
 	*reach.Session
@@ -81,14 +85,15 @@ type desktop struct {
 	toShow, toRecord       chan struct{}        // there is something new
 	wholeShow, wholeRecord atomic.Bool
 	unseen                 chan struct{} // one for each picture that doesn't stand in the window yet
-	begun                  chan struct{} // the recording has its first picture
+	begun                  chan struct{} // the recording has its first picture, which is empty
+	first                  chan struct{} // and one of the desktop. Nobody sees that before
 	screen                 sync.Mutex    // held while nothing new may appear, because the recording is behind
 	news                   chan bool     // rdphelper.News or Files. true: files
 }
 
 // Desktop opens a Remote Desktop on a device that Devices has listed. The step "login" asks for LogIn, and
-// everything else is as with a screen. before is as in Login.
-func (s *Service) Desktop(device string, phone bool, before string) (string, error) {
+// everything else is as with a screen. before, why and files are as in Login.
+func (s *Service) Desktop(device string, phone bool, before, why string, files bool) (string, error) {
 	in, ok := s.host.SignIn()
 	if !ok {
 		return "", problem(codeSignedOut, nil)
@@ -97,7 +102,7 @@ func (s *Service) Desktop(device string, phone bool, before string) (string, err
 	if !listed {
 		return "", problem(papers.CodeNotFound, nil)
 	}
-	return s.start(&session{signIn: in.Client, device: d.ID, phone: phone, before: before, kind: text.SessionDesktop, logins: make(chan login)}, func(x *session) error {
+	return s.start(&session{signIn: in.Client, device: d.ID, phone: phone, before: before, why: why, files: files, kind: text.SessionDesktop, logins: make(chan login)}, func(x *session) error {
 		start, err := s.newestHelper(x.ended, in)
 		if err != nil {
 			return err
@@ -107,7 +112,7 @@ func (s *Service) Desktop(device string, phone bool, before string) (string, err
 			return err
 		}
 		defer context.AfterFunc(x.ended, func() { c.Close() })()
-		v := &desktop{s: s, x: x, verified: s.verified(in), toShow: make(chan struct{}, 1), toRecord: make(chan struct{}, 1), unseen: make(chan struct{}, atOnce), begun: make(chan struct{}), news: make(chan bool, 1)}
+		v := &desktop{s: s, x: x, verified: s.verified(in), toShow: make(chan struct{}, 1), toRecord: make(chan struct{}, 1), unseen: make(chan struct{}, atOnce), begun: make(chan struct{}), first: make(chan struct{}), news: make(chan bool, 1)}
 		v.Session, err = reach.Open(c, reach.Options{Kind: text.SessionDesktop, Device: keys, Target: target,
 			Watched: func(names []string) { x.step(Step{Do: doWatched, Watchers: names}) },
 			Whole:   func() { v.wholeRecord.Store(true) },
@@ -120,9 +125,24 @@ func (s *Service) Desktop(device string, phone bool, before string) (string, err
 		if err != nil {
 			return err
 		}
-		defer v.Session.Close()
-		return v.run(start)
+		err = v.run(start)
+		_ = v.Session.End(wordOf(err))
+		return err
 	}), nil
+}
+
+// wordOf is why a session has ended, for the device in between. It can't read it itself.
+func wordOf(err error) string {
+	if e, ok := errors.AsType[*terminal.Ended](err); ok {
+		return e.Why
+	}
+	switch p, _ := errors.AsType[*Problem](err); {
+	case p != nil && p.Code == codeVNCLogin:
+		return terminal.WhyLogin
+	case p != nil && p.Code == codeIdentity:
+		return reach.WhyChanged
+	}
+	return terminal.WhyClosed
 }
 
 // deskFiles is what can be copied with a desktop: over its clipboard, or in its folders if one is named.
@@ -171,12 +191,13 @@ func (v *desktop) run(start func() (*DesktopHelper, error)) error {
 	ctx, stop := context.WithCancel(v.x.ended)
 	defer stop()
 	var looks sync.WaitGroup // at the picture
-	device, over := make(chan error, 1), make(chan error, 2)
+	device, over := make(chan error, 1), make(chan error, 3)
 	go func() { device <- v.Session.Run() }()
 	if v.Target != nil { // otherwise the device itself records
 		looks.Go(func() { over <- v.record(ctx) })
 	} else {
 		close(v.begun)
+		close(v.first)
 	}
 	if v.Target == nil && !v.verified { // whoever sits there reads the warning first, for a minute
 		v.x.step(Step{Do: doState, State: &screen.State{Now: screen.Asking}})
@@ -224,7 +245,15 @@ func (v *desktop) run(start func() (*DesktopHelper, error)) error {
 		return deskFiles{v.clip, v.there}
 	})()
 	helper := make(chan error, 1)
-	go func() { helper <- v.hear() }()
+	begun, late := time.Now(), time.AfterFunc(opening, func() { over <- &terminal.Ended{Why: reach.WhyNotOpened} })
+	defer late.Stop()
+	go func() {
+		helper <- v.hear(func(empty bool) {
+			if late.Stop(); empty {
+				late.Reset(min(opening/2, opening-time.Since(begun)))
+			}
+		})
+	}()
 	w, h := l.room.fit()
 	if err := v.h.SignIn(rdphelper.Login{User: l.user, Password: l.password, Certificate: *certificate, Layout: v.h.Layout, Scale: l.room.Scale, Width: w, Height: h, To: v.clip.To, From: v.clip.From, Name: v.Session.Name()}); err != nil {
 		return problem(codeNoHelper, err)
@@ -288,8 +317,15 @@ func tell(c chan struct{}) {
 	}
 }
 
-// hear takes what the helper says, until it is over.
-func (v *desktop) hear() error {
+// hear takes what the helper says, until it is over. The desktop is open with the first picture of Windows. Before it there is
+// only an empty one, on a slow server for a long time: until then nobody sees it, nothing is done there, and it goes into no
+// recording. there is called for both.
+func (v *desktop) hear(there func(empty bool)) error {
+	signedIn, drawn, open := false, false, false
+	state := func() {
+		z := v.size.Load()
+		v.x.step(Step{Do: doState, State: &screen.State{Now: screen.Open, Monitors: []screen.Monitor{{Width: z.Width, Height: z.Height, Primary: true}}}})
+	}
 	for {
 		e, err := v.h.Next()
 		if err != nil {
@@ -300,14 +336,17 @@ func (v *desktop) hear() error {
 		}
 		switch e.Is {
 		case rdphelper.Open:
-			v.x.live.Store(v)
-			v.x.step(Step{Do: doReady, Folders: v.x.folders.Load()})
+			signedIn = true
+			there(true)
 		case rdphelper.Size:
-			v.size.Store(&Room{Width: e.Width, Height: e.Height})
-			v.x.step(Step{Do: doState, State: &screen.State{Now: screen.Open, Monitors: []screen.Monitor{{Width: e.Width, Height: e.Height, Primary: true}}}})
+			if v.size.Store(&Room{Width: e.Width, Height: e.Height}); open {
+				state()
+			}
 		case rdphelper.Drawn, rdphelper.Moved:
-			tell(v.toShow)
-			tell(v.toRecord)
+			if drawn = drawn || e.Is == rdphelper.Drawn; open {
+				tell(v.toShow)
+				tell(v.toRecord)
+			}
 		case rdphelper.News, rdphelper.Files:
 			select {
 			case <-v.news:
@@ -322,6 +361,15 @@ func (v *desktop) hear() error {
 				end.Detail = fmt.Sprintf("FreeRDP says %#x", e.Number)
 			}
 			return end
+		}
+		if signedIn && drawn && !open {
+			open = true
+			there(false)
+			v.x.live.Store(v)
+			v.x.step(Step{Do: doReady, Folders: v.x.folders.Load()})
+			state()
+			tell(v.toShow)
+			tell(v.toRecord)
 		}
 	}
 }
@@ -345,6 +393,11 @@ func (v *desktop) copied(e rdphelper.Event) {
 // so the delay stays short.
 func (v *desktop) show(ctx context.Context) error {
 	e := tiles.NewEncoder()
+	select {
+	case <-v.first:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 	for number := uint32(1); ; {
 		select {
 		case <-v.toShow:
@@ -398,11 +451,12 @@ func (r toHelper) Write(b []byte) (int, error) {
 }
 
 // record sends the device in between what the desktop shows, also while its window is hidden: at least one
-// picture a second if something changes, and if that is too much, the desktop waits. The first picture is empty.
+// picture a second if something changes, and if that is too much, the desktop waits. The first picture is empty: it
+// shows the device that all of this works. The next one is of the desktop, and with that the recording begins there.
 func (v *desktop) record(ctx context.Context) error {
 	e, im := tiles.NewEncoder(), tiles.New(1280, 800)
 	last, number, said, taken := im, uint32(1), time.Now(), time.Now() // taken: packing a picture may take a while
-	for whole, begin := true, sync.OnceFunc(func() { close(v.begun) }); ; {
+	for whole, sent := true, 0; ; {
 		if im != nil {
 			parts, all, err := e.Encode(im, whole)
 			if err != nil {
@@ -416,7 +470,12 @@ func (v *desktop) record(ctx context.Context) error {
 			if last = im; len(parts) > 0 {
 				number, said = number+1, time.Now()
 			}
-			begin()
+			switch sent++; sent {
+			case 1:
+				close(v.begun)
+			case 2:
+				close(v.first)
+			}
 		}
 		if time.Since(said) > sameEvery {
 			if err := v.Session.Same(); err != nil {
@@ -451,7 +510,11 @@ func (v *desktop) record(ctx context.Context) error {
 		if held > 0 {
 			v.screen.Unlock()
 		}
-		if whole = v.wholeRecord.Swap(false); whole && im == nil {
+		whole = false
+		if im != nil || sent > 1 { // nobody can watch an empty one
+			whole = v.wholeRecord.Swap(false)
+		}
+		if whole && im == nil {
 			im = last // for somebody who begins to watch
 		}
 	}
@@ -577,4 +640,4 @@ func whyDesktop(why string, behind bool) string {
 }
 
 // endsOfDesktop are the reasons that only a desktop has. Whoever watches one hears only that the person has left.
-var endsOfDesktop = []string{reach.WhyNoDesktop, reach.WhyNoNLA, reach.WhyChanged, reach.WhyAccount, reach.WhyPassword, reach.WhyRestricted, reach.WhyNoRight, reach.WhyTaken, reach.WhySignedOut, reach.WhyLeft, reach.WhyIdle, reach.WhyFrozen, reach.WhyWindows}
+var endsOfDesktop = []string{reach.WhyNoDesktop, reach.WhyNoNLA, reach.WhyChanged, reach.WhyAccount, reach.WhyPassword, reach.WhyRestricted, reach.WhyNoRight, reach.WhyTaken, reach.WhySignedOut, reach.WhyLeft, reach.WhyIdle, reach.WhyNotOpened, reach.WhyFrozen, reach.WhyWindows}

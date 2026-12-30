@@ -4,3 +4,5 @@
 #   - a line that is gone  # why
 #   + a line that is new  # why
 + GET /api/v1/admin/version  # 0.7.40: the panel shows admins the version and its day
++ GET /api/v1/admin/settings/proidentity  # 0.8.1: how the ProIdentity key is protected
++ POST /api/v1/admin/settings/proidentity/signing-key  # 0.8.1: a new key pair for signed requests, only for full admins

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"proidentity/internal/pushauth"
 	"proidentity/internal/remote/phones"
 	"proidentity/internal/remote/store"
 	"proidentity/remote/papers"
@@ -41,19 +42,19 @@ made-up computers outside. panic makes an error in the program.
 
 // phonesWith is the stand-in for ProIdentity if the file that it writes lies in the state folder
 // (phones/standin/serve), and otherwise ProIdentity itself.
-func phonesWith(state, key string) (phoneService, error) {
+func phonesWith(state string, a pushauth.Account) (phoneService, error) {
 	b, err := os.ReadFile(filepath.Join(state, "proidentity-standin"))
 	if os.IsNotExist(err) {
-		return phones.New(key)
+		return phones.New(pushauth.Here().Client(a)), nil
 	}
 	var at struct {
-		URL   string        `json:"url"`
-		Roots []phones.Root `json:"roots"`
+		URL   string          `json:"url"`
+		Roots []pushauth.Root `json:"roots"`
 	}
 	if err == nil {
 		err = json.Unmarshal(b, &at)
 	}
-	return phones.NewAt(at.URL, at.Roots, key), err
+	return phones.New(pushauth.NewCloud(at.URL, at.Roots).Client(a)), err
 }
 
 func (c *Control) lab(args []string) (string, int) {

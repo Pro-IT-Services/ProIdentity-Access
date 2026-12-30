@@ -74,11 +74,7 @@ var copying = []string{text.AbilityCopyTo, text.AbilityCopyFrom, text.SessionWeb
 
 // copies says whether this person may copy files with any device at all. A scanner knows no more: it doesn't see the devices of others.
 func (l List) copies(person string) bool {
-	return slices.ContainsFunc(l.Groups, func(g text.AccessGroup) bool {
-		return slices.ContainsFunc(copying, func(kind string) bool { return l.May(person, g.ID, kind) })
-	}) || slices.ContainsFunc(l.Limited, func(x text.AccessLimited) bool {
-		return x.Person == person && l.clock() < x.Until && slices.ContainsFunc(copying, func(kind string) bool { return slices.Contains(x.Kinds, kind) })
-	})
+	return slices.ContainsFunc(copying, func(kind string) bool { return l.Somewhere(person, kind) })
 }
 
 // Scan is one copy that a scanner may check.

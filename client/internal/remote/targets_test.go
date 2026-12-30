@@ -213,7 +213,7 @@ func TestTarget(t *testing.T) {
 	if len(mine) != 1 || mine[0].Name != "SWITCH-3" || mine[0].Through != "SRV-01" || mine[0].Kind != text.SessionWeb || !mine[0].Watch {
 		t.Fatalf("%+v", mine)
 	}
-	v := must(a.Watch(mine[0].ID, false))
+	v := must(a.Watch(mine[0].ID, false, ""))
 	if st := a.Next(v); st.Approve == nil || st.Approve.Device != "SWITCH-3" || st.Approve.Through != "SRV-01" || st.Approve.Kind != text.SessionWatch {
 		t.Fatalf("%+v", st)
 	}
@@ -416,7 +416,7 @@ func TestTargetRights(t *testing.T) {
 	jana := s.app(t, "jana")
 	windows := jana.windows(t)
 	list := jana.devices(t)
-	if len(list) != 3 || list[1].Name != "PRINTER" || !list[1].Page || list[1].Target.Through != "SRV-01" || list[2].Page || !slices.Equal(list[2].Ask, []string{text.SessionWeb}) {
+	if len(list) != 1 || list[0].Name != "PRINTER" || !list[0].Page || list[0].Target.Through != "SRV-01" {
 		t.Fatalf("%+v", list)
 	}
 	x := must(jana.Page(id, false, nil, false, ""))

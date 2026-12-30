@@ -146,6 +146,14 @@ func TestTry(t *testing.T) {
 		a.memory.folder, a.policy = managed.DataDir(), s.policy
 		a.key = openKey(a.Service) // the same as in the app itself
 		s.ready(t, a)
+		s.mu.Lock()
+		s.overLink, s.Status.Local = true, []string{"192.168.1.10:7443", "10.8.0.1:7443"}
+		for i, way := range []string{papers.WayLocal, papers.WayVPN} {
+			if i < len(s.devices) {
+				s.devices[i].Way = way
+			}
+		}
+		s.mu.Unlock()
 	}
 	var peter *app
 	jana := func() *app {
@@ -225,6 +233,7 @@ func TestTry(t *testing.T) {
 		}
 		if _, ok := happens("asks"); ok {
 			x := s.app(t, "peter")
+			s.old = true // so that he sees a device without a right on it, as if his right had just ended
 			t.Log(x.AskAccess(x.devices(t)[0].ID, []string{text.SessionTerminal, text.AbilityCopyFrom}, 4, "New certificate for the shop"))
 		}
 		if _, ok := happens("peter"); ok {
@@ -358,7 +367,8 @@ func (s *standIn) ready(t *testing.T, a *app) {
 	for name, computer := range map[string]string{"SRV-FILES": "files01", "PC-RECEPTION": "RECEPCIA"} {
 		line := must(a.NewLine())
 		if name == "PC-RECEPTION" {
-			line.Line = line.Windows
+			at, code := wordsOf(line.Line) // for an address without a name there is no line for Windows, only an installer
+			line.Line = "[Net. " + at + " " + code
 		}
 		code := must(s.asksToJoin(line.Line, computer))
 		a.devices(t)
@@ -551,7 +561,7 @@ func TestReal(t *testing.T) {
 	if len(mine) != 1 || mine[0].Name != d.Name || !mine[0].Watch {
 		t.Fatalf("%+v", mine)
 	}
-	w := must(a.Watch(mine[0].ID, false))
+	w := must(a.Watch(mine[0].ID, false, ""))
 	expect(t, a.after(w), doReady, "")
 	if st := a.skipTo(id, doWatched); !slices.Equal(st.Watchers, []string{"admin"}) {
 		t.Fatalf("%+v", st)

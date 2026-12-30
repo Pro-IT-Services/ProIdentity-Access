@@ -5,18 +5,20 @@ import { Button } from '../components/ui/Button'
 import { t } from '../i18n'
 import { cn } from '../lib/cn'
 import { formatSince } from '../lib/format'
-import { problemOf, service, type Problem, type Running } from './api'
+import { problemOf, service, stops, type Problem, type Running } from './api'
 import { dateTime, hour, kindName, ofScreen, ProblemText, SearchField, usePolling } from './parts'
 import { rt } from './texts'
+import { WhyDialog } from './Waiting'
 import type { WatchOf } from './WatchTab'
 
 /** All running connections of the server, of everybody. */
-export function RunningPage({ active, mayEnd, askAgain, onWatch }: { active: boolean; mayEnd: boolean; askAgain: () => void; onWatch: (tab: WatchOf) => void }) {
+export function RunningPage({ active, mayEnd, askAgain, onWatch }: { active: boolean; mayEnd: boolean; askAgain: () => Promise<void>; onWatch: (tab: WatchOf) => void }) {
   const [list, setList] = useState<Running[] | null>(null)
   const [problem, setProblem] = useState<Problem | null>(null)
   const [failed, setFailed] = useState<Problem | null>(null) // of End
   const [search, setSearch] = useState('')
   const [asked, setAsked] = useState<Running | null>(null) // to end it
+  const [needs, setNeeds] = useState<Running | null>(null) // somebody's yes before it is watched
 
   const load = useCallback(async () => {
     try {
@@ -24,8 +26,8 @@ export function RunningPage({ active, mayEnd, askAgain, onWatch }: { active: boo
       setProblem(null)
     } catch (e) {
       const p = problemOf(e)
+      if (stops.includes(p.code)) await askAgain()
       setProblem(p)
-      if (['off', 'other-key', 'not-compared'].includes(p.code)) askAgain()
     }
   }, [askAgain])
   usePolling(active, load)
@@ -35,7 +37,7 @@ export function RunningPage({ active, mayEnd, askAgain, onWatch }: { active: boo
     return (list ?? []).filter(r => `${r.name}\n${r.through ?? ''}\n${r.username}\n${r.computer}`.toLowerCase().includes(text))
   }, [list, search])
   const close = () => setAsked(null)
-  const watch = (r: Running) => { onWatch({ session: r.id, kind: r.kind, name: r.name, through: r.through, user: r.username, computer: r.computer }) }
+  const watch = (r: Running, why?: string) => { setNeeds(null); onWatch({ session: r.id, kind: r.kind, name: r.name, through: r.through, user: r.username, computer: r.computer, why }) }
   const end = async (r: Running) => {
     close()
     setFailed(null)
@@ -52,11 +54,12 @@ export function RunningPage({ active, mayEnd, askAgain, onWatch }: { active: boo
           <div className="mb-4"><SearchField label={rt('searchRunning')} value={search} onChange={setSearch} /></div>
           {found.length ? (
             <ul className={cn('rounded-lg border border-border bg-card/60 divide-y divide-border', problem && 'opacity-50')}>
-              {found.map(r => <Row key={r.id} r={r} mayEnd={mayEnd} onWatch={() => watch(r)} onEnd={() => setAsked(r)} />)}
+              {found.map(r => <Row key={r.id} r={r} mayEnd={mayEnd} onWatch={() => r.asks ? setNeeds(r) : watch(r)} onEnd={() => setAsked(r)} />)}
             </ul>
           ) : <p className="py-8 text-center text-sm text-muted-foreground">{rt('noMatchRunning', { text: search.trim() })}</p>}
         </>}
 
+      {needs && <WhyDialog title={rt('liveOf', { user: needs.username, name: needs.name })} needs={{ who: needs.asks }} onClose={() => setNeeds(null)} onGo={said => watch(needs, said.why)} />}
       {asked && (
         <DashboardDialog open title={rt('endOneTitle', { user: asked.username, name: asked.name })} onClose={close} footer={<>
           <Button variant="ghost" size="sm" onClick={close}>{t('common.cancel')}</Button>

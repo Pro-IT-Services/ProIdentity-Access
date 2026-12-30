@@ -21,7 +21,8 @@ func TestEnrolmentCallsShareOneCounter(t *testing.T) {
 	ctx := context.Background()
 
 	// The background check stops before the limit and leaves the rest to people.
-	background := NewClientWithBaseURL("k", ts.URL, ts.Client())
+	cloud := NewCloud(ts.URL, nil)
+	background := cloud.Client(Account{APIKey: "k"})
 	for i := 0; i < enrolLimit-enrolForPeople; i++ {
 		if _, err := background.IsMember(ctx, "a@example.com", true); err != nil {
 			t.Fatalf("background call %d: %v", i, err)
@@ -33,7 +34,7 @@ func TestEnrolmentCallsShareOneCounter(t *testing.T) {
 		t.Fatal("the background check used a place kept for people")
 	}
 	// A new key has the same address, so the same limit.
-	people := NewClientWithBaseURL("other key", ts.URL, ts.Client())
+	people := cloud.Client(Account{APIKey: "other key"})
 	for i := 0; i < enrolForPeople; i++ {
 		if _, err := people.Enroll(ctx, "a@example.com", "VPN", "a"); err != nil {
 			t.Fatalf("person %d: %v", i, err)
@@ -120,7 +121,7 @@ func TestARefusedEnrolmentIsWaitedOut(t *testing.T) {
 		w.WriteHeader(http.StatusCreated)
 	}))
 	defer ts.Close()
-	c := NewClientWithBaseURL("k", ts.URL, ts.Client())
+	c := NewCloud(ts.URL, nil).Client(Account{APIKey: "k"})
 	ctx := context.Background()
 
 	if wait, limited := RateLimited(second(c.IsMember(ctx, "a@example.com", true))); !limited || wait != time.Second {

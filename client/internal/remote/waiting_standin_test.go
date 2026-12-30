@@ -78,19 +78,13 @@ func (s *standIn) waitsForOthers(w http.ResponseWriter, id text.ID, t text.Ticke
 		c = &connecting{approval: a, person: t.Person, asked: papers.AskedConnection{Session: id, Text: must(text.Bytes(access.Connection(t))), Approval: a, Until: time.Now().Add(15 * time.Minute).Unix()}}
 	}
 	d := s.byID(t.Agent)
-	var through *access.Target
-	place := t.AgentKeys
-	for _, x := range s.behind(d) {
-		if t.Target != nil && x.Stands.Entry == t.Target.Entry {
-			through, place = &x, x.Stands.Keys
-		}
-	}
+	at, through := s.placeOf(t)
 	by, err := s.list.AllowsThrough(s.policy, must(s.list.Device(d.Entry)), through, t, a, c.others...)
 	if !errors.Is(err, access.ErrOthers) {
 		return false
 	}
 	s.connects[id] = c
-	out := papers.Missing{Others: s.list.Others(place), Agreed: []string{}, Until: c.asked.Until}
+	out := papers.Missing{Others: len(by.Agreed) + s.list.Lacks(s.list.Asks(t.Person, at, t.Kind, t.Abilities...), by.Agreed), Agreed: []string{}, Until: c.asked.Until}
 	for _, p := range by.Agreed {
 		out.Agreed = append(out.Agreed, p.Username)
 	}
@@ -99,8 +93,28 @@ func (s *standIn) waitsForOthers(w http.ResponseWriter, id text.ID, t text.Ticke
 	return true
 }
 
+// placeOf is where a session is.
+func (s *standIn) placeOf(t text.TicketSession) (at access.Place, through *access.Target) {
+	d := s.byID(t.Agent)
+	at = must(access.PlaceOf(must(s.list.Device(d.Entry))))
+	for _, x := range s.behind(d) {
+		if t.Target != nil && x.Stands.Entry == t.Target.Entry {
+			at, through = x.Place(), &x
+		}
+	}
+	return at, through
+}
+
 func (s *standIn) waitingCalls(call func(string, func(http.ResponseWriter, *http.Request, appOf))) {
 	manages := func(a appOf) bool { p, _ := s.list.Person(a.ID); return p.Manages }
+	mayAgree := func(a appOf, id text.ID) bool {
+		t, waits := s.pending[id]
+		if !waits {
+			return false
+		}
+		at, _ := s.placeOf(t)
+		return s.list.MayAgree(a.ID, at, access.Connection(t))
+	}
 	call("GET /v1/app/asks", func(w http.ResponseWriter, _ *http.Request, a appOf) {
 		if s.NoNews != "" {
 			refuse(w, 500, s.NoNews)
@@ -108,7 +122,7 @@ func (s *standIn) waitingCalls(call func(string, func(http.ResponseWriter, *http
 		}
 		out := papers.Asks{Connections: []papers.AskedConnection{}, Limited: []papers.AskedLimited{}}
 		for id, c := range s.connects {
-			if s.pending[id].Session == id && c.no == "" && c.person != a.ID && manages(a) {
+			if c.no == "" && (mayAgree(a, id) || s.tellsAll) {
 				out.Connections = append(out.Connections, c.asked)
 			}
 		}
@@ -146,19 +160,27 @@ func (s *standIn) waitingCalls(call func(string, func(http.ResponseWriter, *http
 	})
 	of := func(f func(http.ResponseWriter, *http.Request, appOf, *connecting)) func(http.ResponseWriter, *http.Request, appOf) {
 		return func(w http.ResponseWriter, r *http.Request, a appOf) {
-			if c := s.connects[must(text.ParseID(r.PathValue("id")))]; c == nil || c.no != "" || c.person == a.ID || !manages(a) {
+			if id := must(text.ParseID(r.PathValue("id"))); s.connects[id] == nil || s.connects[id].no != "" || !mayAgree(a, id) {
 				refuse(w, 409, papers.CodeGone)
 			} else {
-				f(w, r, a, c)
+				f(w, r, a, s.connects[id])
 			}
 		}
 	}
 	call("POST /v1/app/sessions/{id}/agree", of(func(w http.ResponseWriter, r *http.Request, _ appOf, c *connecting) {
-		if yes, ok := got[papers.Approval](w, r); ok {
+		if yes, ok := got[papers.Approval](w, r); ok && s.codeCounts(w, r, &yes) {
 			c.others = append(c.others, yes)
 			w.WriteHeader(204)
 		}
 	}))
+	call("POST /v1/app/sessions/{id}/agree/phone", of(func(w http.ResponseWriter, r *http.Request, a appOf, c *connecting) {
+		id := r.PathValue("id")
+		s.ring(w, a, "agree "+id, must(s.list.OnPhone(a.ID, access.Connection(s.pending[must(text.ParseID(id))]))), func(w http.ResponseWriter, yes papers.Approval) {
+			c.others = append(c.others, yes)
+			w.WriteHeader(204)
+		})
+	}))
+	call("GET /v1/app/sessions/{id}/agree", func(w http.ResponseWriter, r *http.Request, a appOf) { s.rung(w, a, "agree "+r.PathValue("id")) })
 	call("POST /v1/app/sessions/{id}/refuse", of(func(w http.ResponseWriter, _ *http.Request, a appOf, c *connecting) {
 		c.no = a.Username
 		w.WriteHeader(204)

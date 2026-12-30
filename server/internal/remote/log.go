@@ -144,7 +144,7 @@ func (c *Control) panelRoutes(signedIn chi.Router, who func(*http.Request) remot
 		reply(w, papers.PanelPhones{State: state})
 	}))
 	signedIn.Get("/remote/recordings", admin(func(w http.ResponseWriter, _ *http.Request, _ remotehook.Caller) {
-		list := c.listRecordings()
+		list := c.panelRecordings()
 		for i := range list {
 			list[i].Keys, list[i].Shows = nil, nil // the panel never shows a key
 		}

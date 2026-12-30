@@ -28,6 +28,7 @@ func TestScreen(t *testing.T) {
 	m := startAll(t)
 	desk := &fakedesk.Screen{}
 	m.runsAs("PC-ONE", func(a *agent.Agent) { a.Screen = desk.Open })
+	m.windows("PC-ONE")
 	boss, carla := m.boss(), m.newcomer("u3")
 	m.lets(carla, false, text.SessionScreenView)
 	d := m.find(carla, "PC-ONE")

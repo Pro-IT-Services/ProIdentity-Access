@@ -2,7 +2,7 @@
 import { errorText } from '../lib/errorText'
 
 export interface State { show: '' | 'setup' | 'confirm' | 'ready' | 'compare' | 'changed'; server: string; code: string; running?: boolean; end?: boolean
-  own?: boolean /* this person may add this computer, also without any right */; docker?: boolean
+  own?: boolean /* this person may add this computer, also without any right */; none?: boolean /* the server has said that this person has no right here, or none any more */; docker?: boolean
   file_here?: boolean /* the recovery file lies on this same computer */
   permit?: Permit /* only for whoever manages access */; domain?: string /* what the page proposes for the request */ }
 
@@ -36,13 +36,26 @@ export interface Device {
   alone?: boolean // this person may open critical devices without them
   until?: number // the end of an access for a limited time, if there is only that
   ask?: string[] // the kinds that this person has no right to, and could ask for
+  kinds?: string[] // only for whoever may confirm changes: all that others can get there for a limited time
   code?: string // nobody has compared this one yet
   gone?: boolean // somebody has taken the agent away there
   outside?: boolean // it is connected from outside the company's network
+  way?: '' | 'local' | 'vpn' | 'outside' // how it is connected now, as it says itself
   blocked?: boolean // it reaches the server, but its network blocks the tunnel
   shut?: number // the server's private port, if only that one is out of its reach and computers outside are switched off
   scanner?: boolean // it checks files for everybody, and nobody can do anything else with it
+  approval?: Record<string, string[]> // for these kinds each connection of this person needs somebody's yes, and who can say it. []: nobody is left
+  rules_wait?: boolean // what comes only from a rule doesn't work there yet, because its agent has to update itself first
+  rules?: Rule[]; rule_kinds?: string[] // only for whoever may confirm changes: the rules of this machine, and all that one can give there
 }
+
+/** Somebody whom a rule names. id: 'person:' or 'role:' and the ID. by_code: this one, or somebody in the role, has only the code from the phone for a yes. */
+export interface Party { id: string; name: string; role: boolean; by_code: boolean }
+/** What somebody may do on one machine alone. ask: each connection needs the yes of one of these. nobody: none of them can say it now, so nobody
+ *  connects by it. already: for whom it changes nothing or less than it says, because a right for group, or without one another rule, gives these kinds without approval. */
+export interface Rule { id: string; who: Party; kinds: string[]; ask: boolean; yes: Party[]; nobody: boolean; already: { who: string; kinds: string[]; group: string }[] }
+/** What the person chooses. who and yes: as in Party.id. */
+export interface NewRule { who: string; kinds: string[]; ask: boolean; yes: string[] }
 
 /** found: somebody has looked there, so it can be opened. password: its terminal takes no key file. */
 export interface Target { through: string; through_id: string; address: string; at: string; web: number[]; ssh: number; rdp: number; vnc: number; found: boolean; password: boolean; mine?: boolean /* nobody has looked there yet, and this app can */ }
@@ -65,7 +78,8 @@ export interface Installer { id: string; group: string; by: string; until: numbe
 /** Computers outside the network: what the router forwards. lacks: what somebody has to do on the server first. */
 export interface Outside { on: boolean; address: string; port: number; to: string; last?: number; ready: boolean; lacks?: string }
 /** The ways to give it out. */
-export interface InstallerLines { version: string; name: string; script: string; arguments: string; unix: string }
+/** local_only: without a permit they carry only the server's local addresses. */
+export interface InstallerLines { version: string; name: string; script: string; arguments: string; unix: string; local_only?: boolean }
 
 /** signed: the device has signed it itself. late: it gets no updates although there are some. back: this version hasn't worked there. */
 export interface Version { id: string; name: string; version: string; signed: boolean; old: boolean; trying: boolean; back: string; crashed: boolean; late: boolean }
@@ -103,8 +117,12 @@ export interface Effect {
   address?: string; opens?: string[]; through?: string; code?: string; kinds?: string[]; until?: number; others?: number; was_others?: number
   not_compared?: boolean // a new device whose code nobody has compared
   proven?: boolean // nobody had to: the app of whoever proposes it has checked that it came with its installer
+  ask?: boolean; yes?: { who: string; role?: boolean }[] // of a rule: each connection needs the yes of one of these
 }
-export interface Warning { what: 'one-left' | 'few-left' | 'no-viewer-left' | 'together' | 'same-address' | 'same-critical' | 'same-certificate' | 'hidden'; name: string; others: number; left: number }
+/** already: who has kinds on name already without approval, by the right for group, or without one by another rule. nobody-can-agree: then nobody can say yes for who on name.
+ *  without-yes: until then who needs no yes of these people for kinds there. agrees: who can say yes from now on when others connect to name.
+ *  unseen: the server doesn't show the device with the code name, so nobody here can tell whether its rules still ask for a yes. */
+export interface Warning { what: 'one-left' | 'few-left' | 'no-viewer-left' | 'together' | 'same-address' | 'same-critical' | 'same-certificate' | 'hidden' | 'already' | 'nobody-can-agree' | 'without-yes' | 'agrees' | 'unseen'; name: string; others: number; left: number; who?: string; kinds?: string[]; group?: string; yes?: Party[]; until?: number }
 /** A change that nobody has signed yet, as the person sees it. Sign takes exactly this one. id '': there is nothing to change.
  *  others: so many people have to agree after this one, and who could. 0: it counts at once. again: with one admin the same person looks at it
  *  once more after the touch. It is the number of the list then, and of the change in it, for AnswerChange. */
@@ -114,8 +132,9 @@ export interface Draft { id: string; facts: Effect[]; warnings: Warning[]; other
  *  agree. part: not everything of it can be shown here. */
 export interface Waits { number: number; by: string[]; since: number; facts: Effect[]; others: number; who: string[]; can: boolean; mine: boolean; part: boolean
   newcomers?: Newcomer[] /* the computers in it that came with an installer */ }
-/** Somebody wants to connect to a critical device. late: then nobody can agree any more. */
-export interface Connects extends Approve { id: string; name: string; late: number }
+/** Somebody's connection needs the yes of this person. late: then nobody can agree any more. critical: because the device is a critical one, otherwise by a
+ *  rule. direct: nobody at the PC is asked then. by: how this person can say yes here. []: with nothing that counts there. */
+export interface Connects extends Approve { id: string; name: string; late: number; critical: boolean; direct: boolean; by: Other[] }
 /** Somebody asks for access. device: as in Device.id, on: its name. */
 export interface Wants { id: string; username: string; name: string; device: string; on: string; kinds: string[]; hours: number; why: string; asked: number; mine: boolean }
 /** who: usernames, or nobody: the recovery file. of: whose change was refused, or the critical device that this one looks like. part: there is more that has no words here. */
@@ -128,7 +147,7 @@ export interface Access {
   /** Its number. Every change gives back the one that was on the screen: if there is a newer list meanwhile, nothing is signed. */
   list: number
   server: string
-  registered: boolean; manage: boolean; recordings: boolean; phone: boolean; colleague: boolean; older: boolean; docker?: boolean
+  registered: boolean; manage: boolean; agrees?: boolean /* a rule asks for this person's yes */; recordings: boolean; phone: boolean; colleague: boolean; older: boolean; docker?: boolean
   keys: Key[]; own: string; next: boolean
   codes?: boolean // the company lets people confirm with the code from the phone
   code?: boolean // this person does so on this computer
@@ -162,14 +181,14 @@ export interface Someone { id: string; username: string; name: string }
 export interface Known { people: Someone[]; roles: Role[] }
 
 /** before: the session that has ended in the same tab. What broke off with it can go on. */
-export interface Login { user: string; key_file: string; passphrase: string; phone: boolean; cols: number; rows: number; before: string; why: string }
+export interface Login { user: string; key_file: string; passphrase: string; phone: boolean; cols: number; rows: number; before: string; why: string; files?: boolean /* also the rights to copy files that need somebody's yes */ }
 
 /** The other thing with which this person could approve the same. */
 export type Other = 'key' | 'phone' | 'code'
 /** What somebody approves. phone: what the phone shows; none with a security key. through: the device that
  *  reaches it, if it has no program of ours. */
 export interface Approve { device: string; through?: string; username: string; computer: string; kind: string; copy_to?: boolean; copy_from?: boolean; until: number; phone?: OnPhone; other?: Other; code?: boolean /* with the 6 digits from the phone */
-  /** With a critical device: why, and how many others have to agree. waits: they are asked now. */
+  /** If others have to agree: why, and how many. waits: they are asked now. */
   why?: string; others?: number; waits?: { agreed: string[]; who: string[]; until: number }
 }
 
@@ -269,6 +288,7 @@ export interface Running {
   gap: boolean
   mine: boolean
   watch: boolean // this person may
+  asks?: string[] // each time somebody has to say yes to that, by a rule: one of these. []: nobody is left
 }
 
 export interface Recording {
@@ -283,6 +303,7 @@ export interface Recording {
   until: number
   size: number
   state: 'runs' | 'complete' | 'incomplete' | 'missing' | 'cleared'
+  nothing?: string // nobody could see or do anything, and this is why it has ended
 }
 
 /** One device's own signed list of its sessions. made: when it has signed it, 0: there is none yet. old: more than a day ago. */
@@ -317,7 +338,8 @@ export interface Shown { at: number; output?: string; cols?: number; rows?: numb
 
 /** What somebody runs on a new device: one line for Linux and one for Windows, with the same code. eset: a scanner with ESET beside ClamAV, and
  *  nothing as long as that isn't offered. */
-export interface Line { line: string; windows: string; scanner: string; eset?: string; until: number }
+/** needs_permit: there is no line for a computer without a permit, because the server has no local place that answers. */
+export interface Line { line: string; windows: string; scanner: string; eset?: string; until: number; local_only?: boolean; needs_permit?: boolean }
 
 interface Service {
   State(): Promise<State>
@@ -372,6 +394,8 @@ interface Service {
   Scanners(): Promise<Scanner[]>
   SetCritical(list: number, device: string, others: number): Promise<Draft>
   GiveAccess(list: number, id: string): Promise<Draft>
+  /** The same without a question. */
+  GiveFor(list: number, person: string, device: string, kinds: string[], hours: number): Promise<Draft>
   EndLimited(list: number, person: string, device: string): Promise<Draft>
   /** No touch: a question gives nobody anything, and neither does a no. */
   AskAccess(device: string, kinds: string[], hours: number, why: string): Promise<void>
@@ -379,6 +403,8 @@ interface Service {
   RefuseConnection(id: string): Promise<void>
   /** One touch, for exactly the connection that was shown. */
   Agree(id: string): Promise<void>
+  /** The same on this person's phone: gives back what that shows, and PhoneAnswers waits for it. A no there refuses the connection. */
+  AgreeOnPhone(id: string): Promise<OnPhone>
   SeenAlerts(ids: string[]): Promise<void>
   Known(): Promise<Known>
   Invite(id: string): Promise<void>
@@ -408,6 +434,9 @@ interface Service {
   SetDevice(list: number, id: string, name: string, group: string, newGroup: string): Promise<Draft>
   RemoveDevice(list: number, id: string): Promise<Draft>
   SetTarget(list: number, target: NewTarget): Promise<Draft>
+  /** old: the rule whose place it takes, or ''. */
+  SetRule(list: number, device: string, old: string, rule: NewRule): Promise<Draft>
+  RemoveRule(list: number, id: string): Promise<Draft>
   /** Once it stands in the list, in the app that has put it there (Target.mine). KeepTarget makes fast what was found. */
   LookThere(id: string): Promise<Seen>
   KeepTarget(id: string, old: boolean): Promise<void>
@@ -417,14 +446,15 @@ interface Service {
   Password(session: string, password: string): Promise<void>
   Input(session: string, keys: string): Promise<void>
   Resize(session: string, cols: number, rows: number): Promise<void>
-  Screen(device: string, control: boolean, phone: boolean, before: string, why: string): Promise<string>
+  /** why, files: as in Login. */
+  Screen(device: string, control: boolean, phone: boolean, before: string, why: string, files: boolean): Promise<string>
   /** The web page of a device, in a window of its own. words stand around it. */
   Page(device: string, light: boolean, words: Record<string, string>, phone: boolean, why: string): Promise<string>
   /** The same for VNC. */
-  VNC(device: string, light: boolean, words: Record<string, string>, phone: boolean): Promise<string>
+  VNC(device: string, light: boolean, words: Record<string, string>, phone: boolean, why: string): Promise<string>
   Front(session: string): Promise<void>
   /** Remote Desktop. The step 'login' asks for LogIn, everything else is as with a screen. */
-  Desktop(device: string, phone: boolean, before: string): Promise<string>
+  Desktop(device: string, phone: boolean, before: string, why: string, files: boolean): Promise<string>
   LogIn(session: string, user: string, password: string, room: Room): Promise<void>
   Act(session: string, acts: Act[]): Promise<void>
   Seen(session: string, picture: number): Promise<void>
@@ -449,7 +479,7 @@ interface Service {
   Place(): Promise<string>
   ChoosePlace(): Promise<string>
   Running(): Promise<Running[]>
-  Watch(session: string, phone: boolean): Promise<string>
+  Watch(session: string, phone: boolean, why: string): Promise<string>
   End(session: string): Promise<void>
   Recordings(): Promise<Recordings>
   Open(session: string, reason: string): Promise<Opened>
@@ -484,6 +514,18 @@ export function fromBase64(s: string): Uint8Array<ArrayBuffer> {
   for (let i = 0; i < bytes.length; i++) bytes[i] = text.charCodeAt(i)
   return bytes
 }
+
+/** What a connection needs of others. critical: what that means there, in words. who: one of them has to say yes, by a rule. files: the same for copying, where the
+ *  connection itself doesn't need that. []: nobody is left. */
+export interface Needs { critical?: string; who?: string[]; files?: string[] }
+export function needsOf(d: Device, kind: string): Needs {
+  const a = d.approval ?? {}, copies = kind === 'desktop' || !d.target && (kind === 'terminal' || kind === 'screen')
+  const more = copies ? ['copy-to', 'copy-from'].filter(k => a[k] && String(a[k]) !== String(a[kind])) : []
+  return { who: a[kind], files: more.length ? [...new Set(more.flatMap(k => a[k]))] : undefined }
+}
+
+/** With these codes the whole page says something else, or closes: State knows what. */
+export const stops = ['off', 'other-key', 'not-compared', 'not-allowed']
 
 /** This person can only let in the second one yet, because the company has chosen two people. */
 export const lonely = (a: Access) => !a.two && !a.one_admin

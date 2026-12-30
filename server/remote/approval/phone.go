@@ -46,6 +46,9 @@ type Extra struct {
 	Name     *string // of the same person, also for a connection. An account can be without one
 	Server   string  // its name, for a new phone
 	Critical *uint64 // how many devices in a restored list are critical
+	// Both are for a connection. Why: its device isn't a critical one, so a phone may show the line that says why. Colleague: whoever signs lets
+	// somebody else connect. Then Name is that person's.
+	Why, Colleague bool
 }
 
 // ForPhone builds title and fields by the table in section 9 of the security rules. A value
@@ -62,7 +65,7 @@ func ForPhone(v text.Approval, x Extra) (PhoneRequest, error) {
 	r := PhoneRequest{Challenge: sha512.Sum384(b)}
 	switch v := v.(type) {
 	case text.ApprovalConnection:
-		if v.Why != nil {
+		if v.Why != nil && !x.Why {
 			return PhoneRequest{}, fmt.Errorf("%w: a connection with a critical device", ErrNotOnPhone)
 		}
 		kind, ok := sessions[v.Kind]
@@ -79,7 +82,9 @@ func ForPhone(v text.Approval, x Extra) (PhoneRequest, error) {
 		}
 		// Whoever approves compares the code with the app that connects: the phone can't know which
 		// computer has asked.
-		r.Title = "Remote connection"
+		if r.Title = "Remote connection"; x.Colleague { // so nobody takes it for his own
+			r.Title = "Let somebody else connect"
+		}
 		r.Fields = []Field{{"Requested by", by}, {"From computer", v.Computer}, {"Code", text.ShortCode(v.App)}}
 		if v.Target == nil {
 			r.Fields = append(r.Fields, Field{"Device", v.Device})
@@ -91,6 +96,9 @@ func ForPhone(v text.Approval, x Extra) (PhoneRequest, error) {
 			r.Fields = append(r.Fields, Field{"Files", files})
 		}
 		r.Fields = append(r.Fields, Field{"Until", time.Unix(int64(v.Until), 0).UTC().Format("2006-01-02 15:04 UTC")})
+		if v.Why != nil {
+			r.Fields = append(r.Fields, Field{"Reason", *v.Why})
+		}
 	case text.ApprovalRegisterPhone:
 		r.Title = "Register phone"
 		r.Fields = append(person(x.Name), Field{"Username", x.Username}, Field{"Server", x.Server})

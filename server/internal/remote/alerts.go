@@ -45,6 +45,7 @@ var titles = map[string]string{
 	papers.AlertNewCodes:  "The codes of somebody come from a new phone",
 	papers.AlertThreat:    "A threat was found in a copied file",
 	papers.AlertScanner:   "The check of copied files doesn't work as it should",
+	papers.AlertNobody:    "Nobody is left who could agree to a connection",
 	criticalAsked:         "Somebody asks you to agree to a connection",
 	limitedAsked:          "Somebody asks for access for a limited time",
 }
@@ -68,8 +69,13 @@ func (c *Control) write(e store.Event) error {
 	c.mu.Lock()
 	var people []string
 	if c.list != nil {
+		id, _ := text.ParseID(e.Session)
 		for _, p := range c.list.People {
-			if p.Manages && !(p.ID == e.Person && !slices.Contains(alertKinds, e.Kind)) { // nobody is asked for a yes to himself
+			tells := p.Manages && !(p.ID == e.Person && !slices.Contains(alertKinds, e.Kind)) // nobody is asked for a yes to himself
+			if s := c.sessions[id]; e.Kind == criticalAsked {
+				tells = s != nil && c.mayAgree(*c.list, p.ID, s)
+			}
+			if tells {
 				people = append(people, p.ID)
 			}
 		}

@@ -11,6 +11,7 @@ import { Critical, CriticalLine, GroupField, NEW, RemoveDevice } from './AddDevi
 import { FormDialog, Review, useDraft } from './Changes'
 import { ProblemText, where, Notice } from './parts'
 import { rt } from './texts'
+import { WhoLine } from './Who'
 
 const WEB = [443, 80]
 /** What a device can have beside a page, each on one port. */
@@ -31,8 +32,8 @@ function parts(text: string): { address: string; port?: number } {
 
 /** A device without a program of ours, reached through one that has it: new, or changed, or looked at anew.
  *  It stands in the list once a second person has agreed. Only then the one in between looks there: LookDialog. */
-export function TargetDialog({ from: first, through: chosen, device: d, access, kind, onClose, onDone }: {
-  from: Devices; through?: string; device?: Device; access?: Access | null; kind?: React.ReactNode; onClose: () => void; onDone: () => void
+export function TargetDialog({ from: first, through: chosen, device: d, access, kind, onWho, onClose, onDone }: {
+  from: Devices; through?: string; device?: Device; access?: Access | null; kind?: React.ReactNode; onWho?: () => void; onClose: () => void; onDone: () => void
 }) {
   const ways = first.devices.filter(x => x.ok && !x.target && !x.scanner), before = d?.target
   const draft = useDraft(onDone)
@@ -108,6 +109,7 @@ export function TargetDialog({ from: first, through: chosen, device: d, access, 
         <button type="submit" className="hidden" />
       </form>
       {d && <CriticalLine device={d} oneAdmin={access?.one_admin} onClick={() => setAt('critical')} />}
+      {d && onWho && <WhoLine device={d} onClick={onWho} />}
     </FormDialog>
   )
 }

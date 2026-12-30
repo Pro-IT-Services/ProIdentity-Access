@@ -37,6 +37,7 @@ export function RecordingsPage({ active, onOpen }: { active: boolean; onOpen: (t
     return (got?.recordings ?? []).filter(r => r.began < next && Math.max(r.until, r.began) >= from && `${r.name}\n${r.through ?? ''}\n${r.username}\n${r.computer}`.toLowerCase().includes(text))
   }, [got, search, day])
   const missing = got?.recordings.filter(r => r.state === 'missing') ?? []
+  const seen = found.filter(r => !r.nothing), attempts = found.filter(r => r.nothing)
   const noList = got?.lists.filter(l => !l.made) ?? [], lists = got?.lists.filter(l => l.made) ?? [], old = lists.filter(l => l.old)
 
   return (
@@ -61,9 +62,16 @@ export function RecordingsPage({ active, onOpen }: { active: boolean; onOpen: (t
       {!got ? !problem && <p role="status" className="py-12 text-center text-sm text-muted-foreground">{rt('loading')}</p>
         : !got.recordings.length ? <p className="py-12 text-center text-sm text-muted-foreground">{rt('noRecordings')}</p>
         : !found.length ? <p className="py-8 text-center text-sm text-muted-foreground">{rt('noMatchRecordings')}</p>
-        : <ul className={cn('rounded-lg border border-border bg-card/60 divide-y divide-border', problem && 'opacity-50')}>
-            {found.map(r => <Row key={r.id} r={r} onPlay={() => setAsked(r)} />)}
-          </ul>}
+        : <>
+            {seen.length > 0 && <Rows list={seen} dim={!!problem} onPlay={setAsked} />}
+            {attempts.length > 0 && (
+              <details className="mt-3 text-xs text-muted-foreground">
+                <summary className="w-fit cursor-pointer hover:text-foreground">{rt('attempts', { n: attempts.length })}</summary>
+                <p className="mt-1.5 mb-3">{rt('attemptsText')}</p>
+                <Rows list={attempts} dim={!!problem} onPlay={setAsked} />
+              </details>
+            )}
+          </>}
       {lists.length > 0 && (
         <div className="mt-4 text-xs text-muted-foreground">
           <p>{rt('lists')}</p>
@@ -76,6 +84,20 @@ export function RecordingsPage({ active, onOpen }: { active: boolean; onOpen: (t
       {asked && <OpenDialog r={asked} onClose={() => setAsked(null)} onOpen={tab => { setAsked(null); onOpen(tab) }} />}
     </div>
   )
+}
+
+function Rows({ list, dim, onPlay }: { list: Recording[]; dim: boolean; onPlay: (r: Recording) => void }) {
+  return <ul className={cn('rounded-lg border border-border bg-card/60 divide-y divide-border', dim && 'opacity-50')}>{list.map(r => <Row key={r.id} r={r} onPlay={() => onPlay(r)} />)}</ul>
+}
+
+/** Why there was nothing to see, in a few words. The device has signed it, and with "app:" before it only that the app says so. */
+const NOTHING: Record<string, 'nothingLogin' | 'nothingLate' | 'nothingNo' | 'nothingNobody'> = {
+  login: 'nothingLogin', 'login-kind': 'nothingLogin', account: 'nothingLogin', password: 'nothingLogin', restricted: 'nothingLogin', 'no-right': 'nothingLogin',
+  'not-opened': 'nothingLate', time: 'nothingLate', refused: 'nothingNo', 'no-answer': 'nothingNobody', nobody: 'nothingNobody',
+}
+function nothing(signed: string) {
+  const code = signed.replace(/^app:/, ''), why = rt(NOTHING[code] ?? (['closed', 'ended', 'withdrawn', 'shut-down'].includes(code) ? 'nothingEnded' : 'nothingOther'))
+  return code === signed ? why : rt('nothingSaid', { why })
 }
 
 function Row({ r, onPlay }: { r: Recording; onPlay: () => void }) {
@@ -91,6 +113,7 @@ function Row({ r, onPlay }: { r: Recording; onPlay: () => void }) {
       </div>
       <div className="min-w-0 text-xs">
         <p className="truncate tabular-nums">{dateTime(r.began)} <span className="text-muted-foreground">· {length((r.until - r.began) * 1000)}</span></p>
+        {r.nothing && <p className="mt-0.5 text-[11px] text-muted-foreground">{nothing(r.nothing)}</p>}
         {r.state !== 'complete' && (
           <p className={cn('mt-0.5 text-[11px]', missing ? 'text-destructive font-medium' : r.state === 'runs' ? 'text-success' : 'text-warning')}>
             {missing ? rt(r.state === 'cleared' ? 'stateCleared' : 'stateMissing') : r.state === 'runs' ? rt('stateRuns') : rt('stateIncomplete')}

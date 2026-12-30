@@ -228,6 +228,10 @@ func (c *Control) needs(at []netip.Addr, port uint16) (list []papers.Need, found
 	}
 	space, err := freeSpace(h.State)
 	list = append(list, need(papers.NeedDisk, err == nil && space >= papers.FreeDisk, true, fmt.Sprintf("%d GB free", space>>30), fmt.Sprintf("Recordings need %d GB. Make room, or give this machine a larger disk", papers.FreeDisk>>30)))
+	if os.Getenv("PROIDENTITY_WG_INPUT_FILTER") == "off" {
+		list = append(list, need(papers.NeedFilter, false, false, "PROIDENTITY_WG_INPUT_FILTER=off: everybody in the VPN reaches every port of this server, also those of remote management",
+			"Take this line out of "+settingsFile(h.Containers)+", and run: sudo proidentity restart"))
+	}
 	if is = "version " + version; version == "" {
 		is = "this server has no program for the computers: " + trouble
 	}

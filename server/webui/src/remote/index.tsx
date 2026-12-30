@@ -52,7 +52,7 @@ const PHONES: Record<PhoneState, string> = {
   'no-key': 'enter a key first. It needs the rights "Signed approvals" and "Approval keys" in ProIdentity\'s panel, and the protection "Extra".',
   ready: 'ready.',
   rights: 'give this key the rights "Signed approvals" and "Approval keys" in ProIdentity\'s panel, and the protection "Extra".',
-  refused: 'ProIdentity doesn\'t know this key, or it is switched off there.',
+  refused: 'ProIdentity refuses this key or this server. See the protection of the key below.',
   away: 'ProIdentity doesn\'t answer now.',
 }
 

@@ -54,11 +54,40 @@ type Own interface {
 // Shows is a desk.Cast.
 type Shows interface {
 	Begin(tell func(names []string) error, whole func())
+	// Seen: somebody can see something from now on, or does something. The pictures before that are of an empty window
+	// (recording.Writer.Blank).
+	Seen()
 	Add(v any) bool // a screen.State or a screen.Picture. False: it isn't recorded any more
 	End(terminal.Ended)
 }
 
 const endTime = 5 * time.Second
+
+// Login tells a login that was refused from everything else, by the bytes between app and target: the device in between can't
+// read most of them, and the app doesn't rely on its page. With one byte more, or another kind of login, somebody may have
+// seen or done something, and in doubt somebody has. The app uses it for VNC in the same way.
+type Login struct {
+	Kind       string // of the session
+	sent, came atomic.Int64
+}
+
+// refused is how much a refused login may have. The app of VNC sends its version, the kind of login and the answer to the
+// question, exactly so much. Measured with a real Windows 11, Remote Desktop sends 2.4 KB and gets 1.7 KB, more with long names
+// and certificates, and 4.2 KB are sent before the desktop is there. A page has nothing: whoever reaches one sees it.
+var refused = map[string]struct{ sent, came int64 }{text.SessionVNC: {12 + 1 + 16, 200}, text.SessionDesktop: {3 << 10, 7 << 10}}
+
+const vncPassword = 2 // the kind of login that begins with a question of 16 bytes
+
+// Sent and Came take what passes in each direction, and say whether it was more than that.
+func (l *Login) Sent(b []byte) bool {
+	n := l.sent.Add(int64(len(b)))
+	if kind := 12 - (n - int64(len(b))); l.Kind == text.SessionVNC && kind >= 0 && kind < int64(len(b)) && b[kind] != vncPassword {
+		return true
+	}
+	return n > refused[l.Kind].sent
+}
+
+func (l *Login) Came(n int) bool { return l.came.Add(int64(n)) > refused[l.Kind].came }
 
 // Tests are faster.
 var (
@@ -84,7 +113,7 @@ func Serve(ctx context.Context, c *link.Conn, d Device) error {
 	m.Limit(sendTime)
 	ctx, stop := context.WithCancelCause(ctx)
 	defer stop(nil)
-	x := &device{Device: d, end: stop, served: make(chan struct{}), streams: newStreams(func(t link.Type, v any) error { return terminal.Send(m, t, v) })}
+	x := &device{Device: d, login: Login{Kind: d.Kind}, end: stop, served: make(chan struct{}), streams: newStreams(func(t link.Type, v any) error { return terminal.Send(m, t, v) })}
 	begun := clock.Now()
 	x.shown.Store(int64(begun))
 	whole := make(chan struct{}, 1)
@@ -197,7 +226,9 @@ type device struct {
 	shown     atomic.Int64 // when the app has last said what its window shows
 	size      [2]uint32    // of the window
 	whole     bool         // a whole picture has come. Before that nothing goes to the target
-	half      bool         // of the last picture parts are missing
+	login     Login
+	seen      atomic.Bool
+	half      bool // of the last picture parts are missing
 
 	copying sync.Mutex
 	checks  *files.Checks // of the copy that the app has announced last
@@ -215,6 +246,7 @@ func (x *device) handle(ctx context.Context, t link.Type, body []byte) error {
 		return errKind
 	}
 	if t.Files() && own && x.Files != nil && x.Files.There != nil && x.connected.Load() {
+		x.Shows.Seen() // names, too
 		return x.Files.Handle(t, body)
 	}
 	switch t {
@@ -227,7 +259,11 @@ func (x *device) handle(ctx context.Context, t link.Type, body []byte) error {
 		}
 		return x.streams.accept(body, x.allowed, func(port uint32) (net.Conn, error) {
 			if !own {
-				return x.Connect(ctx, port)
+				c, err := x.Connect(ctx, port)
+				if err != nil {
+					return nil, err
+				}
+				return &counted{c, x}, nil
 			}
 			app, here := net.Pipe()
 			go func() { x.end(x.Own.Serve(ctx, here)); close(x.served) }()
@@ -245,6 +281,9 @@ func (x *device) handle(ctx context.Context, t link.Type, body []byte) error {
 		if size != x.size {
 			x.size = size
 			x.Shows.Add(screen.State{Now: screen.Open, Monitors: []screen.Monitor{{Width: p.Width, Height: p.Height, Primary: true}}})
+		}
+		if x.login.came.Load() > 0 { // before that it shows only an empty window
+			x.sees()
 		}
 		if !x.Shows.Add(p) {
 			return &terminal.Ended{Why: terminal.WhyNoRecording}
@@ -350,9 +389,43 @@ func (x *device) handle(ctx context.Context, t link.Type, body []byte) error {
 		}
 		return nil
 	case link.End:
+		e, err := terminal.Read[terminal.Ended](body)
+		if err == nil && !own && !x.seen.Load() && slices.Contains(refusals, e.Why) {
+			return &terminal.Ended{Why: ByApp + e.Why, Detail: "the app says so"}
+		}
 		return &terminal.Ended{Why: terminal.WhyClosed, Detail: "the person has closed the window"}
 	}
 	return x.streams.handle(t, body)
+}
+
+// refusals are why it came to nothing, as only the app knows it: what the target says is encrypted.
+var refusals = []string{terminal.WhyLogin, WhyNoNLA, WhyChanged, WhyAccount, WhyPassword, WhyRestricted, WhyNoRight, WhyNotOpened}
+
+func (x *device) sees() {
+	if !x.seen.Swap(true) {
+		x.Shows.Seen()
+	}
+}
+
+// counted is the connection to a target.
+type counted struct {
+	net.Conn
+	x *device
+}
+
+func (c *counted) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	if c.x.login.Came(n) {
+		c.x.sees()
+	}
+	return n, err
+}
+
+func (c *counted) Write(b []byte) (int, error) {
+	if c.x.login.Sent(b) {
+		c.x.sees()
+	}
+	return c.Conn.Write(b)
 }
 
 // copied: the last copy that was announced is over. What no scanner has said anything about nobody has checked.

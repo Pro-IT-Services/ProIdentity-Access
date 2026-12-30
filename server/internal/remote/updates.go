@@ -270,7 +270,7 @@ func (c *Control) allUpdates() papers.Updates {
 	if p := c.agents.pack; p != nil {
 		out.Release, out.Signatures, out.Version, out.State, out.Stopped = p.Text, papers.Bytes(p.Signatures), p.Version, c.agents.Rollout.State, c.agents.Rollout.Why
 	}
-	for _, g := range c.list.Groups {
+	for _, g := range c.list.MachineGroups() {
 		x := c.updateGroup(g.ID)
 		x.Name = g.Name
 		out.Groups = append(out.Groups, x)

@@ -17,7 +17,6 @@ import (
 	"wg-client/internal/managed"
 
 	"proidentity/remote/access"
-	"proidentity/remote/approval"
 	"proidentity/remote/files"
 	"proidentity/remote/link"
 	"proidentity/remote/papers"
@@ -46,7 +45,9 @@ type Login struct {
 	Rows       int    `json:"rows"`
 	// Before is the session that has ended in the same tab. Copies that broke off with it can go on.
 	Before string `json:"before"`
-	Why    string `json:"why"` // for a critical device: one line that the others read
+	Why    string `json:"why"` // if others have to agree (Device.Critical, Device.Approval): one line that they read. By a rule at most 80 bytes
+	// Files: also those rights to copy files for which somebody has to say yes, although the session itself needs none (Device.Approval).
+	Files bool `json:"files"`
 }
 
 // Step is what happens next in a session.
@@ -88,7 +89,7 @@ type Approve struct {
 	Phone *OnPhone `json:"phone,omitempty"`
 	Other string   `json:"other,omitempty"` // this person could do it with this, too
 	Code  bool     `json:"code,omitempty"`  // with the 6 digits from the phone. The event KeyEvent asks for them
-	// With a critical device: why, and how many others have to agree. 0: this person opens it alone, and everybody
+	// If others have to agree: why, and how many. 0, with Why: this person opens a critical device alone, and everybody
 	// who may confirm changes hears of it.
 	Why    string `json:"why,omitempty"`
 	Others int    `json:"others,omitempty"`
@@ -149,6 +150,7 @@ type session struct {
 	name      string      // as the page calls it
 	before    string      // see Login
 	why       string      // the same
+	files     bool        // the same
 
 	// See files.go.
 	kind      string
@@ -183,7 +185,7 @@ func (s *Service) Connect(device string, login Login) (string, error) {
 	if !listed {
 		return "", problem(papers.CodeNotFound, nil)
 	}
-	return s.start(&session{signIn: in.Client, device: d.ID, phone: login.Phone, before: login.Before, why: login.Why, kind: text.SessionTerminal, harmless: o.Key != nil}, func(x *session) error {
+	return s.start(&session{signIn: in.Client, device: d.ID, phone: login.Phone, before: login.Before, why: login.Why, files: login.Files, kind: text.SessionTerminal, harmless: o.Key != nil}, func(x *session) error {
 		if o.Key == nil {
 			o.Password = x.password
 		}
@@ -216,8 +218,8 @@ func (s *Service) Connect(device string, login Login) (string, error) {
 
 // Watch shows a running terminal or screen, which Running has listed, live. Everything else comes
 // from Next. Nothing can be typed: this session has nothing that Input, Resize or Act could reach,
-// and the device ends it if anything comes.
-func (s *Service) Watch(id string, phone bool) (string, error) {
+// and the device ends it if anything comes. why is as in Login.
+func (s *Service) Watch(id string, phone bool, why string) (string, error) {
 	in, ok := s.host.SignIn()
 	if !ok {
 		return "", problem(codeSignedOut, nil)
@@ -231,7 +233,7 @@ func (s *Service) Watch(id string, phone bool) (string, error) {
 	if r.device == nil {
 		return "", problem(codeNoRight, nil)
 	}
-	return s.start(&session{signIn: in.Client, device: r.device.ID, watching: true, harmless: true, phone: phone}, func(x *session) error {
+	return s.start(&session{signIn: in.Client, device: r.device.ID, watching: true, harmless: true, phone: phone, why: why}, func(x *session) error {
 		c, keys, _, err := s.open(x, papers.AskSession{Kind: text.SessionWatch, Watch: r.Session}, *r.device)
 		if err != nil {
 			return gone(err)
@@ -307,11 +309,14 @@ func (s *Service) open(x *session, q papers.AskSession, d papers.Device) (c *lin
 		return nil, keys, nil, problem(code, err)
 	}
 	device := r.device(d)
-	r.onlyKey = r.list.Others(device.hash) > 0
-	critical := r.onlyKey && q.Kind != text.SessionWatch
-	switch _, may := r.list.MayOn(r.me.ID, device.place(), q.Kind); {
-	case !device.OK:
+	if !device.OK {
 		return fails(codeDevice, device.err)
+	}
+	at := device.place()
+	r.onlyKey = r.list.Others(at.Keys) > 0
+	critical := r.onlyKey && q.Kind != text.SessionWatch
+	_, may := r.list.MayOn(r.me.ID, at, q.Kind)
+	switch {
 	case !r.signs() && (critical || !r.phone()):
 		return fails(papers.CodeNoKey, nil)
 	case r.onlyKey && len(r.me.Keys) == 0 && (critical || !r.phone()):
@@ -320,16 +325,11 @@ func (s *Service) open(x *session, q papers.AskSession, d papers.Device) (c *lin
 		return fails(codeNoRight, nil)
 	case critical && !access.OnCritical(q.Kind):
 		return fails(codeCritical, nil)
+	case r.list.ByRule(r.me.ID, at, q.Kind) && !d.Rules:
+		return fails(papers.CodeOldAgent, nil)
 	}
-	var why *string
-	if critical {
-		if q.Why = strings.TrimSpace(x.why); text.CheckWhy(q.Why) != nil {
-			return fails(codeWhy, nil)
-		}
-		why = &q.Why
-	}
+	knows := d.Rules
 	var named *text.Target
-	at := device.place()
 	if target = device.target; target != nil {
 		if !target.Has(q.Kind) {
 			return fails(papers.CodeNotFound, nil)
@@ -340,17 +340,29 @@ func (s *Service) open(x *session, q papers.AskSession, d papers.Device) (c *lin
 		}
 		d, named = between, target.Named()
 	}
-	q.Abilities = r.list.Abilities(r.me.ID, at, q.Kind, target != nil)
+	q.Abilities = slices.DeleteFunc(r.list.Abilities(r.me.ID, at, q.Kind, target != nil), func(a string) bool { return !knows && r.list.ByRule(r.me.ID, at, a) }) // an old agent would refuse all of it
+	if !x.files {
+		q.Abilities = r.list.WithoutMore(r.me.ID, at, q.Kind, q.Abilities)
+	}
 	if !device.seen { // a hacked server could have put a computer of its own there
 		if q.Abilities = nil; !x.harmless && q.Kind != text.SessionScreenView { // to see it brings nothing there, and the question at the PC shows the code
 			return fails(codeNotCompared, nil)
 		}
 	}
+	asks := r.list.Asks(r.me.ID, at, q.Kind, q.Abilities...)
+	var why *string
+	if critical || len(asks.Rules) > 0 {
+		q.Why = strings.TrimSpace(x.why)
+		if text.CheckWhy(q.Why) != nil || !critical && text.CheckName(q.Why) != nil { // by a rule somebody may read it on the phone
+			return fails(codeWhy, nil)
+		}
+		why = &q.Why
+	}
 	keys = device.keys
 	var asked papers.Asked
 	l, err := s.ask(x.ended, "POST", "/v1/app/sessions", q, &asked)
 	if err != nil {
-		if critical {
+		if why != nil {
 			err = notAgain(err, papers.CodeLimit)
 		}
 		return nil, keys, nil, err
@@ -371,11 +383,7 @@ func (s *Service) open(x *session, q papers.AskSession, d papers.Device) (c *lin
 	} else if err != nil {
 		return fails(codeAsks, err)
 	}
-	place := device.hash // of the target, if there is one
-	if target != nil {
-		place = target.Stands.Keys
-	}
-	granted, err := s.approved(x, r, place, v)
+	granted, err := s.approved(x, r, asks, v)
 	if err != nil {
 		return nil, keys, nil, err
 	}
@@ -402,9 +410,9 @@ func (s *Service) open(x *session, q papers.AskSession, d papers.Device) (c *lin
 	return c, keys, target, err
 }
 
-// approved shows what is approved and asks for one touch, or waits for the phone.
-func (s *Service) approved(x *session, r *rights, place text.Hash, v text.ApprovalConnection) (granted papers.Granted, err error) {
-	path, mayPhone := "/v1/app/sessions/"+v.Session.String(), r.phone() && v.Why == nil
+// approved shows what is approved and asks for one touch, or waits for the phone. Then it waits for the others, if some have to agree.
+func (s *Service) approved(x *session, r *rights, asks access.Asks, v text.ApprovalConnection) (granted papers.Granted, err error) {
+	path, mayPhone := "/v1/app/sessions/"+v.Session.String(), r.phone() && (v.Why == nil || !r.onlyKey)
 	signs := len(r.me.Keys) > 0 || r.pc != nil && !r.onlyKey
 	phone := mayPhone && (x.phone || !signs)
 	switch {
@@ -416,10 +424,9 @@ func (s *Service) approved(x *session, r *rights, place text.Hash, v text.Approv
 		x.other = byPhone
 	}
 	show := shows(v)
-	if show.Other = x.other; !phone {
-		if v.Why != nil && !r.me.Alone {
-			show.Others = r.list.Others(place)
-		}
+	show.Other, show.Others = x.other, r.list.Lacks(asks, nil)
+	path += "/approval"
+	if !phone {
 		show.Code = s.byCode(r)
 		x.step(Step{Do: doApprove, Approve: &show})
 		yes, _, err := s.approve(x.ended, r, v, false)
@@ -427,22 +434,21 @@ func (s *Service) approved(x *session, r *rights, place text.Hash, v text.Approv
 			return granted, err
 		}
 		err = s.withCode(x.ended, yes, func(ctx context.Context) (err error) {
-			granted, err = s.othersAgree(ctx, x, r, path+"/approval", show, yes)
+			granted, err = s.othersAgree(ctx, x, r, asks, path, show, &yes)
 			return err
 		})
 		return granted, err
 	}
-	asks, err := approval.ForPhone(v, approval.Extra{Name: r.me.Name})
+	onIt, err := r.list.OnPhone(r.me.ID, v)
 	if err != nil {
 		return granted, problem(codeNoPhone, err)
 	}
-	show.Phone = onPhone(asks)
+	show.Phone = onPhone(onIt)
 	x.step(Step{Do: doApprove, Approve: &show})
-	if err := s.ring(x.ended, path+"/phone", nil); err != nil {
+	if err := s.ring(x.ended, path[:len(path)-len("/approval")]+"/phone", nil); err != nil {
 		return granted, err
 	}
-	err = s.answered(x.ended, path+"/approval", &granted)
-	return granted, err
+	return s.othersAgree(x.ended, x, r, asks, path, show, nil)
 }
 
 // step hands something to the page. If the page is slow, this waits, and with it the program
@@ -509,7 +515,7 @@ func (s *Service) lost(x *session) string {
 	var list []papers.Device
 	if _, err := s.ask(ctx, "GET", "/v1/app/devices", nil, &list); err != nil {
 		switch p, _ := errors.AsType[*Problem](err); {
-		case p == nil || p.Code == codeRelay || p.Code == codeServer:
+		case p == nil || slices.Contains([]string{codeRelay, codeBlocked, codeServer}, p.Code):
 			return whyLostServer
 		case p.Code == papers.CodeNotAllowed:
 			return terminal.WhyWithdrawn

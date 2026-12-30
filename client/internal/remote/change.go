@@ -55,6 +55,12 @@ type Warning struct {
 	Name   string `json:"name"` // of a device
 	Others int    `json:"others"`
 	Left   int    `json:"left"`
+	// With those of rules.go.
+	Who   string   `json:"who,omitempty"`
+	Kinds []string `json:"kinds,omitempty"`
+	Group string   `json:"group,omitempty"`
+	Yes   []Party  `json:"yes,omitempty"`
+	Until uint64   `json:"until,omitempty"`
 }
 
 // change is a step before somebody has confirmed it.
@@ -216,7 +222,7 @@ func (r *rights) warnings(c text.ApprovalAccess, look *beside) []Warning {
 	if added && hidden > 0 {
 		out = append(out, Warning{What: warnHidden, Left: hidden})
 	}
-	return out
+	return append(out, r.ruleWarnings(c, after, look)...)
 }
 
 // Sign asks for the touch, or the phone, for the change that the page has just shown, and sends it. On the phone

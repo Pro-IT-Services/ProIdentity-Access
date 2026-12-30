@@ -53,6 +53,19 @@ func TestParsePortSpecsRejectsEmptyList(t *testing.T) {
 	}
 }
 
+// The private port of remote management is TCP only, and a resource for the same port is the same rule.
+func TestOneProtocol(t *testing.T) {
+	have, err := clientRuleSpecs("wg0", "10.8.0.2", []Rule{{CIDR: "10.8.0.1/32", Ports: "7443", Proto: "tcp"}})
+	want := ruleKey{"10.8.0.2/32", "10.8.0.1/32", "wg0", "tcp", "7443"}
+	if _, ok := have[want]; err != nil || len(have) != 1 || !ok {
+		t.Fatalf("%v %v", have, err)
+	}
+	both, err := clientRuleSpecs("wg0", "10.8.0.2", []Rule{{CIDR: "10.8.0.1/32", Ports: "7443"}, {CIDR: "10.8.0.1/32", Ports: "7443", Proto: "tcp"}})
+	if err != nil || len(both) != 2 || !reflect.DeepEqual(both[want], have[want]) {
+		t.Fatalf("%v %v", both, err)
+	}
+}
+
 func TestIptablesCommandIncludesExactRule(t *testing.T) {
 	got := iptablesCommand("-A", "filter", "WG-VPN",
 		"-s", "192.168.212.10/32",

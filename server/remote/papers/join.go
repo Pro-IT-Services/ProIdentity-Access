@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"strings"
@@ -60,7 +61,7 @@ func CheckAddress(address string) error {
 
 // JoinLine is what an admin runs as root on the new Linux device or Mac.
 func JoinLine(address, code string, mainKey text.Pair) (string, error) {
-	return joinLine("curl -fsS %[1]s/api/v1/remote/agent/install | sudo sh -s -- %[1]s %[2]s", address, code, mainKey)
+	return joinLine("curl -fsS %[1]s/api/v1/remote/agent/install | sudo sh -s -- %[1]s %[2]s", address, code, mainKey, nil)
 }
 
 // JoinLineWindows is what an admin runs on the new Windows PC, in a PowerShell that was started as
@@ -70,19 +71,19 @@ func JoinLine(address, code string, mainKey text.Pair) (string, error) {
 //
 // Nothing but the certificate of the web server says that the script is ours. At an IP address it mostly has none that counts, so there is no line
 // (""): an installer does it, whose signature Windows checks.
-func JoinLineWindows(address, code string, mainKey text.Pair) (string, error) {
+func JoinLineWindows(address, code string, mainKey text.Pair, local []netip.AddrPort) (string, error) {
 	if serverid.IsIP(address) {
 		return "", nil
 	}
-	return joinLine("[Net.ServicePointManager]::SecurityProtocol = 'Tls12'; iex \"& { $(irm %[1]s/api/v1/remote/agent/install?system=windows) } %[1]s %[2]s\"", address, code, mainKey)
+	return joinLine("[Net.ServicePointManager]::SecurityProtocol = 'Tls12'; iex \"& { $(irm %[1]s/api/v1/remote/agent/install?system=windows) } %[1]s %[2]s\"", address, code, mainKey, local)
 }
 
-func joinLine(line, address, code string, mainKey text.Pair) (string, error) {
+func joinLine(line, address, code string, mainKey text.Pair, local []netip.AddrPort) (string, error) {
 	if err := CheckAddress(address); err != nil {
 		return "", err
 	}
 	c, err := LineCode(code, mainKey, text.ID{})
-	return fmt.Sprintf(line, address, c), err
+	return fmt.Sprintf(line, address, WithLocal(c, local)), err
 }
 
 // JoinSettings is the device's side. server comes from GET /api/v1/remote/agent/server, where
@@ -102,7 +103,7 @@ func JoinSettings(address, lineCode string, server Server) (Settings, error) {
 	if _, err := server.Working(); err != nil {
 		return Settings{}, err
 	}
-	return Settings{Address: address, Server: server, Installer: JoinID(p.code), JoinCode: p.code, Group: p.group, Secret: p.secret}, nil
+	return Settings{Address: address, Local: p.local, Server: server, Installer: JoinID(p.code), JoinCode: p.code, Group: p.group, Secret: p.secret}, nil
 }
 
 // ComputerCode is what the first computer of a person shows, and what is typed on a further one: 16 characters that the server never sees.

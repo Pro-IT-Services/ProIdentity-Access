@@ -3,6 +3,7 @@
 package remote
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"log"
@@ -24,13 +25,8 @@ import (
 // opens, joins or watches a connection.
 
 func (c *Control) Routes(open, signedIn chi.Router, who func(*http.Request) remotehook.Caller) {
-	open.Post("/remote/agent/ask", c.ask)
-	open.Get("/remote/agent/server", c.agentServer)
-	open.Get("/remote/agent/install", c.agentInstall)
-	open.Get("/remote/agent/program", c.agentProgram)
-	open.Get("/remote/agent/release", c.agentRelease)
-	open.Post("/remote/agent/steps", c.steps)
-	signedIn = signedIn.With(ownComputer(who))
+	c.agentCalls(open.With(afterwards))
+	signedIn = signedIn.With(afterwards, ownComputer(who))
 	with := func(f func(http.ResponseWriter, *http.Request, remotehook.Caller)) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) { f(w, r, who(r)) }
 	}
@@ -65,6 +61,44 @@ const (
 )
 
 var errOff = errors.New("remote management is off")
+
+// afterwards stands before every call, on 443, at the local place and over a link: the answer goes out when the call has returned. Many calls write it
+// while they hold c.mu, and whoever took no byte of it would hold everybody.
+func afterwards(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		a := &answered{ResponseWriter: w}
+		h.ServeHTTP(a, r)
+		if a.status != 0 {
+			w.WriteHeader(a.status)
+			_, _ = w.Write(a.body.Bytes())
+		}
+	})
+}
+
+type answered struct {
+	http.ResponseWriter
+	status int // 0: nothing was written, or it has gone out already
+	body   bytes.Buffer
+}
+
+func (a *answered) WriteHeader(status int) {
+	if a.status == 0 {
+		a.status = status
+	}
+}
+
+func (a *answered) Write(b []byte) (int, error) {
+	a.WriteHeader(http.StatusOK)
+	return a.body.Write(b)
+}
+
+// atOnce is only for files and the line to a device, which hold nothing meanwhile.
+func atOnce(w http.ResponseWriter) http.ResponseWriter {
+	if a, ok := w.(*answered); ok {
+		return a.ResponseWriter
+	}
+	return w
+}
 
 func reply(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json")
@@ -135,7 +169,7 @@ func (c *Control) webStatus(w http.ResponseWriter, _ *http.Request, who remoteho
 		return
 	}
 	if s := c.standing(who.Person, p); s.use {
-		out.ServerID, out.ServerName, out.Server, out.Permit = c.keys.private.Server, name, &c.keys.server, c.permit.Signed
+		out.ServerID, out.ServerName, out.Server, out.Permit, out.Local = c.keys.private.Server, name, &c.keys.server, c.permit.Signed, c.local()
 		for permission, has := range map[string]bool{papers.PermissionUse: true, papers.PermissionList: true, papers.PermissionManage: s.manages,
 			papers.PermissionEnd: s.manages || s.admin, papers.PermissionPanel: s.admin, papers.PermissionWatch: s.watch, papers.PermissionRecordings: s.recordings} {
 			if has {
@@ -194,13 +228,17 @@ func (c *Control) question(w http.ResponseWriter, r *http.Request) (k *keys, s t
 
 // ask answers the devices. Everybody can send something here, so only signatures count. A device
 // that is known here counts by its keys: strangers can't use up its place, whatever addresses they
-// have.
-func (c *Control) ask(w http.ResponseWriter, r *http.Request) {
+// have. Over its link (over isn't nil) a device asks only for itself: from there nobody could tell where somebody else has come from.
+func (c *Control) ask(w http.ResponseWriter, r *http.Request, over *device) {
 	k, s, done := c.question(w, r)
 	if k == nil {
 		return
 	}
 	defer done()
+	if asker, err := papers.Asker(k.MainKey, s); over != nil && (err != nil || asker != over.sum) {
+		refuse(w, http.StatusForbidden, papers.CodeNotAllowed, errors.New("this link belongs to another device"))
+		return
+	}
 	address := requestip.ClientIP(r)
 	var answer func() (text.Labeled, error)
 	var known text.Hash
@@ -233,6 +271,11 @@ func (c *Control) ask(w http.ResponseWriter, r *http.Request) {
 		if q, err = papers.OpenQuestion[text.QuestionCertificate](k.MainKey, s, c.publicKeyOf); err == nil {
 			known, answer = q.Keys, func() (text.Labeled, error) { return c.deviceCertificate(k, q) }
 		}
+	case text.Label(text.QuestionVPN{}):
+		var q text.QuestionVPN
+		if q, err = papers.OpenQuestion[text.QuestionVPN](k.MainKey, s, c.publicKeyOf); err == nil {
+			known, answer = q.Keys, func() (text.Labeled, error) { return c.deviceVPN(k, q, address) }
+		}
 	case text.Label(text.QuestionTunnel{}):
 		var q text.QuestionTunnel
 		if q, err = papers.OpenQuestion[text.QuestionTunnel](k.MainKey, s, c.publicKeyOf); err == nil {
@@ -252,6 +295,9 @@ func (c *Control) ask(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		refuse(w, http.StatusBadRequest, papers.CodeInvalid, err)
 		return
+	}
+	if _, err := c.isAt(known, address, address); err != nil { // its question has come through the VPN. An agent of 0.8.0 says no more than that
+		log.Printf("ERROR: remote management: %v", err)
 	}
 	c.sign(w, k, a)
 }

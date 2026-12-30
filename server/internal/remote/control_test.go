@@ -26,6 +26,7 @@ import (
 	"proidentity/internal/model"
 	"proidentity/internal/remote/host"
 	"proidentity/internal/remote/store"
+	"proidentity/internal/remotehook"
 	"proidentity/internal/wireguard"
 	"proidentity/remote/appside"
 	"proidentity/remote/attest"
@@ -80,18 +81,29 @@ type machine struct {
 	c       *Control
 	l       *local.Listener
 	links   *net.UnixListener
+	door    *http.Server
 	vpn     fakeVPN
 	people  *fakePeople
-	maker   *softkey.Maker // of the security keys that count here
-	first   *client.App    // the first admin, "somebody", who has set it up
-	alone   bool           // there is no second person who may confirm changes. Otherwise "second" agrees to everything
-	one     bool           // the company chooses one admin at the set-up
+	maker   *softkey.Maker    // of the security keys that count here
+	first   *client.App       // the first admin, "somebody", who has set it up
+	alone   bool              // there is no second person who may confirm changes. Otherwise "second" agrees to everything
+	one     bool              // the company chooses one admin at the set-up
 	pc      *appside.Computer // the first admin has no security key, and confirms with the codes of codes
 	codes   *fakeCodes
 	mainKey appside.MainKey
 }
 
-type fakeVPN struct{ names *[]string }
+type fakeVPN struct {
+	names  *[]string
+	opened *atomic.Pointer[remotehook.Opening]
+}
+
+func (v fakeVPN) Open(o remotehook.Opening) error {
+	if v.opened != nil {
+		v.opened.Store(&o)
+	}
+	return nil
+}
 
 func (v fakeVPN) All() (list []*wireguard.ServerInstance) {
 	for _, n := range *v.names {
@@ -105,7 +117,7 @@ func newMachine(t *testing.T) *machine {
 	if os.Getuid() != 0 {
 		t.Skip("needs root")
 	}
-	m := &machine{t: t, folder: child.Folder(t), program: child.Program(t), vpn: fakeVPN{&[]string{}}, people: &fakePeople{}, codes: &fakeCodes{which: map[string]string{}, used: map[string]bool{}}, maker: softkey.NewMaker("Software")}
+	m := &machine{t: t, folder: child.Folder(t), program: child.Program(t), vpn: fakeVPN{&[]string{}, new(atomic.Pointer[remotehook.Opening])}, people: &fakePeople{}, codes: &fakeCodes{which: map[string]string{}, used: map[string]bool{}}, maker: softkey.NewMaker("Software")}
 	check(t, os.Mkdir(filepath.Join(m.folder, "state"), 0o700))
 	m.start()
 	return m
@@ -139,6 +151,8 @@ func (m *machine) start() {
 	links, err := local.ListenAny("unix", local.LinkPath(c.host.Run))
 	check(m.t, err)
 	m.l, m.links = l, links
+	m.door, err = c.openDoor(c.host.Run, filepath.Join(m.folder, "https.pem"))
+	check(m.t, err)
 	if err := c.load(c.host); m.damaged {
 		c.pause(err)
 	} else {
@@ -159,6 +173,7 @@ func (m *machine) start() {
 func (m *machine) stop() {
 	m.l.Close()
 	m.links.Close()
+	m.door.Close()
 	m.c.mu.Lock()
 	defer m.c.mu.Unlock()
 	for raw := range m.c.links {

@@ -117,7 +117,7 @@ func TestPhones(t *testing.T) {
 	}
 	// So far it gives her nothing, and she can't let it in herself.
 	one := m.find(boss, "SRV-ONE")
-	refused(t, papers.CodeNoKey, carla.Call("POST", "/v1/app/sessions", papers.AskSession{Agent: one.ID, Kind: text.SessionTerminal}, nil))
+	refused(t, papers.CodeNotFound, carla.Call("POST", "/v1/app/sessions", papers.AskSession{Agent: one.ID, Kind: text.SessionTerminal}, nil))
 	if err := carla.LetPhoneIn(t.Context(), code, nil); err == nil {
 		t.Error("carla lets herself in")
 	}
@@ -548,6 +548,9 @@ func TestPhoneTakesAway(t *testing.T) {
 	add(pi.Phone(carlas.User))
 	check(t, second.Answer(t.Context(), boss.List.Number, true))
 	boss.Second = second
+	check(t, boss.Change(t.Context(), func(c *text.ApprovalAccess) { // without any right she would have no page
+		c.Grants = []text.AccessGrant{{Who: access.PersonName("u3"), Group: boss.List.Groups[0].ID, Kinds: []string{text.SessionWatch}}}
+	}, nil))
 
 	carla.ByPhone = true
 	shown, err := rings(t, pi, carlas, "denied", func() error { return carla.RemovePhone(t.Context(), code) })

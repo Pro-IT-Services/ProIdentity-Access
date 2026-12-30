@@ -102,7 +102,7 @@ func oldDatabase(t *testing.T) (*sqlx.DB, []secret) {
 		}
 	}
 	d.MustExec("INSERT INTO wg_servers (id, name, endpoint, interface_name, private_key, public_key, subnet, external) VALUES ('external', 'x', 'x', 'wg9', '', 'public', '10.9.0.0/24', 1)")
-	for _, name := range []string{PushAPIKey, ProfileKey} {
+	for _, name := range []string{PushAPIKey, PushProtection, ProfileKey} {
 		d.MustExec("INSERT INTO settings (`key`, `value`) VALUES (?, ?)", name, "SECRET-"+name)
 		add(Setting, name, "SECRET-"+name)
 	}

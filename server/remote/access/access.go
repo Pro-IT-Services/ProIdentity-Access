@@ -409,24 +409,24 @@ func (l List) Counts(person string, key text.Hash) bool {
 		l.Settings.Phones && slices.ContainsFunc(Phones(p), func(k approval.PhoneKey) bool { return k.ID() == key })
 }
 
-// May says whether a person has this right on all devices of a group, alone or through a role. An access
+// May says whether a person has this right on all devices of a group, alone or through a role. A rule or an access
 // for a limited time doesn't count here: whoever decides about one device asks MayOn. It doesn't open
-// anything: for a connection see Allows. kind is also text.RightDirect and an ability.
-func (l List) May(person string, group text.ID, kind string) bool {
+// anything: for a connection see Allows. kinds are also text.RightDirect and an ability. Several: one right has to give all of them.
+func (l List) May(person string, group text.ID, kinds ...string) bool {
 	if _, ok := l.Person(person); !ok {
 		return false
 	}
 	return slices.ContainsFunc(l.Grants, func(g text.AccessGrant) bool {
-		return g.Group == group && gives(g.Kinds, kind) && (g.Who == PersonName(person) || slices.ContainsFunc(l.Roles, func(r text.AccessRole) bool {
-			return g.Who == RoleName(r.ID) && slices.Contains(r.People, person)
-		}))
+		return g.Group == group && !HoldsRule(group) && gives(g.Kinds, kinds...) && l.is(person, g.Who)
 	})
 }
 
-// gives says whether one of these rights is enough for a kind of session.
-func gives(rights []string, kind string) bool {
-	return slices.Contains(rights, kind) || kind == text.SessionScreenView && slices.Contains(rights, text.SessionScreen) ||
-		kind == text.SessionVNC && slices.Contains(rights, text.SessionDesktop)
+// gives says whether these rights are enough for each of these kinds.
+func gives(rights []string, kinds ...string) bool {
+	return !slices.ContainsFunc(kinds, func(kind string) bool {
+		return !(slices.Contains(rights, kind) || kind == text.SessionScreenView && slices.Contains(rights, text.SessionScreen) ||
+			kind == text.SessionVNC && slices.Contains(rights, text.SessionDesktop))
+	})
 }
 
 // Device reads what somebody has confirmed about a device: its keys, name and group. The bytes may

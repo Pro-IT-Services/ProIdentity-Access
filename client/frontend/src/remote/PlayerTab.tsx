@@ -312,6 +312,7 @@ function words(m: Mark, before?: Mark): string {
     case 'allowed': return rt('noteAllowed')
     case 'direct': return rt('noteDirect')
     case 'warned': return rt('noteWarned')
+    case 'local': return rt('noteLocal')
     case 'refused': return rt('noteRefused')
     case 'no-answer': return rt('noteNoAnswer')
     case 'nobody': return rt('noteNobody')

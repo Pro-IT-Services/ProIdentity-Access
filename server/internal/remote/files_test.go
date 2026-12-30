@@ -28,6 +28,7 @@ func TestFiles(t *testing.T) {
 	m := startAll(t)
 	desk := &fakedesk.Screen{Folder: t.TempDir()}
 	m.runsAs("PC-ONE", func(a *agent.Agent) { a.Screen = desk.Open })
+	m.windows("PC-ONE")
 	boss, carla := m.boss(), m.newcomer("u3")
 	m.lets(carla, false, text.SessionScreen, text.AbilityCopyTo)
 	d := m.find(carla, "PC-ONE")

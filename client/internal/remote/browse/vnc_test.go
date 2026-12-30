@@ -42,9 +42,9 @@ func through(t *testing.T, p *Proxy, to string) (net.Conn, error) {
 // The browser of the window for VNC gets our page and one web socket, and nothing else of this computer or of
 // the network.
 func TestVNC(t *testing.T) {
-	over := make(chan bool, 2)
+	over, opened := make(chan bool, 2), make(chan bool, 2)
 	files := fstest.MapFS{VNCPage: {Data: []byte("our page")}, "assets/vnc.js": {Data: []byte("script")}, "index.html": {Data: []byte("the app")}}
-	p, err := NewVNC(Screen{Address: "192.0.2.20", Files: files, Words: map[string]string{"logIn": "Prihlásiť"}, Over: func(refused bool) { over <- refused }, Dial: func(context.Context) (net.Conn, error) {
+	p, err := NewVNC(Screen{Address: "192.0.2.20", Files: files, Words: map[string]string{"logIn": "Prihlásiť"}, Open: func() { opened <- true }, Over: func(refused bool) { over <- refused }, Dial: func(context.Context) (net.Conn, error) {
 		here, there := net.Pipe()
 		go func() {
 			_, _ = io.WriteString(there, "RFB 003.008\n")
@@ -103,6 +103,9 @@ func TestVNC(t *testing.T) {
 	}
 	if again := ask(here, "GET /vnc"); !strings.HasPrefix(again, "HTTP/1.1 410") {
 		t.Errorf("a second connection: %q", again)
+	}
+	if got := ask(here, "POST /open"); !strings.HasPrefix(got, "HTTP/1.1 200") || len(opened) != 1 {
+		t.Errorf("nobody hears that VNC is open: %q", got)
 	}
 	if got := ask(here, "POST /refused"); !strings.HasPrefix(got, "HTTP/1.1 200") {
 		t.Errorf("%q", got)

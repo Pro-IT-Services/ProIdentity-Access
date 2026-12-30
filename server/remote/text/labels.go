@@ -330,6 +330,13 @@ type QuestionTunnel struct {
 	Proof   Hash // tunnel.Prove: it has the private half of its key for the tunnel
 }
 
+// QuestionVPN is asked by an accepted device that is connected with a VPN of this server: so its server opens the private port for it there,
+// also if the person at it has no right to remote management.
+type QuestionVPN struct {
+	QuestionHead
+	Address string // its own one in the VPN
+}
+
 type QuestionPapers struct {
 	QuestionHead
 	Newest []PaperNumber
@@ -390,6 +397,7 @@ func (QuestionJoin) label() string           { return "proidentity-access/questi
 func (QuestionStatus) label() string         { return "proidentity-access/question/status/v1" }
 func (QuestionCertificate) label() string    { return "proidentity-access/question/certificate/v1" }
 func (QuestionTunnel) label() string         { return "proidentity-access/question/tunnel/v1" }
+func (QuestionVPN) label() string            { return "proidentity-access/question/vpn/v1" }
 func (QuestionPapers) label() string         { return "proidentity-access/question/papers/v1" }
 func (QuestionRelayCheck) label() string     { return "proidentity-access/question/relay-check/v1" }
 func (QuestionUpdate) label() string         { return "proidentity-access/question/update/v1" }
@@ -467,6 +475,16 @@ type Tunnel struct {
 	Secret  []byte // locked with LockTunnelSecret
 }
 
+// AnswerVPN: "ok", or "unknown" if no VPN session has this address, or not one of this computer.
+type AnswerVPN struct{ AnswerHead }
+
+// AnswerHere is the first word of a server at a local address, before anything is asked there: whoever has the key of this very HTTPS
+// certificate is the server. Keys is what the question had in place of an asker's: "for" (papers.HereQuery).
+type AnswerHere struct {
+	AnswerHead
+	Certificate Hash // SHA-256 of the certificate
+}
+
 type AnswerPapers struct {
 	AnswerHead
 	Papers []Signed
@@ -509,6 +527,8 @@ func (AnswerJoin) label() string           { return "proidentity-access/answer/j
 func (AnswerStatus) label() string         { return "proidentity-access/answer/status/v1" }
 func (AnswerCertificate) label() string    { return "proidentity-access/answer/certificate/v1" }
 func (AnswerTunnel) label() string         { return "proidentity-access/answer/tunnel/v1" }
+func (AnswerVPN) label() string            { return "proidentity-access/answer/vpn/v1" }
+func (AnswerHere) label() string           { return "proidentity-access/answer/here/v1" }
 func (AnswerPapers) label() string         { return "proidentity-access/answer/papers/v1" }
 func (AnswerRelayCheck) label() string     { return "proidentity-access/answer/relay-check/v1" }
 func (AnswerUpdate) label() string         { return "proidentity-access/answer/update/v1" }
@@ -705,8 +725,8 @@ type ApprovalRefuse struct {
 }
 
 // ApprovalConnection opens exactly one session. Its one-time value comes from the device, which
-// builds this text itself and checks it. The others who have to agree to a connection with a critical
-// device sign the very same text: it says who connects, and whose key has signed it says the rest.
+// builds this text itself and checks it. The others who have to agree to a connection, with a critical
+// device or by an AccessRule, sign the very same text: it says who connects, and whose key has signed it says the rest.
 type ApprovalConnection struct {
 	MainKey  Fingerprint
 	Session  ID
@@ -724,7 +744,7 @@ type ApprovalConnection struct {
 	Access    uint64 // number of the newest ApprovalAccess that the app knows. A device with an older one loads it first
 	Asked     uint64
 	Until     uint64  // the session lasts from Asked to Until at most
-	Why       *string // one line of the person, exactly with a critical device (CheckWhy)
+	Why       *string // one line of the person, exactly if others have to agree: with a critical device or by an AccessRule (CheckWhy)
 	OneTimeValue
 }
 
@@ -868,6 +888,16 @@ type AccessLimited struct {
 	Until  uint64
 }
 
+// AccessRule is a right on one machine alone, also on one without a program of ours: what somebody may do there, and whether each connection needs
+// the yes of one of these people. In the list it is one word in the Kinds of an AccessGrant, for a group of its own in which no machine ever
+// is (access.Rule). So programs from before 0.8.1 read every step as before, and nobody gets anything there by a word that they don't know. What
+// a rule asks for lies in the same word as what it gives, so nobody can read the one without the other.
+type AccessRule struct {
+	Kinds []string // as in AccessGrant
+	Ask   bool     // each connection needs the yes of one of Yes
+	Yes   []string // "person:<id>" or "role:<id>", exactly with Ask
+}
+
 // AccessCritical is a critical device: nobody connects to it before Others people beside him have
 // agreed. 0 takes the mark away.
 type AccessCritical struct {
@@ -957,6 +987,7 @@ type FoundRDP struct {
 func (AccessDevice) label() string { return "proidentity-access/access/device/v1" }
 func (AccessTarget) label() string { return "proidentity-access/access/target/v1" }
 func (AccessFound) label() string  { return "proidentity-access/access/found/v1" }
+func (AccessRule) label() string   { return "proidentity-access/access/rule/v1" }
 
 func (ApprovalConnection) label() string    { return "proidentity-access/approval/connection/v1" }
 func (ApprovalOpenRecording) label() string { return "proidentity-access/approval/open-recording/v1" }
@@ -1111,8 +1142,25 @@ type RecordedSession struct {
 	Threat  *string // the name of the last threat that a scanner has found in its files
 }
 
+// RecordingSeen says of the same sessions whether anybody could see something in one, or has done something. What isn't in
+// here counts as seen: the session still runs, the device lost its power, or its program is older. It is a text of its own,
+// because an app of 0.8.0 takes no other form of RecordingSessions.
+type RecordingSeen struct {
+	MainKey  Fingerprint
+	Agent    ID
+	Made     uint64
+	Sessions []SeenSession
+}
+
+type SeenSession struct {
+	Session ID
+	At      uint64  // when that was, for the first time. 0: never, and the session has ended
+	Why     *string // why it has ended then, as in terminal.Ended. With reach.ByApp before it only the app says so
+}
+
 func (RecordingPiece) label() string    { return "proidentity-access/recording/piece/v1" }
 func (RecordingSessions) label() string { return "proidentity-access/recording/sessions/v1" }
+func (RecordingSeen) label() string     { return "proidentity-access/recording/seen/v1" }
 
 // Family "scan": signed by a scanner's own keys (package scan).
 

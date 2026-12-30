@@ -125,6 +125,7 @@ func (c *Control) heard(p *part, m local.Message, fds []int, err error) bool {
 				}
 			}
 		}
+		c.update() // the VPN lets nobody to a port that anybody on this server could take now
 		return false
 	}
 	p.state, p.has, p.heard = local.Message{States: m.States, Conns: m.Conns}, m.Sockets, time.Now()

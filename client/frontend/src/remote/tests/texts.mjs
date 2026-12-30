@@ -15,6 +15,7 @@ export const say = (lang, key, params) => { useLanguage.setState({ lang }); retu
 const NAMES = {
   serverText: ['keysPage'], emptyNoKey: ['keysPage'], installersText: ['devices'], lineWindowsIP: ['installPage', 'newInstaller'], ownWaitsText: ['waitingPage'], onlyKeyNone: ['keysPage'], phoneWaitsText: ['waitingPage'],
   groupNewText: ['rightsPage'], criticalTwo: ['rightsPage'], othersText: ['waitingPage'], othersTextMany: ['waitingPage'], secondText: ['waitingPage'], secondNew: ['keysPage', 'keyAdd', 'nextLost'], checkNone: ['devices'],
+  whoGroupText: ['rightsPage'], ruleMissing: ['rightsPage'], emptyAgrees: ['waitingPage'], 'alert.nobodyLeft': ['whoMay'],
   furtherText: ['waitingPage'], furtherOne: ['waitingPage'], addComputerText: ['joinMine'], joinText: ['keysPage', 'addComputer'],
   'alert.apart': ['rightsPage'], 'alert.stopped': ['installPage'], 'alert.permit': ['devices'], 'alert.codes': ['rightsPage'], 'why.busy': ['runningPage'], 'why.outside': ['serverAddress'], 'why.older-state': ['keysPage'], 'why.no-key': ['keysPage'],
   'why.too-few': ['keysPage'], 'why.one-admin': ['rightsPage'], 'why.many-asked': ['waitingPage'], 'why.last-viewer': ['keysPage'], 'why.new-codes': ['keysPage'], 'why.no-invitation': ['keysPage', 'addComputer'], 'why.file-too-large': ['download'],

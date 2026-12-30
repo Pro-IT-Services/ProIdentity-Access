@@ -380,7 +380,12 @@ func TestDownload(t *testing.T) {
 	p := saves(t, folder, func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, "hostname SWITCH-3") })
 	path := filepath.Join(folder, "switch.cfg")
 	p.until("the file", func(x News) bool { return x.Do == Saved && x.Detail == "switch.cfg" && x.Size == 17 })
-	if b, err := os.ReadFile(path); string(b) != "hostname SWITCH-3" {
+	b, err := os.ReadFile(path)
+	for n := 0; n < 50 && err != nil; n++ { // all of it is there, but the browser gives the file its name only a moment later
+		time.Sleep(100 * time.Millisecond)
+		b, err = os.ReadFile(path)
+	}
+	if string(b) != "hostname SWITCH-3" {
 		t.Errorf("%q, %v", b, err)
 	}
 	time.Sleep(time.Second)

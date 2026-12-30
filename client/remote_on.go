@@ -91,6 +91,7 @@ func withRemote(a *App, o *options.App) *options.App {
 		Drag:       explorer.Drag,
 		Desktop:    remote.StartDesktop,
 		OneKey:     oneKey != "" && trustOnly != "",
+		InVPN:      func() bool { return len(a.ManagedActiveServers()) > 0 },
 		Installed:  remote.AgentHere,
 		Install:    remote.InstallAgent,
 	}

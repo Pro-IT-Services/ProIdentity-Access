@@ -9,7 +9,8 @@ import { Input } from '@/components/ui/input'
 import { TableCell, TableRow } from '@/components/ui/table'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { remoteApi, type Installer } from './api'
-import { CopyLine, Frame, Problem, time, Two, useFresh } from './parts'
+import { CopyLine } from '@/components/CopyLine'
+import { Frame, LocalOnly, Problem, time, Two, useFresh } from './parts'
 
 /** One installer for the computers of a group. It lets nobody in: people do that in the app. */
 export default function Installers() {
@@ -173,6 +174,7 @@ function Files({ installer: i, close }: { installer: Installer; close: () => voi
         <p className="rounded-md border border-border bg-secondary/40 p-3 text-xs">
           Safer: save it in the Access app. There the app itself checks that the file is our program and leads to your server. Here you have to rely on this server.
         </p>
+        {f.local_only && <LocalOnly />}
         <p className="text-xs text-muted-foreground">For {i.computers} {i.computers === 1 ? 'computer' : 'computers'}, until {time(i.until)}. Whoever copies it gets a computer onto the list of those that wait, and no further.</p>
         <DialogFooter><Button variant="ghost" onClick={close}>Close</Button></DialogFooter>
       </DialogContent>

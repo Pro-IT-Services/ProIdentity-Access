@@ -257,11 +257,11 @@ func TestPhoneOrKey(t *testing.T) {
 		says string
 	}{
 		"a terminal":             {func(on bool) (string, error) { return a.Connect(a.idOf(srv), Login{User: "root", Phone: on}) }, "Terminal"},
-		"a screen":               {func(on bool) (string, error) { return a.Screen(a.idOf(pc), true, on, "", "") }, "See and control the screen"},
-		"a screen, only seen":    {func(on bool) (string, error) { return a.Screen(a.idOf(pc), false, on, "", "") }, "Only see the screen"},
+		"a screen":               {func(on bool) (string, error) { return a.Screen(a.idOf(pc), true, on, "", "", false) }, "See and control the screen"},
+		"a screen, only seen":    {func(on bool) (string, error) { return a.Screen(a.idOf(pc), false, on, "", "", false) }, "Only see the screen"},
 		"a terminal of a switch": {func(on bool) (string, error) { return a.Connect(id, Login{User: "admin", Phone: on}) }, "Terminal"},
 		"a page":                 {page, "Web page"},
-		"a live view":            {func(on bool) (string, error) { return a.Watch(session, on) }, "Live view"},
+		"a live view":            {func(on bool) (string, error) { return a.Watch(session, on, "") }, "Live view"},
 	} {
 		for _, on := range []bool{true, false} {
 			touches, asked := a.touches, len(p.shown)
@@ -476,17 +476,17 @@ func TestPhoneProblems(t *testing.T) {
 	for given, want := range map[string]string{papers.CodeOff: codePhoneOff, papers.CodeLimit: codePhoneLimit, papers.CodePhoneBusy: papers.CodePhoneBusy, papers.CodePhonePause: papers.CodePhonePause,
 		papers.CodePhoneAway: papers.CodePhoneAway, papers.CodeNoPhone: codeNoPhone} {
 		s.PhoneFails = papers.Error{Code: given, Error: "no", Until: 1798300000}
-		if st := a.last(must(a.Screen(a.idOf(d), true, true, "", ""))); st.Why != want || st.Detail != "1798300000" || st.Other != byKey {
+		if st := a.last(must(a.Screen(a.idOf(d), true, true, "", "", false))); st.Why != want || st.Detail != "1798300000" || st.Other != byKey {
 			t.Errorf("%s: %+v", given, st)
 		}
 	}
 	// Nobody knows whether a request was made: it isn't sent again.
 	s.PhoneFails, s.rang = papers.Error{Code: codeRelay}, 0
-	if st := a.last(must(a.Screen(a.idOf(d), true, true, "", ""))); st.Why != codeRelay || s.rang != 1 {
+	if st := a.last(must(a.Screen(a.idOf(d), true, true, "", "", false))); st.Why != codeRelay || s.rang != 1 {
 		t.Errorf("%+v after %d questions", st, s.rang)
 	}
 	// The security key works all the same.
-	if st := a.after(must(a.Screen(a.idOf(d), true, false, "", ""))); st.Do != doState {
+	if st := a.after(must(a.Screen(a.idOf(d), true, false, "", "", false))); st.Do != doState {
 		t.Errorf("%+v", st)
 	}
 	if err := a.removePhone("id-anna", a.access(t).Phones[0].ID, false); err != nil {

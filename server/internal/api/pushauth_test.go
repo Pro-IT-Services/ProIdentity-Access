@@ -38,7 +38,7 @@ func TestFindReusablePendingPushAuthReturnsPendingRequest(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	pc := pushauth.NewClientWithBaseURL("test-key", ts.URL, ts.Client())
+	pc := pushauth.NewCloud(ts.URL, nil).Client(pushauth.Account{APIKey: "test-key"})
 	pending := addPendingPushAuth("push-1", pendingPushAuth{UserID: "user-1", Purpose: "session", Context: "Connect to IPC CORP TEST", Requester: "device-a", Source: "device:device-a"}, 120)
 
 	requestID, got, ok := findReusablePendingPushAuth(context.Background(), pc, "user-1", "session", "Connect to IPC CORP TEST", "device-a")
@@ -66,7 +66,7 @@ func TestFindReusablePendingPushAuthDropsDeniedRequest(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	pc := pushauth.NewClientWithBaseURL("test-key", ts.URL, ts.Client())
+	pc := pushauth.NewCloud(ts.URL, nil).Client(pushauth.Account{APIKey: "test-key"})
 	addPendingPushAuth("push-1", pendingPushAuth{UserID: "user-1", Purpose: "session", Context: "Connect to IPC CORP TEST", Requester: "device-a", Source: "device:device-a"}, 120)
 
 	if requestID, _, ok := findReusablePendingPushAuth(context.Background(), pc, "user-1", "session", "Connect to IPC CORP TEST", "device-a"); ok {
@@ -94,7 +94,7 @@ func TestVerifyBoundPushAuthIsSingleUse(t *testing.T) {
 		_, _ = w.Write([]byte(`{"status":"approved"}`))
 	}))
 	defer ts.Close()
-	pc := pushauth.NewClientWithBaseURL("test-key", ts.URL, ts.Client())
+	pc := pushauth.NewCloud(ts.URL, nil).Client(pushauth.Account{APIKey: "test-key"})
 	addPendingPushAuth("push-ok", pendingPushAuth{UserID: "user-1", Purpose: "session", Context: "Connect", Source: "ip:1"}, 120)
 
 	results := make(chan bool, 2)
@@ -129,7 +129,7 @@ func TestVerifyBoundPushAuthKeepsPendingRequest(t *testing.T) {
 		_, _ = w.Write([]byte(`{"status":"pending"}`))
 	}))
 	defer ts.Close()
-	pc := pushauth.NewClientWithBaseURL("test-key", ts.URL, ts.Client())
+	pc := pushauth.NewCloud(ts.URL, nil).Client(pushauth.Account{APIKey: "test-key"})
 	addPendingPushAuth("push-wait", pendingPushAuth{UserID: "user-1", Purpose: "login", Context: "Admin login", Source: "ip:1"}, 120)
 
 	if approved, err := verifyBoundPushAuth(pc, "push-wait", "user-1", "login"); approved || err != nil {
@@ -153,7 +153,7 @@ func TestPendingPushAuthIsNeverSharedBetweenRequesters(t *testing.T) {
 		_, _ = w.Write([]byte(`{"status":"pending"}`))
 	}))
 	defer ts.Close()
-	pc := pushauth.NewClientWithBaseURL("test-key", ts.URL, ts.Client())
+	pc := pushauth.NewCloud(ts.URL, nil).Client(pushauth.Account{APIKey: "test-key"})
 
 	addPendingPushAuth("owner-device", pendingPushAuth{UserID: "user-1", Purpose: "login", Context: "Admin login", Requester: "device-a", Source: "device:device-a"}, 120)
 	addPendingPushAuth("owner-web", pendingPushAuth{UserID: "user-1", Purpose: "login", Context: "Admin login", Source: "ip:192.0.2.1"}, 120)

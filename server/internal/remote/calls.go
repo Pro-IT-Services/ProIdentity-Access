@@ -34,7 +34,7 @@ func (c *Control) getAccess(w http.ResponseWriter, r *http.Request, a app, p per
 	changed := c.newCodes(list, all, func(id string) bool { return id == a.Person || manages })
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	out := papers.Access{NewCodes: changed, Steps: c.access.after(after), Locked: c.access.Locked[a.Person], Recordings: c.access.Recordings[a.Person], Docker: c.host.Containers}
+	out := papers.Access{NewCodes: changed, Steps: c.access.after(after), Locked: c.access.Locked[a.Person], Recordings: c.access.Recordings[a.Person], Docker: c.host.Containers, Rules: true}
 	me := c.standing(a.Person, p)
 	for _, x := range c.access.Waiting {
 		if (me.manages || x.Person == a.Person) && (waits(x.Asked) || inWaiting(c.list, x.in)) {
@@ -53,7 +53,7 @@ func (c *Control) getAccess(w http.ResponseWriter, r *http.Request, a app, p per
 		}
 	}
 	_, listed := c.list.Person(a.Person)
-	recovers := listed || me.admin // whoever may open with the recovery file, with or without a right. Without the file it opens nothing
+	recovers := listed || me.admin // whoever may open with the recovery file, whatever his rights. Without the file it opens nothing
 	if recovers {
 		out.Recovery = c.access.Recovery
 	}
@@ -70,9 +70,12 @@ func (c *Control) getAccess(w http.ResponseWriter, r *http.Request, a app, p per
 		}
 	}
 	out.AddPhone = c.phones.state == papers.PhonesReady
+	shows := c.shows(a.Person, p)
 	for _, d := range c.setup.Agents {
 		if d.State == accepted && d.Proven > max(c.list.Number, out.Newer) {
-			out.Newer, out.NewerOn, out.NewerBy = d.Proven, d.Name, d.ProvenBy
+			if out.Newer, out.NewerOn, out.NewerBy = d.Proven, "", d.ProvenBy; shows(d, nil) {
+				out.NewerOn = d.Name
+			}
 		}
 	}
 	reply(w, out)
@@ -233,6 +236,7 @@ func (c *Control) invite(w http.ResponseWriter, r *http.Request, a app, p person
 		refuseWith(w, err)
 		return
 	}
+	c.update()
 	w.WriteHeader(http.StatusNoContent)
 }
 

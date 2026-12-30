@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"proidentity/internal/remote/store"
+	"proidentity/internal/remotehook"
 	"proidentity/remote/link"
 	"proidentity/remote/local"
 	"proidentity/remote/papers"
@@ -79,7 +80,7 @@ func (c *Control) serveLink(raw *net.UnixConn) {
 		defer c.mu.Unlock()
 		delete(c.links, raw)
 	}()
-	way.Serve(conn, c.calls(conn.Peer))
+	way.Serve(conn, byItself(afterwards(c.calls(conn.Peer))))
 }
 
 func (c *Control) keysOf(who link.Identity) (text.Pair, bool) {
@@ -127,15 +128,25 @@ func (c *Control) calls(who link.Identity) http.Handler {
 				"GET /v1/app/sessions/{id}/approval":  c.howItStands,
 				"GET /v1/app/sessions":                c.appRunning,
 				"POST /v1/app/sessions/{id}/end":      c.appEnd,
-				"POST /v1/app/sessions/{id}/scan":     c.scan, // for a session with the right to copy
+				"POST /v1/app/sessions/{id}/scan":     c.scan,    // for a session with the right to copy
 				"GET /v1/app/asks":                    c.getAsks, // everybody has only the own ones, without the right to confirm
 				"POST /v1/app/asks":                   c.askLimited,
 				"POST /v1/app/asks/{id}/refuse":       c.refuseAsk,
+				// These ask whether the connection needs this person's yes. Without that nobody hears that it waits.
+				"POST /v1/app/sessions/{id}/agree":       c.agree,
+				"POST /v1/app/sessions/{id}/agree/phone": c.agreeOnPhone,
+				"GET /v1/app/sessions/{id}/agree":        c.agreed,
+				"POST /v1/app/sessions/{id}/refuse":      c.disagree,
+
+				// What the app asks on 443 before there is a link. Then it needs the web address no more.
+				"GET /v1/app/status":       signedIn(c.webStatus),
+				"POST /v1/app/certificate": signedIn(c.appCertificate),
+				"GET /v1/app/own":          signedIn(c.own),
+				"GET /v1/app/release":      func(w http.ResponseWriter, r *http.Request, _ app, _ person) { c.agentRelease(w, r) },
+				"GET /v1/app/program":      func(w http.ResponseWriter, r *http.Request, _ app, _ person) { c.giveOut(w, r, r.FormValue("system")) },
 			},
 			mayConfirm: {
-				"POST /v1/app/sessions/{id}/agree":  c.agree,
-				"POST /v1/app/sessions/{id}/refuse": c.disagree,
-				"GET /v1/app/alerts":                c.getAlerts,
+				"GET /v1/app/alerts": c.getAlerts,
 
 				"GET /v1/app/people":                c.getPeople,
 				"POST /v1/app/people/{id}/invite":   c.invite,
@@ -189,8 +200,12 @@ func (c *Control) calls(who link.Identity) http.Handler {
 		"GET /v1/agent/access":                         c.deviceAccess,
 		"POST /v1/agent/access":                        c.takeProof,
 		"POST /v1/agent/sessions":                      c.deviceSessions,
+		"POST /v1/agent/seen":                          c.deviceSeen,
 		"POST /v1/agent/recordings":                    c.beginRecording,
 		"POST /v1/agent/recordings/{session}/{number}": c.addPiece,
+		// What it asks on 443 without a link, signed in the same way (door.go).
+		"POST /v1/agent/ask":    c.ask,
+		"GET /v1/agent/program": func(w http.ResponseWriter, r *http.Request, _ *device) { c.giveOut(w, r, r.FormValue("system")) },
 	} {
 		m.HandleFunc(call, func(w http.ResponseWriter, r *http.Request) {
 			c.mu.Lock()
@@ -212,6 +227,15 @@ func (c *Control) calls(who link.Identity) http.Handler {
 	return m
 }
 
+// signedIn is for calls that an app makes on 443, too. Over its link it is somebody by its certificate, and the sign-in behind that one was looked at
+// just now (may).
+func signedIn(f func(http.ResponseWriter, *http.Request, remotehook.Caller)) func(http.ResponseWriter, *http.Request, app, person) {
+	return func(w http.ResponseWriter, r *http.Request, a app, p person) {
+		r.RemoteAddr = a.Address
+		f(w, r, remotehook.Caller{Person: a.Person, Username: p.Username, Admin: p.Admin, TokenVersion: a.TokenVersion, Session: a.Session, Until: a.Until, SignedInOn: a.Installation, Installation: a.Installation})
+	}
+}
+
 // What a call needs. Everything else about a session or a step is decided where it happens.
 const (
 	mayUse           = "use remote management"
@@ -231,7 +255,7 @@ func (c *Control) fits(need string, a app, p person) error {
 		return &refusal{http.StatusForbidden, papers.CodeNotAllowed, "this person may not " + need}
 	}
 	if need == maySeeRecordings {
-		return c.older()
+		return c.older(false)
 	}
 	return nil
 }
@@ -244,12 +268,12 @@ func (c *Control) appEnd(w http.ResponseWriter, r *http.Request, a app, p person
 }
 
 // appRunning are all connections for those who manage access. Everybody else sees the own ones,
-// and those that this person may watch.
+// and those that this person may watch. A full admin has all of them in the panel.
 func (c *Control) appRunning(w http.ResponseWriter, _ *http.Request, a app, p person) {
 	list := c.running()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if s := c.standing(a.Person, p); !s.manages && !s.admin {
+	if !c.standing(a.Person, p).manages {
 		list = slices.DeleteFunc(list, func(r papers.Running) bool {
 			d, t := c.at(r.Agent)
 			return r.Person != a.Person && (d == nil || !c.can(a.Person, p, d, t, text.SessionWatch))
@@ -281,22 +305,30 @@ func (c *Control) may(id text.ID) (app, person, error) {
 	return a, p, err
 }
 
-// devices are all of them for people who stand in the signed list: whoever has no right on one can ask for it. The app
-// reads the rights from the list. Others get none.
-func (c *Control) devices(w http.ResponseWriter, _ *http.Request, a app, _ person) {
+// devices are those that this person's app may hear of (shows), and with nothing but what the app checks those that it needs for another
+// reason (papers.Device). The app reads the rights from the list.
+func (c *Control) devices(w http.ResponseWriter, _ *http.Request, a app, p person) {
 	list := []papers.Device{}
 	c.mu.Lock()
 	if c.on() {
-		_, all := c.list.Person(a.Person)
+		shows, recordings, reaches := c.shows(a.Person, p), c.standing(a.Person, p).recordings, map[*device]bool{}
 		outside := c.outsideNow()
-		for _, t := range c.access.targets {
-			if d, _ := c.at(t.ID); d != nil && all {
-				list = append(list, papers.Device{ID: t.ID, Name: t.Name, Connected: d.events != nil, LastSeen: d.LastSeen,
-					Entry: c.access.Entries[name(t.Stands.Keys)], Through: d.ID, Found: c.access.found(t.Stands.Keys)})
+		for _, x := range c.access.targets {
+			d, t := c.at(x.ID)
+			if d == nil || !shows(d, t) && !recordings {
+				continue
 			}
+			v := papers.Device{ID: t.ID, Name: t.Name, Connected: d.events != nil, Entry: c.access.Entries[name(t.Stands.Keys)], Through: d.ID}
+			if reaches[d] = true; shows(d, t) {
+				v.LastSeen, v.Found, v.Rules = d.LastSeen, c.access.found(t.Stands.Keys), d.Rules
+			}
+			list = append(list, v)
 		}
 		for _, d := range c.setup.Agents {
-			if d.State == accepted && all {
+			if d.State == accepted && !shows(d, nil) && (recordings || reaches[d]) {
+				list = append(list, papers.Device{ID: d.ID, Name: d.Name, System: d.System, Connected: d.events != nil, Entry: c.access.Entries[name(d.sum)]})
+			}
+			if shows(d, nil) {
 				agent := c.agents.Devices[name(d.sum)]
 				if agent == nil {
 					agent = &runsNow{}
@@ -307,7 +339,7 @@ func (c *Control) devices(w http.ResponseWriter, _ *http.Request, a app, _ perso
 				}
 				list = append(list, papers.Device{ID: d.ID, Name: d.Name, Computer: d.Computer, System: d.System, Version: d.Version, Agent: agent.Version, Gone: agent.Gone,
 					Connected: d.events != nil, LastSeen: d.LastSeen, Keys: d.Keys, Entry: c.access.Entries[name(d.sum)], Desktop: d.can.Desktop,
-					Outside: d.events != nil && outside[d.ID], Blocked: d.isBlocked(), Shut: shut})
+					Outside: d.events != nil && outside[d.ID], Way: d.way(outside), Blocked: d.isBlocked(), Shut: shut, Rules: d.Rules})
 			}
 		}
 	}
@@ -337,6 +369,7 @@ func (c *Control) events(w http.ResponseWriter, r *http.Request, d *device) {
 	s := &stream{list: make(chan papers.Event, 32), ended: make(chan struct{})}
 	c.connected(d, s)
 	defer c.disconnected(d, s)
+	w = atOnce(w)
 	w.Header().Set("Content-Type", "application/x-ndjson")
 	w.WriteHeader(http.StatusOK)
 	flush := http.NewResponseController(w)
@@ -372,7 +405,7 @@ func (c *Control) connected(d *device, s *stream) {
 	if d.events != nil {
 		d.events.stop()
 	}
-	d.events, d.can, d.blockedAt = s, papers.Can{}, 0 // it says it anew over each link
+	d.events, d.can, d.Rules, d.blockedAt = s, papers.Can{}, false, 0 // it says it anew over each link
 	c.seen(d)
 }
 
@@ -385,8 +418,24 @@ func (c *Control) says(w http.ResponseWriter, r *http.Request, d *device) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	d.can = can
+	if d.can = can; d.Rules != can.Rules { // it stays while it is away, so that the app needn't guess then
+		d.Rules = can.Rules
+		c.seen(d)
+	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// way is how a device is connected now, for a word on the page. Whether it is outside, the tunnel says, and the rest only the device itself.
+func (d *device) way(outside map[text.ID]bool) string {
+	switch {
+	case d.events == nil:
+		return ""
+	case outside[d.ID]:
+		return papers.WayOutside
+	case d.can.Way == papers.WayLocal, d.can.Way == papers.WayVPN:
+		return d.can.Way
+	}
+	return ""
 }
 
 func (c *Control) disconnected(d *device, s *stream) {

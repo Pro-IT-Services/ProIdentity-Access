@@ -24,29 +24,15 @@ const (
 	enrolRecheck = 200 * time.Millisecond
 )
 
+// enrolTurns belong to the service: the limit is per address and not per key, so a new
+// key shares it.
+// enrolTurns belong to the service: the limit is per address and not per key, so a
+// new key shares it.
 type enrolTurns struct {
 	mu      sync.Mutex
 	calls   []time.Time // within the window
 	waiting int         // people, not the background check
 	closed  time.Time   // ProIdentity said not to call before
-}
-
-var (
-	enrolTurnsMu sync.Mutex
-	enrolTurnsOf = map[string]*enrolTurns{}
-)
-
-// enrolTurnsAt returns the counter for the service at url. The limit is per
-// address and not per key, so a new key shares it. There is one service.
-func enrolTurnsAt(url string) *enrolTurns {
-	enrolTurnsMu.Lock()
-	defer enrolTurnsMu.Unlock()
-	t := enrolTurnsOf[url]
-	if t == nil {
-		t = &enrolTurns{}
-		enrolTurnsOf[url] = t
-	}
-	return t
 }
 
 // next takes a turn if there is one, or returns how long to wait before asking
@@ -128,12 +114,12 @@ func (t *enrolTurns) close(d time.Duration) {
 // limit is shared with whatever else uses this address) holds everyone back for
 // as long as ProIdentity asked for, and always says how long that is.
 func (c *Client) enrolment(ctx context.Context, background bool, payload, out any) error {
-	if err := c.enrolments.take(ctx, background); err != nil {
+	if err := c.cloud.enrolments.take(ctx, background); err != nil {
 		return err
 	}
-	_, _, err := c.do(ctx, http.MethodPost, "/api/v1/sp/totp/enrollments", payload, out)
+	err := c.Call(ctx, http.MethodPost, "/sp/totp/enrollments", payload, out)
 	if wait, limited := RateLimited(err); limited {
-		c.enrolments.close(wait)
+		c.cloud.enrolments.close(wait)
 	}
 	return err
 }

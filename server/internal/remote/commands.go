@@ -226,7 +226,7 @@ func (c *Control) status() (text string, code int) {
 		}
 		fmt.Fprintf(&b, "\n  Devices: %d, %d connected, %d waiting%s\n  People with a security key: %d, with a phone: %d, with the code from the phone: %d\n  Connections: %d, live views: %d\n  Recordings: %d\n  Code of the main key: %s",
 			n[accepted], n["connected"], n[waiting], reached, keys, phones, computers, open, watched, len(c.recordings.facts()), c.keys.code())
-		if err := c.older(); err != nil {
+		if err := c.older(true); err != nil {
 			code = 1
 			b.WriteString("\n  " + err.Error())
 		}

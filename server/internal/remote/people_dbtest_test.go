@@ -4,6 +4,7 @@ package remote
 
 import (
 	"errors"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -52,6 +53,13 @@ func TestPersonInTheDatabase(t *testing.T) {
 	if err != nil || len(all.People) != 2 || all.People[0] != (papers.Account{ID: "u1", Username: "anna", Name: "Anna Example"}) || len(all.Roles) != 2 || len(all.Roles[1].People) != 2 || len(all.Roles[0].People) != 0 {
 		t.Error(all, err)
 	}
+	d.MustExec("DELETE FROM sessions")
+	d.MustExec("INSERT INTO sessions (id, user_id, client_public_key, assigned_ip, source_ip) VALUES ('s1', 'u1', 'k', '10.8.0.7', '192.0.2.9'), ('s2', 'u1', 'k', '10.8.0.70', NULL)")
+	for a, want := range map[string][]vpnSession{"10.8.0.7": {{"s1", "192.0.2.9"}}, "10.8.0.70": {{"s2", ""}}, "10.8.0.8": nil} {
+		if got, err := (tables{db: d}).sessionsAt(netip.MustParseAddr(a)); err != nil || !reflect.DeepEqual(got, want) {
+			t.Error(a, got, err)
+		}
+	}
 	for what, change := range map[string]string{
 		"blocked":                 "UPDATE users SET is_active=0 WHERE id='u1'",
 		"deleted":                 "DELETE FROM users WHERE id='u1'",
@@ -91,18 +99,18 @@ func TestPersonInTheDatabase(t *testing.T) {
 		d.MustExec("REPLACE INTO settings (`key`, `value`) VALUES (?, ?)", storagekey.PushAPIKey, value)
 	}
 	d.MustExec("DELETE FROM settings WHERE `key`=?", storagekey.PushAPIKey)
-	if k, err := at.apiKey(); k != "" || err != nil {
-		t.Error("no key:", k, err)
+	if a, err := at.proIdentity(); a.APIKey != "" || err != nil {
+		t.Error("no key:", a, err)
 	}
 	sealed, err := key.Seal(storagekey.Setting, storagekey.PushAPIKey, []byte("pi_live_test"))
 	check(t, err)
 	set(sealed)
-	if k, err := at.apiKey(); k != "pi_live_test" || err != nil {
-		t.Error("the key:", k, err)
+	if a, err := at.proIdentity(); a.APIKey != "pi_live_test" || err != nil {
+		t.Error("the key:", a, err)
 	}
 	set("pi_live_readable")
-	if k, err := at.apiKey(); k != "" || err == nil || strings.Contains(err.Error(), "pi_live") {
-		t.Error("a readable key:", k, err)
+	if a, err := at.proIdentity(); a.APIKey != "" || err == nil || strings.Contains(err.Error(), "pi_live") {
+		t.Error("a readable key:", a, err)
 	}
 	d.Close()
 	if _, err := (tables{db: d}).person(in); err == nil || errors.Is(err, errNotAllowed) {

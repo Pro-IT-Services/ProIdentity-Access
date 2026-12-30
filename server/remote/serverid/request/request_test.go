@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"proidentity/remote/internal/vectors"
+	"proidentity/remote/serverid"
 	"proidentity/remote/serverid/request"
 	"proidentity/remote/text"
 )
@@ -15,6 +16,9 @@ func TestRequest(t *testing.T) {
 	b := vectors.Must(want.Bytes())
 	got, err := request.Read(b)
 	want.Format = "proidentity-permit-request-1"
+	for _, k := range serverid.PermitKey().Own { // the owner's page, as far as this version has keys of it
+		want.Pages = append(want.Pages, k.ID())
+	}
 	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("%+v, %v", got, err)
 	}

@@ -8,7 +8,7 @@ import { Screen, type ScreenHandle } from './Screen'
 import { rt } from './texts'
 
 /** A running session of somebody else that this person watches. */
-export interface WatchOf { session: string; kind: string; name: string; through?: string; user: string; computer: string }
+export interface WatchOf { session: string; kind: string; name: string; through?: string; user: string; computer: string; why?: string /* for others who have to agree */ }
 
 /** told: the person who works has just heard it, and the picture comes a little later. */
 type Phase = { at: 'connecting' | 'told' | 'live' } | { at: 'approve'; approve: Approve } | { at: 'end'; why: string; code: number; detail: string; other?: Other }
@@ -33,7 +33,7 @@ export function WatchTab({ tab, visible, light, onChange }: {
     const run = async () => {
       let id: string
       try {
-        id = await service.Watch(tab.session, wantsPhone())
+        id = await service.Watch(tab.session, wantsPhone(), tab.why ?? '')
       } catch (e) {
         const p = problemOf(e)
         if (!gone) setPhase({ at: 'end', why: p.code, code: 0, detail: p.detail })

@@ -46,7 +46,7 @@ func TestNewerHelper(t *testing.T) {
 	uses := func() string {
 		t.Helper()
 		started = ""
-		id, err := a.Desktop(d.ID, false, "")
+		id, err := a.Desktop(d.ID, false, "", "", false)
 		if err != nil {
 			t.Fatal(err)
 		}

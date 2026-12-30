@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"proidentity/internal/pushauth"
 	"proidentity/internal/remote/phones"
 	"proidentity/internal/remote/phones/standin"
 	"proidentity/remote/approval"
@@ -124,14 +125,49 @@ func TestSomebodyBetween(t *testing.T) {
 		"nothing": func(http.ResponseWriter, []byte) {},
 	} {
 		s.Spoil = spoil
-		if _, err := s.Client().Keys(t.Context(), user); !errors.Is(err, phones.ErrUnsealed) {
+		if _, err := s.Client().Keys(t.Context(), user); !errors.Is(err, pushauth.ErrUnsealed) {
 			t.Errorf("%s: %v", what, err)
 		}
 	}
 	s.Spoil = nil
 	other := standin.New(t)
-	if _, err := phones.NewAt(s.URL, other.Roots, s.Key).Keys(t.Context(), user); err == nil {
+	if _, err := phones.New(pushauth.NewCloud(s.URL, other.Roots).Client(pushauth.Account{APIKey: s.Key})).Keys(t.Context(), user); err == nil {
 		t.Error("a key that nobody has signed whom we know")
+	}
+}
+
+// With signed requests at ProIdentity, everything here is signed, too, and the API key alone asks no phone.
+func TestSignedRequests(t *testing.T) {
+	s := standin.New(t)
+	phone, mine := s.Phone(user), pushauth.NewSigner()
+	mine.ID = "server-1"
+	s.Signers = map[string]string{mine.ID: mine.Public()}
+	r, err := approval.ForPhone(connection, approval.Extra{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	k := phone.Listed().Key
+	ids := []text.Hash{approval.PhoneKey{Public: k}.ID()}
+	if _, err := s.Client().Ask(t.Context(), user, r, ids); err == nil || len(s.Asked) > 0 {
+		t.Error("the API key alone:", err)
+	}
+	if state, _ := s.Client().Check(t.Context()); state != papers.PhonesRefused {
+		t.Error(state)
+	}
+	c := phones.New(s.Cloud().Client(pushauth.Account{APIKey: s.Key, Protection: pushauth.Protection{Signer: mine}}))
+	asked, err := c.Ask(t.Context(), user, r, ids)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Answer(asked.ID, phone, "approved")
+	if a, over, err := c.Answer(t.Context(), asked.ID); a == nil || !over || err != nil {
+		t.Error(a, over, err)
+	}
+	if state, said := c.Check(t.Context()); state != papers.PhonesReady {
+		t.Error(state, said)
+	}
+	if len(s.Signed) == 0 || len(s.Plain) > 0 {
+		t.Error(s.Signed, s.Plain)
 	}
 }
 
@@ -156,8 +192,5 @@ func TestCheck(t *testing.T) {
 	}
 	if len(s.Asked) > 0 {
 		t.Error("a phone was asked for the test")
-	}
-	if c, err := phones.New("x"); err != nil || c == nil { // the built-in roots can be read
-		t.Error(err)
 	}
 }

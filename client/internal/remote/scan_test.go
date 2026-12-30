@@ -411,7 +411,7 @@ func TestFoldersBesideAScreen(t *testing.T) {
 	s.may("anna", mayCopyAll...)
 	writeFile(t, filepath.Join(pc.Drive, "Users", "anna", "report.txt"), "there")
 	a := s.app(t, "anna")
-	id, err := a.Screen(a.idOf(d), true, false, "", "")
+	id, err := a.Screen(a.idOf(d), true, false, "", "", false)
 	if err != nil {
 		t.Fatal(err)
 	}

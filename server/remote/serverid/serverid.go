@@ -1,22 +1,26 @@
 // Package serverid says whether a server has a permit, and to which addresses an installer or agent may go (MayGo). The permit is a file that
-// the makers of ProIdentity Access have signed for one installation, and at most one domain, with their release key (Keys). Nobody has to ask
-// anybody for it, so it works without internet.
+// the makers of ProIdentity Access have signed for one installation, and at most one domain (Keys). Nobody has to ask anybody for it, so it
+// works without internet.
 //
 // Every agent and app decides for itself. A server can bring its permit along, but nothing it says about itself counts.
 package serverid
 
 import (
+	"crypto/mldsa"
 	"crypto/sha256"
 	_ "embed"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"proidentity/remote/relsig"
 	"proidentity/remote/sign"
 	"proidentity/remote/text"
+	"proidentity/remote/webauthn"
 )
 
 const (
@@ -182,16 +186,83 @@ func AlertDue(until, last, now uint64) bool {
 // Keys say who may sign permits.
 type Keys struct {
 	Release relsig.Public // the release key, both halves. It signs permits under a label of their own
-	Own     text.Pair     // a key only for permits (permit-key.json). There is none yet, then it is zero, and nothing is ever signed by that
+	Own     []PageKey     // security keys of the owner that sign only permits, at most MaxOwn
+}
+
+// MaxOwn: two on the owner's page for permits, and two more while he changes them.
+const MaxOwn = 4
+
+// PageKey is a security key with which the owner gives permits on his page (scripts/permitweb), together with the half that the machine with this
+// page has. A permit needs both.
+type PageKey struct {
+	Page string    `json:"page"` // https://permits.example.com. The security key signs for no other one
+	Keys text.Pair `json:"keys"` // PQ: the machine's half. Classic: the security key
+}
+
+// ID is the short code of it, which the page shows, too.
+func (k PageKey) ID() string {
+	h := sha256.Sum256(slices.Concat([]byte("proidentity-permit-page-key-v1\n"+k.Page+"\n"), k.Keys.PQ[:], k.Keys.Classic[:]))
+	return text.ShortCode(h)
+}
+
+// check says whether this could ever give a permit. Without https anybody on the way could show another page, and "localhost" is the name of every
+// program on a computer. So a page that somebody only tries out signs nothing that counts.
+func (k PageKey) check() error {
+	name, e1 := webauthn.Name(k.Page)
+	domain, e2 := Name(name)
+	_, _, e3 := sign.Parse(k.Keys)
+	if e1 != nil || e2 != nil || domain != name || !strings.HasPrefix(k.Page, "https://") {
+		return errors.New("serverid: this page can't give permits")
+	}
+	return e3
+}
+
+// open checks both signatures under a permit. The classic one is that of a security key, over exactly this text: its challenge is the text's SHA-256.
+func (k PageKey) open(s text.Signed) error {
+	if err := k.check(); err != nil {
+		return err
+	}
+	pq, _, err := sign.Parse(k.Keys)
+	if err != nil {
+		return err
+	}
+	if err := mldsa.Verify(pq, s.Text, s.PQ[:], &mldsa.Options{}); err != nil {
+		return fmt.Errorf("serverid: %w", err)
+	}
+	classic, err := webauthn.Read(s.Classic)
+	if err != nil {
+		return err
+	}
+	challenge := sha256.Sum256(s.Text)
+	return webauthn.Check(k.Page, k.Keys.Classic, challenge[:], classic)
+}
+
+// FromPage is the file permit-key.json as the owner's page writes it. A new one simply takes the place of the old one: it always has everything.
+type FromPage struct {
+	Keys      []PageKey `json:"keys"`
+	Withdrawn []uint64  `json:"withdrawn"` // permits that were taken back there
+	Earlier   []string  `json:"earlier"`   // SHA-256 of the permits whose security key counts no more, but they do
+}
+
+// Known says whether this program has all of it inside already.
+func (f FromPage) Known() bool {
+	have := Builtin()
+	return !slices.ContainsFunc(f.Keys, func(k PageKey) bool { return !slices.Contains(have.Keys, k) }) &&
+		!slices.ContainsFunc(f.Withdrawn, func(n uint64) bool { return !slices.Contains(have.Withdrawn, n) }) &&
+		!slices.ContainsFunc(f.Earlier, func(s string) bool { return !slices.Contains(have.Earlier, s) }) && len(f.Keys) == len(have.Keys)
+}
+
+// Builtin is the file that this program has inside. The page takes over from it what an older backup of its machine has forgotten.
+func Builtin() (f FromPage) {
+	if json.Unmarshal(permitKey, &f) != nil || len(f.Keys) > MaxOwn { // a test reads it, too
+		return FromPage{}
+	}
+	return f
 }
 
 // PermitKey are the keys that this program has inside. A list of release keys that comes with a release (relsig.Keys.Take) changes nothing here:
 // it comes from the very server that would show a false permit, so that one could hold it back anyway.
-func PermitKey() Keys {
-	k := Keys{Release: relsig.Builtin().Release}
-	json.Unmarshal(permitKey, &k.Own)
-	return k
-}
+func PermitKey() Keys { return Keys{Release: relsig.Builtin().Release, Own: Builtin().Keys} }
 
 // Open reads a permit that one of these keys has signed. Its label is looked at first: what the release key has signed as a release, an agent
 // or anything else is no permit, whatever its signatures say.
@@ -204,8 +275,8 @@ func (k Keys) Open(s text.Signed) (text.PermitServer, error) {
 	if slices.Contains(earlier(), hex.EncodeToString(sum[:])) {
 		return p, nil
 	}
-	if k.Own != (text.Pair{}) {
-		if p, err := sign.Open[text.PermitServer](k.Own, s); err == nil {
+	for _, own := range k.Own {
+		if own.open(s) == nil {
 			return p, nil
 		}
 	}
@@ -223,7 +294,7 @@ var earlierFile []byte
 
 func earlier() (sums []string) {
 	json.Unmarshal(earlierFile, &sums) // a test reads it, too
-	return sums
+	return append(sums, Builtin().Earlier...)
 }
 
 // The numbers of the permits that were taken back, as "relsign permit withdraw" writes them here. They count from the next version of agent, app and
@@ -234,5 +305,5 @@ var withdrawnFile []byte
 
 func withdrawn() (numbers []uint64) {
 	json.Unmarshal(withdrawnFile, &numbers) // a test reads it, too
-	return numbers
+	return append(numbers, Builtin().Withdrawn...)
 }

@@ -5,6 +5,7 @@
 package remote
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/x509"
@@ -80,6 +81,8 @@ type Host struct {
 	// Desktop starts the helper for a Remote Desktop: see desktop.go.
 	Desktop func() (*DesktopHelper, error)
 	OneKey  bool // several people may use the same security key. Only for trying it out
+	// InVPN says whether this app is connected with a VPN of the server on which the person is signed in. nil: nobody knows.
+	InVPN func() bool
 	// Installed says whether this computer has the agent, and Install puts it there: see installers.go. nil: not on this system.
 	Installed func() bool
 	Install   func(address, lineCode string, fetch Fetch) error
@@ -105,7 +108,7 @@ type Service struct {
 	running    map[string]runs
 	recordings map[string]papers.Recording
 	waiting    map[string]text.KeyAgent
-	toScan     map[string]bool // those of waiting that want to be scanners
+	toScan     map[string]bool             // those of waiting that want to be scanners
 	arrived    map[string]appside.Newcomer // by the hash of their keys: these can be let in at once
 	installers map[string]papers.Installer
 	newKeys    map[string]papers.WaitingKey
@@ -192,6 +195,10 @@ const (
 	codeOlder     = "older-state" // the server was put back to one, and a device knows a newer access list
 	codeAsks      = "asks"        // the server wants something else signed than the person wants
 	codeMemory    = "memory"      // remote.json or the app's own key can't be read
+
+	// The same as codeRelay or codeTunnel, although the VPN of this server is connected (unreached).
+	codeBlocked = "relay-blocked" // there the port is open for this person
+	codeShut    = "relay-right"   // there it isn't, because this person has no right any more
 )
 
 // State is what the page shows before anything else.
@@ -209,6 +216,8 @@ type State struct {
 	End     bool `json:"end"`
 	// Own: the company lets this person add this computer, and it isn't there yet. Also for people with no right at all.
 	Own bool `json:"own"`
+	// None: the server has said that this person has no right here, or none any more. Otherwise with an empty Show it may just be starting.
+	None bool `json:"none"`
 	// Docker: the server runs in containers, so root types another line there.
 	Docker bool `json:"docker"`
 	// FileHere: the recovery file lies on this same computer.
@@ -226,15 +235,77 @@ func (s *Service) State() (State, error) {
 		return State{}, nil
 	}
 	status, st, err := s.status(in)
+	go s.signedIn(in)
 	if status != nil && status.State == papers.StateOn {
-		st.Own = s.mayAdd(in)
+		st.Own, st.None = s.mayAdd(in), err == nil && st.Show == ""
 	}
 	return st, err
 }
 
+// signedIn tells the server now and then that the sign-in goes on, which only the web address can hear. Nobody waits for it: everything else has gone over
+// the link already, if there is one.
+func (s *Service) signedIn(in SignIn) {
+	if s.overLink(in) != nil {
+		var x papers.Status
+		_ = in.Client.Ask("/remote/status", nil, &x)
+	}
+}
+
+// overLink is the link with Control, if there is one now. It has gone the local way if there is one. While it is just being made, nobody waits here: then
+// the question goes to the web address.
+func (s *Service) overLink(in SignIn) *http.Client {
+	if !s.mu.TryLock() {
+		return nil
+	}
+	defer s.mu.Unlock()
+	if s.link == nil || s.link.Client != in.Client {
+		return nil
+	}
+	return s.link.http
+}
+
+// asksAs is a question about this sign-in: over the link h, which has the same calls, and without one, or if the server is an older one, at the web
+// address at which this person has signed in.
+func (s *Service) asksAs(in SignIn, h *http.Client, path string, body, out any) error {
+	if h != nil && onLink(h, "/v1/app"+strings.TrimPrefix(path, "/app"), body, out) == nil {
+		return nil
+	}
+	return in.Client.Ask("/remote"+path, body, out)
+}
+
+func onLink(h *http.Client, path string, body, out any) error {
+	ctx, stop := context.WithTimeout(context.Background(), askTime)
+	defer stop()
+	method, b := http.MethodGet, []byte(nil)
+	if body != nil {
+		var err error
+		method = http.MethodPost
+		if b, err = json.Marshal(body); err != nil {
+			return err
+		}
+	}
+	q, err := http.NewRequestWithContext(ctx, method, "http://control"+path, bytes.NewReader(b))
+	if err != nil {
+		return err
+	}
+	res, err := h.Do(q)
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return errors.New(res.Status)
+	}
+	return json.NewDecoder(io.LimitReader(res.Body, maxAnswer)).Decode(out)
+}
+
 func (s *Service) status(in SignIn) (*papers.Status, State, error) {
+	return s.statusOver(in, s.overLink(in))
+}
+
+func (s *Service) statusOver(in SignIn, h *http.Client) (*papers.Status, State, error) {
 	var status papers.Status
-	if err := in.Client.Ask("/remote/status", nil, &status); err != nil {
+	if err := s.asksAs(in, h, "/status", nil, &status); err != nil {
 		// A server without remote management doesn't know this call: 404, or its own page.
 		if u, ok := errors.AsType[*managed.UnavailableError](err); ok && (u.Status == 0 || u.Status >= 500) {
 			return nil, State{}, problem(codeServer, err)
@@ -354,10 +425,10 @@ func (s *Service) control(ctx context.Context) (*linked, error) {
 	if !ok {
 		return nil, problem(codeSignedOut, nil)
 	}
-	l := s.link
-	if l != nil && time.Since(l.made) > newCertificates {
-		s.dropLocked(l)
-		l = nil
+	l, old := s.link, (*linked)(nil)
+	if l != nil && time.Since(l.made) > newCertificates { // the new certificates come over the old link, if it is still there
+		l, old = nil, l
+		defer s.dropLocked(old)
 	}
 	if l != nil && l.http != nil {
 		return l, nil
@@ -367,7 +438,7 @@ func (s *Service) control(ctx context.Context) (*linked, error) {
 			return nil, r.err
 		}
 		var err error
-		if l, err = s.certificates(in); err != nil {
+		if l, err = s.certificates(in, old); err != nil {
 			if p, ok := errors.AsType[*Problem](err); ok && (p.Code == papers.CodeNotAllowed || p.Code == papers.CodeLimit) {
 				s.refused = refusal{in.Client, err, time.Now()}
 			}
@@ -381,11 +452,29 @@ func (s *Service) control(ctx context.Context) (*linked, error) {
 		if time.Since(l.made) > otherAddresses {
 			s.link = nil
 		}
-		return nil, problem(codeRelay, err)
+		return nil, s.unreached(in, err)
 	}
 	n.conn, n.http = c, way.Requests(c)
 	s.link = &n
 	return &n, nil
+}
+
+// unreached says why nobody answers. In the VPN of this server the private port is open for everybody who may use remote management, so there
+// "connect your VPN" would help nobody.
+func (s *Service) unreached(in SignIn, err error) error {
+	p := problem(codeRelay, err).(*Problem)
+	if p.Code != codeRelay && p.Code != codeTunnel || !errors.Is(err, way.NotReached) || s.host.InVPN == nil || !s.host.InVPN() {
+		return p
+	}
+	switch status, st, e := s.status(in); {
+	case e != nil:
+		return e
+	case status == nil:
+		return problem(papers.CodeOff, err)
+	case st.Show == "":
+		return &Problem{codeShut, err.Error()}
+	}
+	return &Problem{codeBlocked, err.Error()}
 }
 
 func (s *Service) dropLocked(l *linked) {
@@ -397,8 +486,12 @@ func (s *Service) dropLocked(l *linked) {
 
 // certificates asks for what the link needs. The question and the answer are signed, and go
 // over the ordinary way to the server, as this person on this registered computer.
-func (s *Service) certificates(in SignIn) (*linked, error) {
-	status, st, err := s.status(in)
+func (s *Service) certificates(in SignIn, old *linked) (*linked, error) {
+	var h *http.Client
+	if old != nil {
+		h = old.http
+	}
+	status, st, err := s.statusOver(in, h)
 	switch {
 	case err != nil:
 		return nil, err
@@ -413,15 +506,17 @@ func (s *Service) certificates(in SignIn) (*linked, error) {
 	if err != nil {
 		return nil, err
 	}
-	me, err := whoIs(in)
-	if err != nil {
+	var me account
+	if h != nil {
+		me = old.me
+	} else if me, err = whoIs(in); err != nil {
 		return nil, err
 	}
 	key, err := appKey(in.Address, me.ID)
 	if err != nil {
 		return nil, problem(codeMemory, err)
 	}
-	granted, err := askCertificates(in, working, key, me.ID)
+	granted, err := s.askCertificates(in, h, working, key, me.ID)
 	if err != nil {
 		return nil, problem(codeServer, err)
 	}
@@ -461,7 +556,7 @@ func whoIs(in SignIn) (me account, err error) {
 	return me, nil
 }
 
-func askCertificates(in SignIn, w papers.Working, key sign.Key, person string) (*text.Certificates, error) {
+func (s *Service) askCertificates(in SignIn, h *http.Client, w papers.Working, key sign.Key, person string) (*text.Certificates, error) {
 	public, err := key.Public()
 	if err != nil {
 		return nil, err
@@ -477,7 +572,7 @@ func askCertificates(in SignIn, w papers.Working, key sign.Key, person string) (
 		return nil, err
 	}
 	var reply text.Signed
-	if err := in.Client.Ask("/remote/app/certificate", signed, &reply); err != nil {
+	if err := s.asksAs(in, h, "/app/certificate", signed, &reply); err != nil {
 		return nil, coded(err)
 	}
 	a, err := papers.OpenAnswer[text.AnswerAppCertificate](w, keys, q.Random, reply)
@@ -604,7 +699,7 @@ func (s *Service) askOnce(ctx context.Context, method, path string, body, out an
 	if x, ok := out.(*later); ok {
 		if x.over = res.StatusCode != http.StatusAccepted; x.over {
 			out = x.out
-		} else if out = x.meanwhile; out == nil {
+		} else if out = x.meanwhile; out == nil || len(answer) == 0 {
 			return l, nil
 		}
 	}

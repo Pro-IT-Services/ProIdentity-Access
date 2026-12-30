@@ -22,8 +22,10 @@ var madeUp = map[string]string{
 	"sw_vers": `echo ${MACOS-27.2.1}`,
 	"sysctl":  `echo 1`,
 	"curl": `echo "curl $*" >> $ROOT/calls
+case "$*" in *${AWAY:-nobody}*) exit 7 ;; esac
+case "$*" in *${STRANGER:-nobody}*) from=$ROOT/evil ;; *) from=$ROOT/program ;; esac
 while [ "$1" != -o ]; do shift; done
-cp $ROOT/program "$2"`,
+cp $from "$2"`,
 	"dscl": `case "$2 $4" in
 "-search UniqueID") [ "$5" != 400 ] || echo "_somebody UniqueID = (400)" ;;
 "-search PrimaryGroupID") [ "$5" != 401 ] || echo "_others PrimaryGroupID = (401)" ;;
@@ -94,7 +96,7 @@ func TestMac(t *testing.T) {
 	root := t.TempDir()
 	const address = "https://vpn.example.com"
 	says, calls, err := onMac(t, root, nil, address, "CODE")
-	want := `curl -fsSk --proto =https -o TMP https://vpn.example.com/api/v1/remote/agent/program?system=darwin-arm64
+	want := `curl -fsSk --proto =https --connect-timeout 5 --speed-limit 1000 --speed-time 10 -o TMP https://vpn.example.com/api/v1/remote/agent/program?system=darwin-arm64
 agent setup https://vpn.example.com -
 code CODE
 ssh-keygen -A
@@ -130,6 +132,18 @@ agent status wait
 	}
 }
 
+// In the local network the program comes from there, and otherwise from the web address, which alone is stored. The code has the local ones. In another
+// network a stranger can have the local address, and give something else.
+func TestLocalAddress(t *testing.T) {
+	for away, from := range map[string]string{"AWAY=": "192.0.2.10:7443", "AWAY=192.0.2.10": "vpn.example.com", "STRANGER=192.0.2.10": "vpn.example.com"} {
+		_, calls, err := onMac(t, t.TempDir(), []string{away}, "https://192.0.2.10:7443,https://vpn.example.com", "CODE")
+		first, _, _ := strings.Cut(calls, "\nagent ")
+		if err != nil || !strings.HasSuffix(first, " https://"+from+"/api/v1/remote/agent/program?system=darwin-arm64") || !strings.Contains(calls, "\nagent setup https://vpn.example.com -\ncode CODE\n") {
+			t.Errorf("%s: %v\n%s", away, err, calls)
+		}
+	}
+}
+
 // Somebody types the line in a terminal that runs through the agent, and closes when it ends. The agent runs afterwards.
 func TestMacOwnTerminal(t *testing.T) {
 	root := t.TempDir()
@@ -146,11 +160,11 @@ func TestMacRefuses(t *testing.T) {
 		root := t.TempDir()
 		environment := []string{e}
 		if what == "another program" {
-			madeUp["curl"] = strings.Replace(madeUp["curl"], "$ROOT/program", "$0", 1)
+			madeUp["curl"] = strings.Replace(madeUp["curl"], "from=$ROOT/program", "from=$0", 1)
 		}
 		says, calls, err := onMac(t, root, environment, "https://vpn.example.com", "CODE")
 		if what == "another program" {
-			madeUp["curl"] = strings.Replace(madeUp["curl"], "$0", "$ROOT/program", 1)
+			madeUp["curl"] = strings.Replace(madeUp["curl"], "from=$0", "from=$ROOT/program", 1)
 		}
 		left := all(t, root)
 		for _, own := range []string{"calls", "program", "evil", " "} {

@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"proidentity/remote/link"
@@ -20,9 +21,10 @@ import (
 // The limits of section 5.5 of the design.
 const (
 	maxConns      = 4000
-	maxUnfinished = 20 // from one address, or one device in the tunnel, until both proofs are done
-	maxNew        = 60 // the same, in a minute
-	maxEach       = 8  // of one app or device
+	maxUnfinished = 20  // from one address, or one device in the tunnel, until both proofs are done
+	maxNew        = 60  // the same, in a minute
+	maxCame       = 300 // the same with those that ask for a web page (door_linux.go)
+	maxEach       = 8   // of one app or device
 
 	openingTime = 15 * time.Second
 	meetingTime = 30 * time.Second // way waits a little longer
@@ -48,9 +50,11 @@ func openKey(k *local.RelayKey) (*key, error) {
 
 // visit is what the relay notes about a connection.
 type visit struct {
-	from  string    // an address, or the device whose tunnel it is
-	ready bool      // both proofs are done
-	ids   []text.ID // the app or device, and the session. Control can cut by both
+	from  string       // an address, or the device whose tunnel it is
+	ready bool         // both proofs are done
+	ids   []text.ID    // the app or device, and the session. Control can cut by both
+	door  string       // whose place it takes, if it is somebody without a certificate, whom the relay only passes on (door_linux.go)
+	moved atomic.Int64 // the same: when he took something last
 }
 
 func (r *relay) enter(c net.Conn, device text.ID) (*key, *visit) {
@@ -74,10 +78,12 @@ func (r *relay) enter(c net.Conn, device text.ID) (*key, *visit) {
 			unfinished++
 		}
 	}
-	if r.key == nil || len(r.conns) >= maxConns || unfinished >= maxUnfinished || r.recent[v.from] >= maxNew {
+	came := "came: " + v.from
+	if r.key == nil || len(r.conns) >= maxConns || unfinished >= maxUnfinished || r.recent[v.from] >= maxNew || r.recent[came] >= maxCame {
 		return nil, nil
 	}
 	r.recent[v.from]++
+	r.recent[came]++
 	r.conns[c] = v
 	return r.key, v
 }
@@ -98,6 +104,14 @@ func (r *relay) link(raw net.Conn, device text.ID) {
 		return
 	}
 	defer r.leave(raw)
+	if device == (text.ID{}) {
+		read, web := peek(raw)
+		if web {
+			r.door(read, v)
+			return
+		}
+		raw = read
+	}
 	c, err := link.Server(context.Background(), raw, k.Config, func(who link.Identity) error {
 		if who.Role != link.App && who.Role != link.Agent {
 			return errors.New("only apps and devices connect here")

@@ -358,7 +358,7 @@ func TestCopyFromAPCGoesOn(t *testing.T) {
 		t.Fatalf("%+v", l)
 	}
 
-	p = &page{TB: t, app: a, id: must(a.Screen(a.idOf(d), true, false, p.id, ""))}
+	p = &page{TB: t, app: a, id: must(a.Screen(a.idOf(d), true, false, p.id, "", false))}
 	p.goesOn()()
 	place := c.list[0].place
 	if err := a.Take(p.id); err != nil {

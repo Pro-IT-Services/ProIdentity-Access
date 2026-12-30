@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useContext, useEffect, useState } from 'react'
 import { Monitor, Router, ScanLine, Server, ShieldCheck, ShieldPlus, ShieldQuestion } from 'lucide-react'
 import { DashboardDialog } from '../components/dashboard/DashboardDialog'
 import { Button } from '../components/ui/Button'
@@ -6,9 +6,10 @@ import { Input } from '../components/ui/Input'
 import { cn } from '../lib/cn'
 import { problemOf, service, type Access, type Device, type Devices, type Draft, type Group, type Line, type Problem, type WaitingDevice } from './api'
 import { AskChange, FormDialog, Review, useDraft } from './Changes'
-import { Code, Command, dateTime, Notice, ProblemText, Way } from './parts'
+import { AskPermit, Code, Command, dateTime, LocalOnly, Notice, ProblemText, Way } from './parts'
 import { TargetDialog } from './Target'
 import { rt } from './texts'
+import { WhoLine } from './Who'
 
 export const NEW = 'new'
 
@@ -20,7 +21,9 @@ export function NewLine({ from, onClose, onDone }: { from: Devices; onClose: () 
   const [withEset, setWithEset] = useState(false)
   const windows = kind === 'windows', scanner = kind === 'scanner', eset = scanner && withEset && !!line?.eset
   const [problem, setProblem] = useState<Problem | null>(null)
-  useEffect(() => { service.NewLine().then(setLine, e => setProblem(problemOf(e))) }, [])
+  const got = useContext(AskPermit)?.got // with a new permit there is a better line
+  useEffect(() => { service.NewLine().then(setLine, e => setProblem(problemOf(e))) }, [got])
+  const none = !scanner && !!line?.needs_permit
   const kinds = (
     <div role="radiogroup" className="mt-3 mb-4 grid grid-cols-2 gap-1 p-1 rounded-md bg-secondary/60">
       <Way icon={Server} label={rt('linuxOrMac')} active={kind === 'linux'} onClick={() => setKind('linux')} />
@@ -39,9 +42,10 @@ export function NewLine({ from, onClose, onDone }: { from: Devices; onClose: () 
         <Way icon={ShieldPlus} label={rt('withEset')} active={eset} onClick={() => setWithEset(true)} />
       </div>}
       <div className={cn(eset && 'max-h-[calc(100vh-20rem)] overflow-y-auto pr-2')}>
-      {eset ? <Eset /> : !(windows && line && !line.windows) && <p>{rt(scanner ? 'scannerText' : windows ? 'lineTextWindows' : 'lineText')}</p>}
-      {line && windows && !line.windows ? <p className="mt-3 text-foreground">{rt('lineWindowsIP')}</p> : line && <><Command key={eset ? 'eset' : kind} text={eset ? line.eset! : scanner ? line.scanner : windows ? line.windows : line.line} /><p className="mt-3 text-xs">{rt('lineUntil', { when: dateTime(line.until) })}</p></>}
-      <p className="mt-3">{rt(scanner ? 'scannerThen' : 'lineThen')}</p>
+      {none ? null : eset ? <Eset /> : !(windows && line && !line.windows) && <p>{rt(scanner ? 'scannerText' : windows ? 'lineTextWindows' : 'lineText')}</p>}
+      {none ? <ProblemText problem={{ code: 'needs-permit', detail: '' }} /> : line && windows && !line.windows ? <p className="mt-3 text-foreground">{rt('lineWindowsIP')}</p> : line && <><Command key={eset ? 'eset' : kind} text={eset ? line.eset! : scanner ? line.scanner : windows ? line.windows : line.line} /><p className="mt-3 text-xs">{rt('lineUntil', { when: dateTime(line.until) })}</p></>}
+      {!none && <p className="mt-3">{rt(scanner ? 'scannerThen' : 'lineThen')}</p>}
+      {line?.local_only && !scanner && <LocalOnly />}
       {scanner && <p className="mt-3 text-xs">{rt(eset ? 'esetOwn' : 'scannerOwn')}</p>}</div></>}
       {problem && <div className="mt-3"><ProblemText problem={problem} /></div>}
     </DashboardDialog>
@@ -134,13 +138,15 @@ export function RemoveDevice({ device: d, from, onClose, onDone }: { device: Dev
   )
 }
 
-export function ChangeDevice({ device: d, from, access, onClose, onDone }: { device: Device; from: Devices; access: Access | null; onClose: () => void; onDone: () => void }) {
+export function ChangeDevice({ device: d, from, access, onWho, onClose, onDone }: { device: Device; from: Devices; access: Access | null; onWho: () => void; onClose: () => void; onDone: () => void }) {
   const { list, groups } = from
   const [at, setAt] = useState<'form' | 'remove' | 'critical' | 'compare'>('form')
   if (at === 'compare') return <CompareNow device={d} list={list} onClose={() => setAt('form')} onDone={onDone} />
   if (at === 'remove') return <RemoveDevice device={d} from={from} onClose={() => setAt('form')} onDone={onDone} />
   if (at === 'critical') return <Critical device={d} list={list} access={access} onClose={() => setAt('form')} onDone={onDone} />
-  return <Form title={rt('changeDevice', { name: d.name })} name={d.name} group={d.group_id} groups={groups} onClose={onClose} onDone={onDone} below={d.scanner && !d.code ? undefined : d.code ? <NotCompared onClick={() => setAt('compare')} /> : <CriticalLine device={d} oneAdmin={access?.one_admin} onClick={() => setAt('critical')} />}
+  return <Form title={rt('changeDevice', { name: d.name })} name={d.name} group={d.group_id} groups={groups} onClose={onClose} onDone={onDone} below={<>
+    {d.code ? <NotCompared onClick={() => setAt('compare')} /> : !d.scanner && <CriticalLine device={d} oneAdmin={access?.one_admin} onClick={() => setAt('critical')} />}
+    {!d.scanner && <WhoLine device={d} onClick={onWho} />}</>}
     save={(name, group, newGroup) => service.SetDevice(list, d.id, name, group, newGroup)} left={<Button variant="ghost" size="sm" onClick={() => setAt('remove')}>{rt('remove')}</Button>} />
 }
 

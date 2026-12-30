@@ -31,6 +31,8 @@ main() {
 	esac
 	code=$2
 	[ "$code" != - ] || read -r code # so nobody sees it in the list of processes
+	# "https://192.0.2.10:7443,https://vpn.example.com": here this server answers at the first one, and the last one is its web address.
+	from=${1%%,*} address=${1##*,}
 	case "$(uname -s)" in
 	Darwin) mac ;;
 	*) linux ;;
@@ -46,9 +48,10 @@ main() {
 	mkdir -p "$dir"
 	new="$(mktemp "$dir/new.XXXXXX")"
 	trap 'rm -f "$new"; rmdir "$dir" 2> /dev/null || true' EXIT
-	# Its checksum decides, so the certificate of the web server doesn't matter (-k). At an IP address it mostly has none that counts.
-	curl -fsSk --proto =https -o "$new" "$1/api/v1/remote/agent/program?system=$system"
-	[ "$( (sha256sum "$new" || shasum -a 256 "$new") 2> /dev/null | cut -c 1-64)" = $sum ] || stop "The server has given another program than the released one. Nothing was done."
+	# In another network a stranger can have the local address. Whoever stops giving, or takes minutes for it there, isn't waited for.
+	most=
+	[ "$from" = "$address" ] || most="--max-time 120"
+	load "$from" $most || load "$address" || stop "The server hasn't given the released program. Nothing was done."
 	chmod 0755 "$new"
 	[ $name = proidentity-agent ] || {
 		[ ! -d /var/lib/proidentity-scanner/eset ] || eset=/var/lib/proidentity-scanner/eset # chosen before
@@ -56,7 +59,7 @@ main() {
 		tools
 	}
 	account
-	printf '%s\n' "$code" | "$new" setup "$1" - || {
+	printf '%s\n' "$code" | "$new" setup "$address" - || {
 		[ -e "$service" ] || "$new" remove > /dev/null 2>&1 || true # nothing stays of a first try
 		exit 1
 	}
@@ -69,6 +72,15 @@ main() {
 	# Never through that link: on some Macs the folder belongs to a person, and any program of his can swap it.
 	"$dir/bin/agent" status wait || true
 	after
+}
+
+# load gets the program from this address. Only its checksum decides, so the certificate of the web server doesn't matter (-k). At an IP address it
+# mostly has none that counts. A slow line is fine, one that stands still isn't.
+load() {
+	at=$1
+	shift
+	curl -fsSk --proto =https --connect-timeout 5 --speed-limit 1000 --speed-time 10 "$@" -o "$new" "$at/api/v1/remote/agent/program?system=$system" &&
+		[ "$( (sha256sum "$new" || shasum -a 256 "$new") 2> /dev/null | cut -c 1-64)" = $sum ]
 }
 
 stop() {

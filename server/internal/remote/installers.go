@@ -7,6 +7,7 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"net/netip"
 	"slices"
 	"strings"
 	"time"
@@ -229,7 +230,7 @@ func (c *Control) own(w http.ResponseWriter, _ *http.Request, who remotehook.Cal
 	now := time.Now().Unix()
 	for _, i := range slices.Backward(c.installers.List) {
 		if c.on() && who.SignedInOn != "" && i.Own && i.runs(now) && len(i.Seen) < i.Computers && c.agents.pack != nil {
-			reply(w, papers.Own{Code: i.Code, Group: i.Group, Server: c.keys.server, Permit: c.permit.Signed})
+			reply(w, papers.Own{Code: i.Code, Group: i.Group, Server: c.keys.server, Permit: c.permit.Signed, Local: c.local()})
 			return
 		}
 	}
@@ -244,19 +245,25 @@ func (c *Control) files(i papers.Installer, address string) (*papers.InstallerFi
 	if !ok {
 		return nil, errNoAgents
 	}
-	if err := c.mayGoTo(address); err != nil {
+	var at []netip.AddrPort
+	only, err := false, c.mayGoTo(address)
+	if !i.Outside { // out there nobody reaches a local one
+		address, at, only, err = c.leads(address)
+	}
+	if err != nil {
 		return nil, err
 	}
 	code, err := papers.LineCode(i.Code, c.keys.server.MainKey, i.Group)
 	if err != nil {
 		return nil, err
 	}
+	code = papers.WithLocal(code, at)
 	word, err := papers.Word(address, code)
 	if err != nil {
 		return nil, err
 	}
 	unix, err := papers.UnixLine(address, code, script.SHA256)
-	return &papers.InstallerFiles{Name: papers.MSIName(word), Line: papers.MSILine(word), Arguments: papers.MSIArguments(word), Unix: unix}, err
+	return &papers.InstallerFiles{Name: papers.MSIName(word), Line: papers.MSILine(word), Arguments: papers.MSIArguments(word), Unix: unix, LocalOnly: only}, err
 }
 
 func (c *Control) panelInstallers(w http.ResponseWriter, r *http.Request, _ remotehook.Caller) {
@@ -288,10 +295,10 @@ func (c *Control) panelNewInstaller(w http.ResponseWriter, r *http.Request, who 
 		if !c.on() { // newInstaller says it
 			return nil
 		}
-		if err := c.mayGoTo(c.address(r)); err != nil {
-			return err
-		}
 		n.Address = c.address(r)
+		if _, _, only, err := c.leads(n.Address); err != nil || only && n.Outside {
+			return c.mayGoTo(n.Address)
+		}
 		if err := papers.CheckOutside(n.Address); n.Outside && err != nil {
 			return notReady(strings.TrimPrefix(err.Error(), "papers: "))
 		}

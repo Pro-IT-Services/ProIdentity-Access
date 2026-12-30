@@ -67,8 +67,8 @@ func (c *copying) answer() bool { return time.Now().UnixNano() < c.until.Swap(0)
 
 // Screen shows the screen of a Windows PC that Devices has listed. With control this person can
 // work there, otherwise only see it. The person at the PC is asked first. Everything else comes
-// from Next. before and why are as in Login.
-func (s *Service) Screen(device string, control, phone bool, before, why string) (string, error) {
+// from Next. before, why and files are as in Login.
+func (s *Service) Screen(device string, control, phone bool, before, why string, files bool) (string, error) {
 	in, ok := s.host.SignIn()
 	if !ok {
 		return "", problem(codeSignedOut, nil)
@@ -81,7 +81,7 @@ func (s *Service) Screen(device string, control, phone bool, before, why string)
 	if control {
 		kind = text.SessionScreen
 	}
-	return s.start(&session{signIn: in.Client, device: d.ID, phone: phone, control: control, before: before, why: why, kind: kind}, func(x *session) error {
+	return s.start(&session{signIn: in.Client, device: d.ID, phone: phone, control: control, before: before, why: why, files: files, kind: kind}, func(x *session) error {
 		c, keys, _, err := s.open(x, papers.AskSession{Kind: kind, Agent: d.ID}, d)
 		if err != nil {
 			return err

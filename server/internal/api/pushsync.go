@@ -149,7 +149,7 @@ func (s *Server) syncOnePushUser(userID string, background bool) error {
 	}
 	failed := func(err error) error {
 		if _, limited := pushauth.RateLimited(err); !limited {
-			s.markPushSync(userID, u.Email, pushSyncError, errString(err))
+			s.markPushSync(userID, u.Email, pushSyncError, pushauth.Explain(err))
 		}
 		return err
 	}
@@ -176,7 +176,7 @@ func (s *Server) syncOnePushUser(userID string, background bool) error {
 	if err := s.db.Get(&u, read, userID); err != nil || !u.Active || !s.pushAuthEnabled() {
 		return nil
 	}
-	if u.pushUser != before.pushUser || s.pushAuthClient() != pc {
+	if u.pushUser != before.pushUser || !pc.Same(s.pushAuthClient()) {
 		return errPushSyncChanged
 	}
 
@@ -212,13 +212,6 @@ func notMemberReason(code string) string {
 		return "not a member; automatic accounts are on but have no role set for the API key"
 	}
 	return "not a member, and automatic accounts are off for the API key"
-}
-
-func errString(err error) string {
-	if err == nil {
-		return "unknown error"
-	}
-	return err.Error()
 }
 
 // markPushSync records what was found out about the person at this address. If

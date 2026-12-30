@@ -222,7 +222,9 @@ export const api = {
   serverVersion: () => request<{ version: string; date: string }>('GET', '/admin/version'),
   pushSyncStatus: () => request<PushSyncStatus>('GET', '/admin/push-sync'),
   pushSyncNow: () => request<PushSyncStatus>('POST', '/admin/push-sync'),
-  testProIdentity: () => request<{ push: KeyCheck; notifications: KeyCheck }>('POST', '/admin/settings/proidentity/test'),
+  proIdentityState: () => request<ProIdentityState>('GET', '/admin/settings/proidentity'),
+  testProIdentity: (signing_key_id?: string) => request<ProIdentityState>('POST', '/admin/settings/proidentity/test', signing_key_id ? { signing_key_id } : undefined),
+  newSigningKey: (proof: AdminProof) => request<{ signing_key: string }>('POST', '/admin/settings/proidentity/signing-key', proof),
   updateSettings: (data: Record<string, string>) => request<{
     ok: boolean
   }>('PUT', '/admin/settings', data),
@@ -375,6 +377,24 @@ export interface PushSyncStatus {
 export interface KeyCheck {
   ok: boolean
   message: string
+}
+
+export interface ProtectionLine {
+  state: 'on' | 'off' | 'problem'
+  message: string
+}
+
+/** What works with the ProIdentity API key, and how it is protected. Without a key only the first three. */
+export interface ProIdentityState {
+  push: KeyCheck
+  notifications: KeyCheck
+  key: boolean
+  encryption: ProtectionLine
+  signed: ProtectionLine
+  address: ProtectionLine
+  /** The public half of a key pair that ProIdentity hasn't taken yet. */
+  signing_key?: string
+  said: KeyCheck
 }
 
 export interface MonitoredUser {

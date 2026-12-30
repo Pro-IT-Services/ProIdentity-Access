@@ -122,6 +122,55 @@ func TestRecording(t *testing.T) {
 	}
 }
 
+// marked is a memory that notes whether there was something to see.
+type marked struct {
+	memory
+	seen    int
+	nothing string
+}
+
+func (m *marked) Seen()              { m.seen++ }
+func (m *marked) Nothing(why string) { m.nothing = why }
+
+// Whether anybody could see something stands in the recording, once, and the device hears of it. In doubt it was seen.
+func TestSeen(t *testing.T) {
+	x := []byte("x")
+	for what, c := range map[string]struct {
+		does func(*Writer)
+		seen int
+	}{
+		"nothing": {func(*Writer) {}, 0}, "notes and a size": {func(w *Writer) { w.Note("login anna"); w.Resize(80, 24); w.NoteNow("watching petra") }, 0},
+		"an empty window": {func(w *Writer) { w.Blank(); w.Whole(x); w.Picture(x) }, 0}, "the same, and then something": {func(w *Writer) { w.Blank(); w.Whole(x); w.Seen(); w.Picture(x); w.Seen() }, 1},
+		"a picture": {func(w *Writer) { w.Picture(x) }, 1}, "a whole one": {func(w *Writer) { w.Whole(x) }, 1}, "two lines": {func(w *Writer) { w.Output(x); w.Output(x) }, 1},
+		"a file": {func(w *Writer) { w.File(x, false) }, 1}, "a cut": {(*Writer).Cut, 1},
+	} {
+		m := &marked{}
+		w, err := newWriter(m, vectors.Key("agent"), viewersOf("recordings"), ticket("session"), func() time.Duration { return 0 })
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.does(w)
+		if w.WasSeen() != (c.seen > 0) || m.nothing != "" {
+			t.Errorf("%s: seen: %v, %q", what, w.WasSeen(), m.nothing)
+		}
+		_ = w.End("login")
+		w.Seen()
+		if m.seen != c.seen || (m.nothing == "login") != (c.seen == 0) {
+			t.Errorf("%s: seen %d times, %q", what, m.seen, m.nothing)
+		}
+		marks := 0
+		Play(bytes.NewReader(slices.Concat(m.pieces...)), device, vectors.ID("session"), &Keys{viewersOf("recordings"), hpkeKey("recordings"), m.half, ours}, func(e Event) error {
+			if e.Kind == Seen {
+				marks++
+			}
+			return nil
+		})
+		if marks != c.seen {
+			t.Errorf("%s: %d times in the recording", what, marks)
+		}
+	}
+}
+
 // Each protection by itself, with and without the keys: what is behind the damage is never
 // shown, and it never counts as complete.
 func TestDamage(t *testing.T) {

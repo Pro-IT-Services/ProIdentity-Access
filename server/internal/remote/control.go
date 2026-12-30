@@ -20,6 +20,7 @@ import (
 
 	"github.com/jmoiron/sqlx"
 
+	"proidentity/internal/pushauth"
 	"proidentity/internal/remote/background"
 	"proidentity/internal/remote/fence"
 	"proidentity/internal/remote/host"
@@ -53,6 +54,8 @@ type setup struct {
 const fileSetup = "setup"
 
 type Control struct {
+	Certificate string // file of this server's own one for HTTPS (package owncert). "": nobody without a certificate gets an answer at the private port
+
 	settings string
 	work     background.Group
 	vpn      remotehook.VPN
@@ -63,9 +66,10 @@ type Control struct {
 		person(signIn) (person, error)
 		account(id string) (person, error)
 		everybody() (papers.People, error)
+		sessionsAt(address netip.Addr) ([]vpnSession, error)
 		secondFactor(id string) (bool, error)
 		serverName() string
-		apiKey() (string, error)
+		proIdentity() (pushauth.Account, error)
 		add(store.Event) error
 		events(before int64, n int) ([]papers.LogEntry, error)
 		alerts(after int64) ([]papers.Alert, error)
@@ -94,10 +98,14 @@ type Control struct {
 	lacks   []string // what is missing since it was switched on, as the last look has found it
 	relay   part
 	tunnel  part
+	door    bool      // whoever comes to the private port without a certificate gets an answer (door.go)
 	wall    wall      // in front of the relay
 	refused time.Time // when somebody who isn't ours was logged the last time
 
-	strangers chan struct{} // those whose question on 443 is looked at now
+	opened    remotehook.Opening // what the VPN lets through, as it was told last
+	behind    bool               // but not every session has that yet
+	telling   bool               // it is told just now
+	strangers chan struct{}      // those whose question on 443 is looked at now
 
 	keys     *keys // of setup, nil without it
 	sessions map[text.ID]*session
@@ -219,12 +227,18 @@ func (c *Control) find() (err error) {
 	c.know(h)
 	c.work.Go("connections", func() { c.accept(l) })
 	c.work.Go("links", func() { c.acceptLinks(links) })
+	if c.Certificate != "" {
+		if _, err := c.openDoor(h.Run, c.Certificate); err != nil {
+			log.Printf("ERROR: remote management: computers find this server only at its web address, not in the local network: %v", err)
+		}
+	}
 	c.work.Go("ports", func() {
 		for {
 			time.Sleep(10 * time.Second) // addresses come and go, also those of VPN servers
 			c.guardRelay(time.Minute)
 			c.check()
 			c.scannerBeside()
+			c.scannerAgain()
 		}
 	})
 	return nil
@@ -287,6 +301,7 @@ func (c *Control) check() {
 	}
 	c.sweep()
 	c.update()
+	c.tellVPN(true)
 }
 
 // load reads what was stored before the start.
@@ -523,6 +538,7 @@ func (c *Control) update() {
 			c.provide(p)
 		}
 	}
+	c.tellVPN(false)
 }
 
 // provide gives a program all that it needs and doesn't have yet.

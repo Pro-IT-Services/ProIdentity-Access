@@ -19,7 +19,7 @@ import (
 // copied with it.
 func (a *app) desk(t *testing.T, device string) (p *page, copied func(did func())) {
 	t.Helper()
-	p = &page{TB: t, app: a, id: must(a.Desktop(device, false, ""))}
+	p = &page{TB: t, app: a, id: must(a.Desktop(device, false, "", "", false))}
 	if st := a.Next(p.id); st.Do != doApprove || !st.Approve.CopyTo || !st.Approve.CopyFrom {
 		t.Fatalf("the page doesn't say that files may be copied: %+v", st)
 	}

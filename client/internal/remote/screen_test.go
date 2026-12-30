@@ -90,7 +90,7 @@ func click(monitor, x, y uint32) []Act {
 
 func (a *app) screen(t testing.TB, d *device, control bool) *page {
 	t.Helper()
-	id, err := a.Screen(a.idOf(d), control, false, "", "")
+	id, err := a.Screen(a.idOf(d), control, false, "", "", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -158,7 +158,7 @@ func TestScreen(t *testing.T) {
 	if len(running) != 1 || running[0].Kind != text.SessionScreen || !running[0].Watch {
 		t.Fatalf("%+v", running)
 	}
-	v := &page{TB: t, app: j, id: must(j.Watch(running[0].ID, false))}
+	v := &page{TB: t, app: j, id: must(j.Watch(running[0].ID, false, ""))}
 	p.until("who watches", func() bool { return slices.Equal(p.watched, []string{"jana"}) })
 	seen := make(chan struct{})
 	go func() {

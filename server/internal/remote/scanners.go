@@ -40,7 +40,7 @@ const (
 // scanners is that file.
 type scanners struct {
 	Reports map[string]reported `json:"reports,omitempty"` // by keys hash
-	Here    here                `json:"here"`
+	Here    scannerIs           `json:"here"`
 }
 
 // reported is the newest report of a scanner.
@@ -104,7 +104,9 @@ func (c *Control) choose(not []text.ID) *device {
 		}
 		return n
 	}
-	return slices.MinFunc(list, func(a, b *device) int { return cmp.Or(cmp.Compare(last(a), last(b)), cmp.Compare(c.scansOn(a), c.scansOn(b)), a.scanned.Compare(b.scanned)) })
+	return slices.MinFunc(list, func(a, b *device) int {
+		return cmp.Or(cmp.Compare(last(a), last(b)), cmp.Compare(c.scansOn(a), c.scansOn(b)), a.scanned.Compare(b.scanned))
+	})
 }
 
 var errNoScanner = &refusal{http.StatusConflict, papers.CodeNoScanner, "no scanner is connected and has room now"}
@@ -193,7 +195,9 @@ func (c *Control) appScanners(w http.ResponseWriter, _ *http.Request, _ app, _ p
 	for _, d := range c.scannerDevices() {
 		list = append(list, papers.Scanner{Agent: d.ID, Device: d.Name, Keys: d.Keys, Connected: d.events != nil, Copies: c.scansOn(d), Report: c.scanners.Reports[name(d.sum)].Signed})
 	}
-	slices.SortFunc(list, func(a, b papers.Scanner) int { return strings.Compare(strings.ToLower(a.Device), strings.ToLower(b.Device)) })
+	slices.SortFunc(list, func(a, b papers.Scanner) int {
+		return strings.Compare(strings.ToLower(a.Device), strings.ToLower(b.Device))
+	})
 	reply(w, list)
 }
 
@@ -376,5 +380,5 @@ func (c *Control) agentSignature(w http.ResponseWriter, r *http.Request, d *devi
 	}
 	defer f.Close()
 	w.Header().Set("Content-Type", "application/octet-stream")
-	http.ServeContent(w, r, "", time.Time{}, f)
+	http.ServeContent(atOnce(w), r, "", time.Time{}, f)
 }

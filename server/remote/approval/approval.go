@@ -150,9 +150,12 @@ func Message(authData, text []byte) []byte {
 }
 
 // CheckFlags is for every signature of a security key, also for its registration.
-func CheckFlags(d fido.AuthData) error {
+func CheckFlags(d fido.AuthData) error { return CheckFlagsFor(Names[0], d) }
+
+// CheckFlagsFor is CheckFlags for a signature under another name than ours: that of a web page (package webauthn).
+func CheckFlagsFor(name string, d fido.AuthData) error {
 	switch {
-	case d.Name != sha256.Sum256([]byte(Names[0])):
+	case d.Name != sha256.Sum256([]byte(name)):
 		return ErrName
 	case !d.Has(fido.Touched):
 		return ErrNoTouch

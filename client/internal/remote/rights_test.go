@@ -251,9 +251,11 @@ func TestLetSomebodyIn(t *testing.T) {
 	if err := a.SetPerson("id-peter", Rights{}); err != nil {
 		t.Fatal(err)
 	}
-	// He still sees which devices there are, to ask for access.
-	if list := peter.devices(t); len(list) != 1 || list[0].Terminal || !slices.Equal(list[0].Ask, []string{text.SessionTerminal, text.AbilityCopyTo, text.AbilityCopyFrom}) || peter.access(t).Recordings {
-		t.Errorf("%+v", list)
+	// Without any right he doesn't hear which devices there are, also from an older server, which still says so.
+	for _, s.old = range []bool{true, false} {
+		if list := peter.devices(t); len(list) != 0 || peter.access(t).Recordings {
+			t.Errorf("%+v", list)
+		}
 	}
 	// Through a role, whose members the person has seen.
 	role := must(a.Known()).Roles[0]

@@ -22,6 +22,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -225,13 +226,18 @@ func (x *world) link(t *testing.T, o access.Opened) (app, device *link.Conn) {
 	return app, device
 }
 
-// tape keeps the pieces of a recording.
+// tape keeps the pieces of a recording. It is a recording.Marks.
 type tape struct {
 	bytes.Buffer
-	half text.Random
-	sees recording.Keys
-	w    *recording.Writer
+	seen    atomic.Bool
+	nothing string // it has ended before that
+	half    text.Random
+	sees    recording.Keys
+	w       *recording.Writer
 }
+
+func (p *tape) Seen()              { p.seen.Store(true) }
+func (p *tape) Nothing(why string) { p.nothing = why }
 
 func (p *tape) Begin(piece []byte, half text.Random) error {
 	p.half = half
@@ -243,6 +249,9 @@ func (x *world) record(t *testing.T, o access.Opened) *tape {
 	k := vectors.Must(lock.NewKey())
 	p := &tape{sees: recording.Keys{Private: k, Server: x.s.Server, List: text.RecordingViewers{MainKey: x.s.Working.MainKey, Server: x.a.List.Server, Key: lock.Public(k)}}}
 	p.w = vectors.Must(recording.NewWriter(p, x.agent.Key, p.sees.List, o.Ticket.Signed))
+	if o.Ticket.Kind != text.SessionTerminal {
+		p.w.Blank()
+	}
 	return p
 }
 

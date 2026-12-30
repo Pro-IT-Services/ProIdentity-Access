@@ -3,7 +3,11 @@ package wireguard
 import (
 	"encoding/base64"
 	"fmt"
+	"log"
+	"maps"
 	"net"
+	"slices"
+	"sync"
 	"time"
 
 	"golang.zx2c4.com/wireguard/wgctrl"
@@ -28,6 +32,7 @@ type wgClient interface {
 type Manager struct {
 	iface  string
 	client wgClient
+	syncMu sync.Mutex // one SyncAllPeers at a time: it reads the interface, then changes it
 }
 
 func NewManager(iface string) (*Manager, error) {
@@ -128,12 +133,14 @@ func (m *Manager) RemovePeer(clientPubKeyB64 string) error {
 	return nil
 }
 
-// SyncAllPeers atomically replaces the full peer list on the interface.
-// Call this after any add/remove to ensure the interface config is consistent
-// with the database state.
+// SyncAllPeers makes these the only peers of the interface. Call it after any
+// add/remove: it brings the interface back to the state of the database, whatever
+// has happened to it. Whoever is there as wanted isn't touched, because a peer that
+// is set anew loses its running encryption, and its client notices that only after
+// about 15 seconds.
 func (m *Manager) SyncAllPeers(peers []PeerEntry) error {
 	ka := 25 * time.Second
-	pcs := make([]wgtypes.PeerConfig, 0, len(peers))
+	want := make(map[wgtypes.Key]wgtypes.PeerConfig, len(peers))
 	for _, p := range peers {
 		pub, err := parseKey(p.PublicKey)
 		if err != nil {
@@ -147,22 +154,73 @@ func (m *Manager) SyncAllPeers(peers []PeerEntry) error {
 		if err != nil {
 			continue
 		}
-		pcs = append(pcs, wgtypes.PeerConfig{
+		want[pub] = wgtypes.PeerConfig{
 			PublicKey:                   pub,
 			PresharedKey:                psk,
 			ReplaceAllowedIPs:           true,
 			AllowedIPs:                  []net.IPNet{*ipNet},
 			PersistentKeepaliveInterval: &ka,
-		})
+		}
 	}
+
+	m.syncMu.Lock()
+	defer m.syncMu.Unlock()
+	if len(want) > 0 {
+		err := m.changePeers(want)
+		if err == nil {
+			return nil
+		}
+		log.Printf("warn: change peers on %s: %v; replacing all of them", m.iface, err)
+	}
+	// Nobody may stay, or the difference can't be read or set: the whole list at
+	// once, so that nobody without a session is left.
 	cfg := wgtypes.Config{
 		ReplacePeers: true,
-		Peers:        pcs,
+		Peers:        slices.Collect(maps.Values(want)),
 	}
 	if err := m.client.ConfigureDevice(m.iface, cfg); err != nil {
 		return fmt.Errorf("sync peers on %s: %w", m.iface, err)
 	}
 	return nil
+}
+
+// changePeers removes every peer that isn't exactly as wanted, then adds those that
+// are missing. A peer that differs is removed too: changed in place, it would keep
+// the encryption it made with its earlier preshared key. These are two calls,
+// because wgctrl drops the preshared key of a peer that is removed and added in one
+// call with more than 32 peers.
+func (m *Manager) changePeers(want map[wgtypes.Key]wgtypes.PeerConfig) error {
+	dev, err := m.client.Device(m.iface)
+	if err != nil {
+		return err
+	}
+	missing := maps.Clone(want)
+	var gone []wgtypes.PeerConfig
+	for _, p := range dev.Peers {
+		if w, ok := want[p.PublicKey]; ok && isAsWanted(p, w) {
+			delete(missing, p.PublicKey)
+		} else {
+			gone = append(gone, wgtypes.PeerConfig{PublicKey: p.PublicKey, Remove: true})
+		}
+	}
+	for _, peers := range [][]wgtypes.PeerConfig{gone, slices.Collect(maps.Values(missing))} {
+		if len(peers) == 0 {
+			continue
+		}
+		if err := m.client.ConfigureDevice(m.iface, wgtypes.Config{Peers: peers}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func isAsWanted(p wgtypes.Peer, w wgtypes.PeerConfig) bool {
+	var psk wgtypes.Key // zero: none
+	if w.PresharedKey != nil {
+		psk = *w.PresharedKey
+	}
+	return p.PresharedKey == psk && p.PersistentKeepaliveInterval == *w.PersistentKeepaliveInterval &&
+		len(p.AllowedIPs) == 1 && p.AllowedIPs[0].String() == w.AllowedIPs[0].String()
 }
 
 // PeerHandshakeAge returns how long ago the peer last completed a handshake.

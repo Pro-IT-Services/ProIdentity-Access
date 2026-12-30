@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"path"
 	"regexp"
+	"slices"
 	"strings"
 
 	"proidentity/remote/serverid"
@@ -60,6 +61,7 @@ func ProofOf(secret, installer, group text.ID, keys text.Hash) text.Hash {
 type lineParts struct {
 	code, key     string
 	group, secret *text.ID
+	local         []string // WithLocal
 }
 
 func readLineCode(c string) (p lineParts, err error) {
@@ -69,7 +71,14 @@ func readLineCode(c string) (p lineParts, err error) {
 		return p, incomplete
 	}
 	rest := strings.Split(c[short:], "-")
-	if rest[0] != "" || len(rest) > 3 {
+	var local []string
+	if s, ok := strings.CutPrefix(rest[len(rest)-1], localMark); ok {
+		if local, err = readLocal(s); err != nil {
+			return p, incomplete
+		}
+		rest = rest[:len(rest)-1]
+	}
+	if len(rest) == 0 || rest[0] != "" || len(rest) > 3 {
 		return p, incomplete
 	}
 	var ids [2]*text.ID
@@ -80,7 +89,7 @@ func readLineCode(c string) (p lineParts, err error) {
 		}
 		ids[i] = &id
 	}
-	return lineParts{c[:codeLong], c[codeLong+1 : short], ids[0], ids[1]}, nil
+	return lineParts{c[:codeLong], c[codeLong+1 : short], ids[0], ids[1], local}, nil
 }
 
 // CheckLineCode says whether a LineCode is complete.
@@ -146,15 +155,30 @@ func MSIArguments(word string) string { return "JOIN=" + word }
 // (relsig.AgentRelease, "unix-setup"). An app has checked that text itself, so in its line a server can't put another script
 // or, through it, another program onto the device. The script never lies in a file, where another program of the person could change it
 // before it gets the rights of root. The code goes through the standard input, so it stands neither in the list of processes nor in sudo's log. $(...) leaves out the line's end, so printf gives it back for the checksum.
+//
+// With local addresses in the code it goes through them first, two seconds for each, and ten if somebody answers: a stranger who has such an address in
+// another network and says nothing more holds up nobody. The script gets the one that has worked, and the web address.
 func UnixLine(address, lineCode, sum string) (string, error) {
 	if err := CheckAddress(address); err != nil {
 		return "", err
 	}
-	if err := CheckLineCode(lineCode); err != nil {
+	p, err := readLineCode(lineCode)
+	if err != nil {
 		return "", err
 	}
 	if len(sum) != 64 || strings.Trim(sum, "0123456789abcdef") != "" {
 		return "", errors.New("papers: this isn't the checksum of the script")
+	}
+	if len(p.local) > 0 {
+		var from []string
+		for _, a := range p.local {
+			from = append(from, "https://"+a)
+		}
+		if !slices.Contains(from, address) {
+			from = append(from, address)
+		}
+		return fmt.Sprintf(`for a in %[4]s; do s=$(curl -fsk --connect-timeout 2 --max-time 10 $a/api/v1/remote/agent/install); [ "$(printf '%%s\n' "$s" | (sha256sum || shasum -a 256) 2>/dev/null | cut -c1-64)" = %[3]s ] && break; s=; done; if [ "$s" ]; then printf '%%s\n' %[2]s | sudo sh -c "$s" sh $a,%[1]s -; else echo "The server doesn't answer with the script of ProIdentity. Nothing was done."; fi`,
+			address, lineCode, sum, strings.Join(from, " ")), nil
 	}
 	curl := "curl -fsS"
 	if serverid.IsIP(address) { // the web server mostly has no certificate that counts there. The checksum decides anyway
@@ -215,8 +239,9 @@ type Own struct {
 	Code   string  `json:"code"`
 	Group  text.ID `json:"group"`
 	Server Server  `json:"server"` // an app that doesn't know the main key yet shows its code first, as at every new address
-	// Permit is that of Status, which not everybody hears who may add a computer.
+	// Permit and Local are those of Status, which not everybody hears who may add a computer.
 	Permit *text.Signed `json:"permit,omitempty"`
+	Local  []string     `json:"local,omitempty"`
 }
 
 type InstallerFiles struct {
@@ -224,6 +249,9 @@ type InstallerFiles struct {
 	Line      string `json:"line"` // MSILine
 	Arguments string `json:"arguments"`
 	Unix      string `json:"unix"` // UnixLine
+	// LocalOnly: without a permit no program goes to the domain of the server, so these carry only its local addresses. They work in its own
+	// networks and its VPN.
+	LocalOnly bool `json:"local_only,omitempty"`
 }
 
 // Takes says whether an installer takes one more computer at this time, and otherwise the result for its question

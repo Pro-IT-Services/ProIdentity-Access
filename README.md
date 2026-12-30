@@ -101,7 +101,8 @@ To restore, set up the new machine with the same line as the old one, put the ba
   take away ends at once, also for connections that are open.
 - **WireGuard with new keys for every connection.** OpenVPN and WireGuard profiles of other servers can be assigned to people,
   or they import their own.
-- **Signing in** with an authenticator app, a passkey, a security key, or an approval on the phone with ProIdentity.
+- **Signing in** with an authenticator app, a passkey, a security key, or an approval on the phone with ProIdentity. What goes to
+  ProIdentity can have a second, post-quantum encryption, and be signed by your server, so that a stolen API key alone is useless.
 - **Apps that need no administrator rights,** in 8 languages. They know when somebody is in the office and needs no VPN.
 - **A dashboard** with links, programs and shares for people or roles.
 - **Roles, audit log, connection history** and alerts to the phones of your admins.
@@ -115,8 +116,13 @@ and through your own server, which can't read any of it. **It is switched off un
 under Remote management.
 
 - Every connection is approved with a security key (YubiKey), the phone, or to begin with a 6-digit code, and is recorded.
-  Only people with the right to it can open the recordings. [Which security keys work](server/docs/security-keys.md).
+  Only people with the right to it can open the recordings, and two of them delete some together, if there are two.
+  [Which security keys work](server/docs/security-keys.md).
 - The person at the computer always sees who is there, and can end it.
+- Everybody sees only the devices that they may use. A rule opens a single one to a person or a role, if you want only with the yes
+  of a colleague each time.
+- In your own network and over the VPN there is nothing to set up: computers find the server by themselves, also while the domain,
+  the web proxy or the internet is down.
 - Copied files are checked by ClamAV on a scanner of your own.
 - **Beta means:** we have tested it a lot, but nobody from outside has checked its security yet. Try it on computers that
   aren't critical first.
@@ -129,8 +135,8 @@ under Remote management.
 - Remote management works from the apps for Windows and Mac, not from phones. Other security keys than YubiKeys with firmware 5.7
   or newer aren't accepted.
 - ClamAV finds less than a commercial scanner. What it couldn't check is shown as "not checked", never as clean.
-- To computers of a server that we haven't verified, remote management shows a red warning at every connection. A free permit
-  for your company takes it away: [how to get it](https://access.proidentity.cloud/wiki/en/permit.html).
+- Without a free permit, computers show a red warning when somebody connects over a VPN or from outside, and installers lead only to
+  the local addresses of your server, not to its domain. [How to get the permit](https://access.proidentity.cloud/wiki/en/permit.html).
 
 ## More
 

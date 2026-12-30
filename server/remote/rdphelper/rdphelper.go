@@ -32,7 +32,7 @@
 //	open               signed in, the desktop is there
 //	size W H           of the desktop from now on
 //	drawn              the picture in the memory has changed
-//	moved              the same, but it was only the pointer
+//	moved              the same, but it was only the pointer, or the desktop is new and still empty
 //	offered            Windows has taken what was pasted: only now Ctrl+V is pressed
 //	news               there is another text in Windows' clipboard. It stays there until somebody asks for it
 //	text TEXT · long   the answer to copy · the text is longer than screen.MaxText

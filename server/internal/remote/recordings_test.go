@@ -27,8 +27,10 @@ import (
 	"proidentity/remote/agent/shell/faketarget"
 	"proidentity/remote/appside"
 	"proidentity/remote/cmd/lab/client"
+	path "proidentity/remote/direct"
 	"proidentity/remote/link"
 	"proidentity/remote/papers"
+	"proidentity/remote/reach"
 	"proidentity/remote/recording"
 	"proidentity/remote/securitykey/softkey"
 	"proidentity/remote/sign"
@@ -66,7 +68,9 @@ func (m *machine) runsAs(name string, what func(*agent.Agent)) (stop func()) {
 	check(m.t, err)
 	check(m.t, m.add(x.DeviceCode, name))
 	a.Policy = m.maker.Policy()
-	a.Warn = func(context.Context, func(*terminal.Ended)) (func(), error) { return func() {}, nil }
+	a.Warn = func(context.Context, path.Path, func(*terminal.Ended)) (func(), string, error) {
+		return func() {}, "", nil
+	}
 	what(a)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -94,6 +98,10 @@ func (m *machine) work(v *client.App, name string) (s *terminal.Session, d paper
 }
 
 func (m *machine) tries(v *client.App, name string) (s *terminal.Session, watched chan []string, err error) {
+	return m.triesWith(v, name, "secret")
+}
+
+func (m *machine) triesWith(v *client.App, name, password string) (s *terminal.Session, watched chan []string, err error) {
 	list, err := v.Devices()
 	if err != nil {
 		return nil, nil, err
@@ -108,8 +116,15 @@ func (m *machine) tries(v *client.App, name string) (s *terminal.Session, watche
 		return nil, nil, err
 	}
 	watched = make(chan []string, 10)
-	s, err = terminal.Connect(c, terminal.Options{Device: keys, User: "alice", Cols: 80, Rows: 24, Watched: func(n []string) { watched <- n }, Password: func() ([]byte, error) { return []byte("secret"), nil }})
+	s, err = terminal.Connect(c, terminal.Options{Device: keys, User: "alice", Cols: 80, Rows: 24, Watched: func(n []string) { watched <- n }, Password: func() ([]byte, error) { return []byte(password), nil }})
 	return s, watched, err
+}
+
+// windows makes a computer with our agent one with a screen: the agent of these tests runs on Linux and says so.
+func (m *machine) windows(name string) {
+	m.c.mu.Lock()
+	defer m.c.mu.Unlock()
+	m.c.device(func(d *device) bool { return d.Name == name }).System = "windows-amd64"
 }
 
 func (m *machine) find(v *client.App, name string) papers.Device {
@@ -230,8 +245,8 @@ func TestRecordedWatchedAndEnded(t *testing.T) {
 
 	// Watching: only with the right to it, with a touch of its own, and only with a line in the log.
 	_, err = dora.Watch(t.Context(), d, run.Session)
-	refused(t, papers.CodeNotAllowed, err)
-	refused(t, papers.CodeNotAllowed, dora.Call("POST", "/v1/app/sessions/"+run.Session.String()+"/end", nil, nil))
+	refused(t, papers.CodeNotFound, err)
+	refused(t, papers.CodeNotFound, dora.Call("POST", "/v1/app/sessions/"+run.Session.String()+"/end", nil, nil))
 	_, err = boss.Watch(t.Context(), d, text.ID{1})
 	refused(t, papers.CodeNotFound, err)
 	m.people.change(func() { m.people.noLog = true })
@@ -417,7 +432,7 @@ func TestRights(t *testing.T) {
 			t.Error(list, err)
 		}
 		_, err := a.Asks(m.find(boss, "SRV-ONE"), nil)
-		refused(t, papers.CodeNoKey, err)
+		refused(t, papers.CodeNotFound, err)
 		refused(t, papers.CodeNotAllowed, a.Call("GET", "/v1/app/people", nil, nil))
 		refused(t, papers.CodeNotAllowed, a.Call("POST", "/v1/app/joins", struct{}{}, nil))
 		refused(t, papers.CodeNotAllowed, a.Call("GET", "/v1/app/waiting", nil, nil))
@@ -478,9 +493,8 @@ func TestRights(t *testing.T) {
 	says(t, x, "one")
 	m.people.change(func() { m.people.roles = nil })
 	reads(t, x, terminal.WhyWithdrawn, "no longer use it")
-	_, err = carla.Asks(d, nil)
-	refused(t, papers.CodeNotAllowed, err)
-	m.people.change(func() { m.people.roles = map[string][]string{"u3": {"r1"}, "u1": {"r1"}} }) // anna is in the role only in the tables
+	refused(t, papers.CodeNotAllowed, carla.Call("POST", "/v1/app/sessions", papers.AskSession{Agent: d.ID, Kind: text.SessionTerminal}, nil)) // without any right
+	m.people.change(func() { m.people.roles = map[string][]string{"u3": {"r1"}, "u1": {"r1"}} })                                               // anna is in the role only in the tables
 	if list, err := anna.Devices(); err != nil || len(list) != 0 {
 		t.Error("a role in the database alone gives a right:", list, err)
 	}
@@ -513,7 +527,11 @@ func TestRights(t *testing.T) {
 	check(t, boss.Enter(t.Context(), moved))
 	m.until("it has its new name", func() bool { return m.c.device(func(d *device) bool { return d.Name == "SRV-NEW" }) != nil })
 
-	// A further key of her own opens the same, once somebody who may confirm has agreed.
+	// A further key of her own opens the same, once somebody who may confirm has agreed. Without any right she has no page for it.
+	refused(t, papers.CodeNotAllowed, carla.Further(t.Context(), softkey.Token{Key: softkey.New(m.maker)}))
+	check(t, boss.Change(t.Context(), func(c *text.ApprovalAccess) {
+		c.Grants = []text.AccessGrant{{Who: access.PersonName("u3"), Group: moved.Group, Kinds: []string{text.SessionWatch}}}
+	}, nil))
 	second := softkey.Token{Key: softkey.New(m.maker)}
 	check(t, carla.Further(t.Context(), second))
 	if n := len(m.c.access.Locked["u3"]); n != 1 {
@@ -586,7 +604,7 @@ func TestRecovery(t *testing.T) {
 	check(t, os.WriteFile(filepath.Join(m.host().State, fileAccess), before, 0o600))
 	m.start()
 	m.isThere("SRV-ONE")
-	m.until("the device has said what it knows", func() bool { return m.c.older() != nil })
+	m.until("the device has said what it knows", func() bool { return m.c.older(true) != nil })
 	if said, code := m.c.status(); code != 1 || !strings.Contains(said, "an older state") {
 		t.Error(code, said)
 	}
@@ -629,7 +647,7 @@ func TestRecovery(t *testing.T) {
 	check(t, boss.Load())
 	x, _, _ := m.work(boss, "SRV-ONE")
 	says(t, x, "hello")
-	if m.c.older() != nil {
+	if m.c.older(true) != nil {
 		t.Error("still older than the device")
 	}
 	if _, err := m.first.Ticket(t.Context(), m.find(boss, "SRV-ONE"), nil); err == nil {
@@ -757,6 +775,56 @@ func (m *machine) ticketFor(d *device, made time.Time) (text.Signed, text.ID) {
 	return s, id
 }
 
+// A login that fails has its recording, but the device has signed that there was nothing to see. The log says who, when, where and why, once.
+func TestNothingSeen(t *testing.T) {
+	m := startAll(t)
+	m.agent("SRV-ONE", faketarget.NewKey())
+	carla := m.newcomer("u3")
+	m.lets(carla, false, text.SessionTerminal)
+	if _, _, err := m.triesWith(carla, "SRV-ONE", "guess"); err == nil {
+		t.Fatal("it opens")
+	}
+	if l := m.logs(sessionEnd); l != "carla|PC-CARLA|SRV-ONE|before there was anything to see: the login was refused" {
+		t.Error(l)
+	}
+	m.runs(carla, 0)
+	time.Sleep(2 * goodbye) // the relay has let it go, too
+	if kinds, _ := m.people.lines(); len(slices.DeleteFunc(kinds, func(k string) bool { return k != sessionEnd })) != 1 {
+		t.Error("not one line about its end:", kinds)
+	}
+	x, _, _ := m.work(carla, "SRV-ONE")
+	says(t, x, "hello")
+	check(t, x.Close())
+	var list []papers.Recording
+	for end := time.Now().Add(10 * time.Second); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
+		if list = m.c.panelRecordings(); len(list) == 2 && list[0].Seen > 0 && list[1].Nothing != "" {
+			break
+		}
+	}
+	if len(list) != 2 {
+		t.Fatalf("%+v", list)
+	}
+	if list[0].Nothing != "" || list[0].Seen < list[0].Began || list[1].Nothing != "the login was refused" || list[1].Seen != 0 || list[1].State != papers.RecordingComplete {
+		t.Errorf("%+v", list)
+	}
+	d := m.c.device(func(*device) bool { return true })
+	signed := m.c.signedSessions()[0].Seen
+	l, err := sign.Open[text.RecordingSeen](d.keys.Keys, *signed)
+	check(t, err)
+	other, err := sign.NewKey()
+	check(t, err)
+	forged, err := other.Sign(l)
+	check(t, err)
+	b, err := json.Marshal(forged)
+	check(t, err)
+	if code := m.says(d, "POST", "/v1/agent/seen", b); code != http.StatusBadRequest {
+		t.Error("marks that somebody else has signed:", code)
+	}
+	if w := nothingSeen("a word that nobody knows,\nwith a second line"); strings.Contains(w, "\n") || !strings.Contains(w, "nobody knows") {
+		t.Error(w)
+	}
+}
+
 // What the server stores: only the next piece of this device's own recording, only while there
 // is space, and for 90 days.
 func TestPieces(t *testing.T) {
@@ -777,12 +845,44 @@ func TestPieces(t *testing.T) {
 	one, key := add("SRV-ONE")
 	two, other := add("SRV-TWO")
 	list := m.c.list.ForRecording()
-	ticket, id := m.ticketFor(one, time.Now())
+	approved := time.Now().Add(-time.Minute)
+	ticket, id := m.ticketFor(one, approved)
 	s := &direct{m: m, d: one, id: id}
 	w, err := recording.NewWriter(s, key, list, ticket)
 	check(t, err)
 	first := s.last
 	w.Output([]byte("hello"))
+
+	// A hacked device says that there was nothing to see in the recording of another one.
+	made, why := uint64(time.Now().Unix()), terminal.WhyLogin
+	for path, x := range map[string]text.Labeled{"sessions": text.RecordingSessions{MainKey: m.c.keys.MainKey, Agent: two.ID, Made: made, Number: 1, Version: "0.8.1", Access: 1, Step: text.Hash{1}},
+		"seen": text.RecordingSeen{MainKey: m.c.keys.MainKey, Agent: two.ID, Made: made, Sessions: []text.SeenSession{{Session: id, Why: &why}}}} {
+		signed, err := other.Sign(x)
+		check(t, err)
+		b, err := json.Marshal(signed)
+		check(t, err)
+		if code := m.says(two, "POST", "/v1/agent/"+path, b); code != http.StatusNoContent {
+			t.Fatal(path, code)
+		}
+	}
+	if l := m.c.panelRecordings(); len(l) != 1 || l[0].Nothing != "" {
+		t.Error("the mark of another device counts")
+	}
+
+	// Its last word about a session comes before its first question. The log has both lines all the same.
+	quick := papers.NewID()
+	m.c.mu.Lock()
+	m.c.sessions[quick] = &session{device: one, name: one.Name, granted: true, asked: time.Now(), until: time.Now().Add(time.Hour), ticket: text.TicketSession{Session: quick, Kind: text.SessionTerminal}}
+	m.c.mu.Unlock()
+	last, err := json.Marshal(papers.GoOn{Session: quick, Nothing: reach.ByApp + terminal.WhyLogin})
+	check(t, err)
+	if code := m.says(one, "POST", "/v1/agent/session", last); code != http.StatusNoContent {
+		t.Error("the last word:", code)
+	}
+	time.Sleep(100 * time.Millisecond) // the log is written beside
+	if kinds, detail := m.people.lines(); !slices.Contains(kinds, sessionBegin) || !slices.Contains(kinds, sessionEnd) || detail != "before there was anything to see: by the word of the app: the login was refused" {
+		t.Errorf("%q, %q", kinds, detail)
+	}
 
 	if code := m.says(one, "POST", "/v1/agent/recordings", first); code != http.StatusOK {
 		t.Error("the same begin again:", code)

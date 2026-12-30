@@ -23,6 +23,7 @@ import (
 	"proidentity/remote/approval"
 	"proidentity/remote/fido"
 	"proidentity/remote/text"
+	"proidentity/remote/webauthn"
 )
 
 var (
@@ -171,6 +172,23 @@ func (p Policy) Check(v text.ApprovalRegisterKey, object []byte, known [][]byte)
 	if err != nil {
 		return Key{}, err
 	}
+	return p.check(approval.Names[0], v.Person, b, object, known)
+}
+
+// CheckPage is Check for a key that a browser has registered on a page of ours (package webauthn).
+func (p Policy) CheckPage(page string, challenge, clientData, object []byte, known [][]byte) (Key, error) {
+	name, err := webauthn.Name(page)
+	if err == nil {
+		err = webauthn.CheckClientData(page, webauthn.Create, challenge, clientData)
+	}
+	if err != nil {
+		return Key{}, err
+	}
+	return p.check(name, "", clientData, object, known)
+}
+
+// check: signed is what the key has signed together with its own data.
+func (p Policy) check(name, person string, signed, object []byte, known [][]byte) (Key, error) {
 	o, err := parse(object)
 	if err != nil {
 		return Key{}, err
@@ -179,14 +197,14 @@ func (p Policy) Check(v text.ApprovalRegisterKey, object []byte, known [][]byte)
 	if err != nil {
 		return Key{}, fmt.Errorf("%w: %w", ErrFormat, err)
 	}
-	if err := approval.CheckFlags(d); err != nil {
+	if err := approval.CheckFlagsFor(name, d); err != nil {
 		return Key{}, err
 	}
 	if !d.Has(fido.Registered) {
 		return Key{}, fmt.Errorf("%w: no public key", ErrFormat)
 	}
-	k := Key{Key: approval.Key{Person: v.Person, Credential: d.Credential, Public: d.Public}}
-	if k.Model, k.Firmware, err = p.proof(o, d, approval.Message(o.authData, b)); err != nil {
+	k := Key{Key: approval.Key{Person: person, Credential: d.Credential, Public: d.Public}}
+	if k.Model, k.Firmware, err = p.proof(o, d, approval.Message(o.authData, signed)); err != nil {
 		return Key{}, err
 	}
 	if err := protected(d); err != nil {

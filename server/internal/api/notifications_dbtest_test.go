@@ -257,7 +257,7 @@ func TestSendingRetriesAndNeverBlocksSignIn(t *testing.T) {
 		State string `db:"state"`
 		Err   string `db:"last_error"`
 	}
-	if err := a.h.db.Get(&row, "SELECT state, last_error FROM notification_outbox LIMIT 1"); err != nil || row.State != "pending" || !strings.Contains(row.Err, "capability_missing") {
+	if err := a.h.db.Get(&row, "SELECT state, last_error FROM notification_outbox LIMIT 1"); err != nil || row.State != "pending" || !strings.Contains(row.Err, "doesn't have this right") {
 		t.Fatalf("row = %+v %v", row, err)
 	}
 	if msg, _ := a.h.srv.notify.Status(); msg == "" {

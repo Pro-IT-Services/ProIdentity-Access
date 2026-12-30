@@ -57,7 +57,7 @@ func (s *Service) arrive(ctx context.Context, r *rights, waiting []papers.Waitin
 		proves = func(appside.Newcomer) bool { return false }
 	}
 	inGroup := map[text.ID]bool{}
-	for _, g := range r.list.Groups {
+	for _, g := range r.list.MachineGroups() {
 		inGroup[g.ID] = true
 		a := Arrived{GroupID: g.ID.String(), Group: g.Name, List: []Newcomer{}}
 		for _, n := range appside.Newcomers(r.list, g.ID, waiting, names) {
@@ -184,6 +184,9 @@ func (s *Service) ReplaceDevice(list uint64, code, id string) (Draft, error) {
 		c.Gone, c.Devices, c.devices = []string{access.DeviceName(old.hash)}, []text.AccessDeviceHash{h}, []papers.Bytes{b}
 		if n := r.list.Others(old.hash); n > 0 {
 			c.Critical = []text.AccessCritical{{Device: h.Keys, Through: h.Keys, Others: uint64(n)}}
+		}
+		if err := r.moveRules(&c.ApprovalAccess, old.hash, h.Keys); err != nil {
+			return err
 		}
 		if scans {
 			c.ApprovalAccess = r.list.AddScanner(c.ApprovalAccess, entry)

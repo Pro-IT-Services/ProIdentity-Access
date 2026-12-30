@@ -1,6 +1,6 @@
 # Versioning
 
-Current version: **0.8.0**
+Current version: **0.8.1**
 
 Version is defined in `wails.json` → `info.productVersion`.  
 The build script (`build.ps1` / `build.bat`) reads it from there automatically.
@@ -33,6 +33,7 @@ git commit -m "Bump version to 0.7.13"
 
 | Version | Type    | Description                                                  |
 |---------|---------|--------------------------------------------------------------|
+| 0.8.1   | patch   | Remote management: rules for one device with the yes of a colleague, only one's own devices, the server's local addresses first, installers without a permit, Remote Desktop waits for slow servers, attempts apart from the recordings, "without asking" only for what it stands beside |
 | 0.8.0   | minor   | Remote management (beta, switched off until an admin switches it on in the panel): screen, Remote Desktop, terminal, files and web pages of the company's computers, confirmed with a security key (YubiKey) or the code from the phone, recorded, with a warning at the computer. The guide opens from Settings. Built with Go 1.27: needs macOS 13. Apps before 0.7.40 go over that one by themselves |
 | 0.7.36  | patch   | Waking from sleep: VPN sessions are checked right away, dead tunnels are removed (with a message) and stale network connections dropped, so connecting and push approval no longer hang after sleep. |
 | 0.7.37  | patch   | Security fixes: safer data folders and updates (Windows also checks our company signature), the service restarts after a crash and can no longer be blocked by another program, safer OpenVPN on macOS, links and tiles are checked before opening, a VPN that still works is kept after sleep even if the server doesn't answer, and saved tunnels are kept when the old version is uninstalled first (the service copies them and notes it in the Windows event log). OpenVPN connects again after a lost connection. macOS: DNS servers of WireGuard and OpenVPN connections are used, the window moves by its top bar, network share tiles open, imported OpenVPN profiles can be deleted, uninstalling finishes and removes the sign-in, a failed update is reported, and the installer always replaces the old app and closes one opened by hand. |

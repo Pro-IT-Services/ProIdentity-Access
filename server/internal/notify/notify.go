@@ -491,18 +491,18 @@ func (s *Service) deliver(ctx context.Context, id string) (pause bool) {
 		s.finish(id, "pending", "rate limited", now.Add(wait), "")
 		return true
 	case refused && (apiErr.Status == 401 || apiErr.Status == 403):
-		msg := "ProIdentity refuses notifications from this key (" + apiErr.Code + ")."
+		msg := pushauth.Explain(err)
 		s.finish(id, "pending", msg, now.Add(pauseFor), "")
 		s.noteResult(msg, nil)
 		return true
 	case refused && apiErr.Status >= 400 && apiErr.Status < 500:
 		// Sending the same thing again would be refused again.
-		s.finish(id, "failed", apiErr.Error(), now, "")
-		s.noteResult("ProIdentity refused a notification: "+apiErr.Error(), apiErr.Unknown)
+		s.finish(id, "failed", pushauth.Explain(err), now, "")
+		s.noteResult(pushauth.Explain(err), apiErr.Unknown)
 		return false
 	}
-	s.finish(id, "pending", "ProIdentity can't be reached", now.Add(backoff), "")
-	s.noteResult("ProIdentity can't be reached.", nil)
+	s.finish(id, "pending", pushauth.Explain(err), now.Add(backoff), "")
+	s.noteResult(pushauth.Explain(err), nil)
 	log.Printf("notify: send: %v", err)
 	return true
 }

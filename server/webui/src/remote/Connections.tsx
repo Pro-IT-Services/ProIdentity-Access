@@ -148,7 +148,8 @@ const STATES = {
 } as const
 
 function Recordings() {
-  const [list, error] = useFresh<Recording[]>(remoteApi.recordings, false)
+  const [all, error] = useFresh<Recording[]>(remoteApi.recordings, false)
+  const list = all?.filter(r => !r.nothing), attempts = all?.filter(r => r.nothing) ?? []
   return (
     <>
       <p className="mb-3 text-sm text-muted-foreground">
@@ -162,13 +163,28 @@ function Recordings() {
             <TableRow key={r.session}>
               <TableCell><Two first={r.username} second={r.computer} /></TableCell>
               <TableCell className="whitespace-nowrap"><Two first={r.device} second={[through(r), r.through && ['web', 'desktop', 'vnc'].includes(r.kind) && "recorded in the admin's app"].filter(Boolean).join(', ')} /></TableCell>
-              <TableCell>{time(r.began)}</TableCell>
-              <TableCell>{length(r.until - r.began)}</TableCell>
+              <TableCell>{time(r.seen || r.began)}</TableCell>
+              <TableCell>{length(Math.max(r.until - (r.seen || r.began), 0))}</TableCell>
               <TableCell>{size(r.size)}</TableCell>
               <TableCell><StatusPill kind={STATES[r.state].kind} label={STATES[r.state].label} /></TableCell>
             </TableRow>
           ))}
         </Frame>
+      )}
+      {attempts.length > 0 && (
+        <details className="mt-3 text-sm text-muted-foreground">
+          <summary className="cursor-pointer">{attempts.length} {attempts.length === 1 ? 'attempt' : 'attempts'} without a picture</summary>
+          <Frame heads={['Person', 'Device', 'Began', 'Why it ended']}>
+            {attempts.map(r => (
+              <TableRow key={r.session}>
+                <TableCell><Two first={r.username} second={r.computer} /></TableCell>
+                <TableCell className="whitespace-nowrap"><Two first={r.device} second={through(r)} /></TableCell>
+                <TableCell>{time(r.began)}</TableCell>
+                <TableCell>{r.nothing}</TableCell>
+              </TableRow>
+            ))}
+          </Frame>
+        </details>
       )}
     </>
   )
@@ -185,6 +201,7 @@ const KINDS: Record<string, string> = {
   'critical.agreed': 'Agreed to a connection',
   'critical.refused': 'Refused a connection',
   'critical.alone': 'Critical device opened without others',
+  'rule.nobody': 'Nobody is left who could agree to a connection',
   'limited.asked': 'Asks for access for a limited time',
   'limited.refused': 'Access for a limited time refused',
   'recording.failed': 'Something wasn\'t recorded',

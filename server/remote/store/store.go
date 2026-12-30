@@ -77,9 +77,13 @@ func Unread(err error) bool {
 	return errors.As(err, &disk) && !errors.Is(err, fs.ErrNotExist)
 }
 
-// Load reads what Save has written.
+// Load reads what Save has written. On Windows somebody else may have it open for a moment, for example an antivirus right after Save.
 func Load(path string, v any) error {
 	b, err := os.ReadFile(path)
+	for n := 0; n < 50 && Unread(err); n++ {
+		time.Sleep(20 * time.Millisecond)
+		b, err = os.ReadFile(path)
+	}
 	if err != nil {
 		return err
 	}

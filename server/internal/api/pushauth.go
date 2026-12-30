@@ -4,8 +4,6 @@ import (
 	"context"
 	"log"
 	"net/http"
-	"net/url"
-	"os"
 	"strings"
 	"sync"
 	"time"
@@ -13,15 +11,10 @@ import (
 	"github.com/go-chi/chi/v5"
 	"proidentity/internal/audit"
 	"proidentity/internal/pushauth"
-	"proidentity/internal/storagekey"
 	"proidentity/internal/textsafe"
 )
 
 var (
-	pushClientMu  sync.Mutex
-	pushClientKey string
-	pushClient    *pushauth.Client
-
 	// pushPendingMu guards everything about open requests, here and in pushask.go.
 	// Never hold it while calling ProIdentity: that can take seconds.
 	pushPendingMu sync.Mutex
@@ -62,50 +55,6 @@ func (s *Server) pushAuthEnabled() bool {
 		return false
 	}
 	return val == "true" || val == "1"
-}
-
-// pushAPIKey is the ProIdentity API key, "" when there is none that can be used.
-func (s *Server) pushAPIKey() string {
-	key, err := s.secretSetting(storagekey.PushAPIKey)
-	if err != nil {
-		log.Printf("ProIdentity API key: %v", err)
-	}
-	return key
-}
-
-func (s *Server) pushAuthClient() *pushauth.Client {
-	apiKey := s.pushAPIKey()
-	if apiKey == "" {
-		return nil
-	}
-	pushClientMu.Lock()
-	defer pushClientMu.Unlock()
-	base := pushBaseURL()
-	if pushClient == nil || pushClientKey != apiKey+"\x00"+base {
-		pushClient = pushauth.NewClientWithBaseURL(apiKey, base, nil)
-		pushClientKey = apiKey + "\x00" + base
-	}
-	return pushClient
-}
-
-// pushBaseURL is the ProIdentity service to talk to: "" for production. Only the
-// environment can change it (for the development service and for tests), never
-// a setting, as whoever answers there decides who gets signed in. It must be
-// https, except on this machine.
-func pushBaseURL() string {
-	raw := strings.TrimRight(strings.TrimSpace(os.Getenv("PROIDENTITY_PUSH_BASE_URL")), "/")
-	if raw == "" {
-		return ""
-	}
-	u, err := url.Parse(raw)
-	if err == nil && u.Host != "" {
-		host := u.Hostname()
-		if u.Scheme == "https" || (u.Scheme == "http" && (host == "127.0.0.1" || host == "::1")) {
-			return raw
-		}
-	}
-	log.Printf("warn: PROIDENTITY_PUSH_BASE_URL ignored: it must be an https address")
-	return ""
 }
 
 // pushRequester says who is asking, as far as that can be proven. A request
@@ -581,31 +530,4 @@ func (s *Server) handlePushAuthPollPublic(w http.ResponseWriter, r *http.Request
 		return
 	}
 	s.writePushStatus(w, pc, reqID, pending)
-}
-
-// POST /api/v1/admin/settings/proidentity/test — checks the saved key.
-func (s *Server) handleTestProIdentity(w http.ResponseWriter, r *http.Request) {
-	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
-	defer cancel()
-	out := map[string]pushauth.Capability{
-		"push":          {Message: "No API key is saved."},
-		"notifications": {Message: "No API key is saved."},
-	}
-	if pc := s.pushAuthClient(); pc != nil {
-		out["push"] = pc.CheckKey(ctx, false)
-	}
-	if nc := s.notificationClient(); nc != nil {
-		out["notifications"] = nc.CheckKey(ctx, true)
-	}
-	jsonOK(w, out)
-}
-
-// notificationClient uses the same key as push approval: one ProIdentity key
-// has both capabilities. Alerts work whether or not push approval is on.
-func (s *Server) notificationClient() *pushauth.Client {
-	key := s.pushAPIKey()
-	if key == "" {
-		return nil
-	}
-	return pushauth.NewClientWithBaseURL(key, pushBaseURL(), nil)
 }

@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
@@ -17,6 +19,7 @@ import (
 	"proidentity/internal/ippool"
 	"proidentity/internal/model"
 	portutil "proidentity/internal/ports"
+	"proidentity/internal/remotehook"
 	"proidentity/internal/wireguard"
 )
 
@@ -68,6 +71,9 @@ type Manager struct {
 
 	// admitMu makes "count the user's sessions, then add one" a single step.
 	admitMu sync.Mutex
+
+	// opening is what remote management has said last (Open). Here it is only read, so connecting never waits for that part.
+	opening atomic.Pointer[remotehook.Opening]
 
 	// OnEvent, when set before serving starts, is told about sessions starting
 	// ("connected") and ending ("disconnected").
@@ -519,8 +525,8 @@ func (m *Manager) releaseIP(sess *model.Session) {
 	}
 }
 
-// syncServerPeers rebuilds the complete peer list for a server from the DB
-// and does an atomic replace on the WireGuard interface.
+// syncServerPeers makes the sessions in the DB the only peers of a server's
+// WireGuard interface. Peers that already are as they should be aren't touched.
 func (m *Manager) syncServerPeers(serverID string) {
 	_, control, err := m.server(serverID)
 	if err != nil {
@@ -552,8 +558,34 @@ func (m *Manager) syncServerPeers(serverID string) {
 	}
 }
 
+// Open replaces the opening from before, and brings the rules of all sessions in line with it. An error means that a session may still have
+// those from before.
+func (m *Manager) Open(o remotehook.Opening) error {
+	m.opening.Store(&o)
+	return m.resync()
+}
+
+// openFor are the rules that a session gets from the opening, beside those of its resources.
+func (m *Manager) openFor(sess *model.Session) (rules []firewall.Rule) {
+	o := m.opening.Load()
+	if o == nil || len(o.At) == 0 {
+		return nil
+	}
+	if !slices.Contains(o.Sessions, sess.ID) && !slices.Contains(o.People, sess.UserID) {
+		var admin bool
+		if err := m.db.Get(&admin, "SELECT is_admin FROM users WHERE id=? AND is_active=1", sess.UserID); err != nil || !admin {
+			return nil
+		}
+	}
+	for _, a := range o.At {
+		rules = append(rules, firewall.Rule{CIDR: a.Addr().String() + "/32", Ports: strconv.Itoa(int(a.Port())), Proto: "tcp"})
+	}
+	return rules
+}
+
 // applyRules installs the firewall rules for one session from the user's
-// current grants, replacing whatever that client address had before.
+// current grants, replacing whatever that client address had before. What it
+// returns are the grants only.
 func (m *Manager) applyRules(iface string, sess *model.Session) ([]firewall.Rule, error) {
 	m.fwMu.Lock()
 	defer m.fwMu.Unlock()
@@ -569,7 +601,13 @@ func (m *Manager) applyRules(iface string, sess *model.Session) ([]firewall.Rule
 	if err != nil {
 		return nil, fmt.Errorf("get resources for server %s: %w", *sess.ServerID, err)
 	}
-	if err := m.fw.SyncClientRules(iface, sess.AssignedIP, resources); err != nil {
+	open := m.openFor(sess)
+	err = m.fw.SyncClientRules(iface, sess.AssignedIP, append(slices.Clip(resources), open...))
+	if err != nil && len(open) > 0 { // the VPN comes first
+		log.Printf("warn: %s can't reach remote management: %v", sess.AssignedIP, err)
+		err = m.fw.SyncClientRules(iface, sess.AssignedIP, resources)
+	}
+	if err != nil {
 		return nil, fmt.Errorf("firewall rules for %s: %w", sess.AssignedIP, err)
 	}
 	return resources, nil
@@ -610,11 +648,14 @@ func (m *Manager) CheckAccess(sess *model.Session) (bool, error) {
 // whose user lost access to the server are ended, and the rest get exactly
 // the firewall rules their grants allow now. Call it after any admin change
 // that can narrow access (bundles, resources, server or role assignments).
-func (m *Manager) ResyncAll() {
+func (m *Manager) ResyncAll() { _ = m.resync() }
+
+// resync goes on after an error, which it has logged, and gives the last one.
+func (m *Manager) resync() (failed error) {
 	var sessions []model.Session
 	if err := m.db.Select(&sessions, "SELECT * FROM sessions"); err != nil {
 		log.Printf("warn: resync sessions: %v", err)
-		return
+		return err
 	}
 	for _, s := range sessions {
 		s := s
@@ -624,11 +665,13 @@ func (m *Manager) ResyncAll() {
 		ok, err := m.hasServerAccess(s.UserID, *s.ServerID)
 		if err != nil {
 			log.Printf("warn: resync access check session %s: %v", s.ID, err)
+			failed = err
 			continue
 		}
 		if !ok {
 			if err := m.deleteSession(&s, "access_removed", true); err != nil {
 				log.Printf("warn: resync end session %s: %v", s.ID, err)
+				failed = err
 			}
 			continue
 		}
@@ -638,8 +681,10 @@ func (m *Manager) ResyncAll() {
 		}
 		if _, err := m.applyRules(server.InterfaceName, &s); err != nil && !errors.Is(err, ErrSessionNotFound) {
 			log.Printf("warn: resync rules session %s: %v", s.ID, err)
+			failed = err
 		}
 	}
+	return failed
 }
 
 // resourceRow is a lightweight DB row for building firewall rules.

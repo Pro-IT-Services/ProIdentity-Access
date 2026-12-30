@@ -143,7 +143,7 @@ func (c *Control) giveOut(w http.ResponseWriter, r *http.Request, system string)
 	}
 	defer f.Close()
 	w.Header().Set("Content-Type", "application/octet-stream")
-	http.ServeContent(w, r, "", pack.Date, f)
+	http.ServeContent(atOnce(w), r, "", pack.Date, f)
 }
 
 // agentsFolder comes with the server's package. It is found like the migrations.

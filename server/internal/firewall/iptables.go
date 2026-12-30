@@ -40,6 +40,7 @@ const (
 type Rule struct {
 	CIDR  string // destination CIDR, e.g. "10.0.1.0/24" or "192.168.1.5/32"
 	Ports string // optional, e.g. "80,443"
+	Proto string // only with Ports: "tcp". Empty: tcp and udp
 }
 
 // iptablesAPI is the subset of go-iptables the manager uses (faked in tests).
@@ -511,7 +512,11 @@ func clientRuleSpecs(iface, clientIP string, rules []Rule) (map[ruleKey][]string
 		if err != nil {
 			return nil, fmt.Errorf("parse ports %q: %w", r.Ports, err)
 		}
-		for _, proto := range []string{"tcp", "udp"} {
+		protos := []string{"tcp", "udp"}
+		if r.Proto != "" {
+			protos = []string{r.Proto}
+		}
+		for _, proto := range protos {
 			for _, dport := range portSpecs {
 				spec := append(append([]string{}, base...), "-p", proto, "--dport", dport, "-j", "ACCEPT")
 				out[ruleKey{src: src, dst: dst, iface: iface, proto: proto, dport: dport}] = spec

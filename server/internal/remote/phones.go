@@ -12,8 +12,10 @@ import (
 	"log"
 	"net/http"
 	"slices"
+	"strings"
 	"time"
 
+	"proidentity/internal/pushauth"
 	"proidentity/internal/remote/phones"
 	"proidentity/internal/remote/store"
 	"proidentity/remote/access"
@@ -37,9 +39,9 @@ type phoneService interface {
 	Check(ctx context.Context) (state string, said error)
 }
 
-// proIdentity is the client for the API key that the panel has now.
+// proIdentity is the client for the API key that the panel has now, with the way in which it is used.
 type proIdentity struct {
-	key     string
+	account pushauth.Account
 	service phoneService // nil: there is no key
 	state   string       // papers.Phones…, and empty until somebody has tried the key
 	tried   time.Time
@@ -56,7 +58,7 @@ type bell struct {
 // phoneAsk is one request on the phones of a person, whatever it is for.
 type phoneAsk struct {
 	app   text.ID
-	what  string // the number of a session, or one of the two below
+	what  string // the number of a session, one of the two below, or agreeing
 	rung  time.Time
 	until time.Time
 	seen  time.Time // when the app has asked for the answer the last time
@@ -99,15 +101,15 @@ var (
 
 // proIdentity reads the key at each use, so another one in the panel counts at once. Nil: there is none.
 func (c *Control) proIdentity() (phoneService, error) {
-	key, err := c.people.apiKey()
+	account, err := c.people.proIdentity()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if err != nil || key == c.phones.key {
+	if err != nil || account == c.phones.account {
 		return c.phones.service, err
 	}
-	c.phones = proIdentity{key: key}
-	if key != "" {
-		s, err := phonesWith(c.host.State, key)
+	c.phones = proIdentity{account: account}
+	if account.APIKey != "" {
+		s, err := phonesWith(c.host.State, account)
 		if err != nil {
 			c.phones = proIdentity{}
 			return nil, err
@@ -143,7 +145,7 @@ func (c *Control) tryKey(looks bool) (state string, err error) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.phones.key == p.key {
+	if c.phones.account == p.account {
 		c.phones.state, c.phones.tried = state, time.Now()
 	}
 	return state, nil
@@ -228,7 +230,7 @@ func send(service phoneService, me text.AccessPerson, email string, q approval.P
 
 // isNo tells a no of ProIdentity from an error after which nobody knows whether there is a request.
 func isNo(err error) bool {
-	r, ok := errors.AsType[*phones.Refused](err)
+	r, ok := pushauth.AsAPIError(err)
 	return ok && r.Status < 500 || errors.Is(err, phones.ErrUnsupported)
 }
 
@@ -269,12 +271,12 @@ func (c *Control) onPhone(w http.ResponseWriter, a app, p person, what string, q
 
 // why is an error of ProIdentity in our words. The caller holds c.mu.
 func (c *Control) why(line store.Event, err error) error {
-	r, _ := errors.AsType[*phones.Refused](err)
+	r, _ := pushauth.AsAPIError(err)
 	switch {
 	case errors.Is(err, phones.ErrUnsupported) || r != nil && r.Status == http.StatusNotFound:
 		return errNoPhone
 	case r != nil && r.Code == "paused_after_denials":
-		until := time.Now().Add(cmp.Or(r.Wait, time.Minute))
+		until := time.Now().Add(cmp.Or(r.RetryAfter, time.Minute))
 		c.bells[line.Person].quiet = until
 		c.pauses(line, until)
 		return &later{refusal{http.StatusConflict, papers.CodePhonePause, "ProIdentity doesn't ask this phone for a while, because several requests were denied on it"}, until}
@@ -336,6 +338,13 @@ func (c *Control) answered(service phoneService, a app, x *phoneAsk, sent phones
 			c.mu.Lock()
 			c.end(id, errDenied.why)
 			c.mu.Unlock()
+		}
+		if s, others := strings.CutPrefix(x.what, "agree "); others { // a no on the phone is one to the connection of the other person
+			if id, e := text.ParseID(s); e == nil {
+				if _, p, e := c.may(a.ID); e == nil {
+					_ = c.saysNoTo(id, a, p) // it may be over already
+				}
+			}
 		}
 		return nil, err
 	}
@@ -414,12 +423,10 @@ func (c *Control) askSession(w http.ResponseWriter, r *http.Request, a app, p pe
 		return
 	}
 	c.mu.Lock()
-	var extra approval.Extra
+	q, err := approval.PhoneRequest{}, error(errOff)
 	if c.list != nil {
-		me, _ := c.list.Person(a.Person)
-		extra.Name = me.Name
+		q, err = c.list.OnPhone(a.Person, s.connection())
 	}
-	q, err := approval.ForPhone(access.Connection(s.ticket), extra)
 	line := s.line("", id)
 	line.Detail = kindWords[s.kind()] + abilityWords(s.ticket.Abilities)
 	c.mu.Unlock()
@@ -429,6 +436,9 @@ func (c *Control) askSession(w http.ResponseWriter, r *http.Request, a app, p pe
 	}
 	c.onPhone(w, a, p, id.String(), q, line, func(p person, _ phones.Key, yes papers.Approval) (any, error) {
 		t, err := c.grant(id, s, p, yes, nil)
+		if errors.Is(err, access.ErrOthers) { // from now on howItStands says how far these are
+			return nil, c.askOthers(id, s, yes)
+		}
 		if err != nil {
 			return nil, err
 		}

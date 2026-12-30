@@ -59,6 +59,10 @@ enum { SIDE = 200, WIDTH = 3840, HEIGHT = 2160, STRIDE = WIDTH * 4, TEXT = 256 <
 /* Our own numbers for what is offered to Windows beside text: a list of files, and that they come from the internet.
  * The agent knows them, too (server/remote/agent/rdp/files.go). */
 enum { LIST = 0xC001, ZONE = 0xC002, INTERNET = 3, MOST = 4 + 10000 * 592 /* bytes of a list */ };
+/* So long Windows may take for the desktop after its first packet, in milliseconds. FreeRDP has one number for that
+ * and for a line that takes nothing: 9 seconds, too short for a slow server. The agent ends it after 2 minutes, and
+ * knows why, so ours is a little longer. */
+enum { OPENING = 125000, STUCK = 9000 };
 
 typedef struct
 {
@@ -127,9 +131,9 @@ static void copy(RECT r)
 		memcpy(g_memory->points + (size_t)y * STRIDE + (size_t)r.left * 4, g->primary_buffer + (size_t)y * g->stride + (size_t)r.left * 4, (size_t)(r.right - r.left) * 4);
 }
 
-/* Shows what has changed, with the mouse pointer above it. "moved" means that it was only the pointer: whoever
- * records must know whether Windows still draws. The caller has the lock. */
-static void show(const RECT* changed, int n)
+/* Shows what has changed, with the mouse pointer above it, and says so. "moved" means that it was only the pointer:
+ * whoever records must know whether Windows still draws. The caller has the lock. */
+static void show(const RECT* changed, int n, const char* word)
 {
 	if (!g_there)
 		return;
@@ -147,7 +151,7 @@ static void show(const RECT* changed, int n)
 				to[c] = (uint8_t)((from[c] * from[3] + to[c] * (255 - from[3])) / 255);
 		}
 	InterlockedIncrement(&g_memory->number);
-	say(n > 0 ? "drawn" : "moved", NULL);
+	say(word, NULL);
 }
 
 static BOOL begin_paint(rdpContext* c)
@@ -171,12 +175,13 @@ static BOOL end_paint(rdpContext* c)
 	else
 		for (; n < w->ninvalid; n++)
 			all[n] = inside(w->cinvalid[n].x, w->cinvalid[n].y, w->cinvalid[n].w, w->cinvalid[n].h);
-	show(all, n);
+	show(all, n, "drawn");
 	LeaveCriticalSection(&g_lock);
 	return TRUE;
 }
 
-/* Now the desktop has the size that stands in the settings. */
+/* Now the desktop has the size that stands in the settings. It is empty, and that isn't "drawn": Windows may still
+ * take long for the first picture. */
 static BOOL sized(rdpContext* c)
 {
 	const UINT32 w = freerdp_settings_get_uint32(c->settings, FreeRDP_DesktopWidth), h = freerdp_settings_get_uint32(c->settings, FreeRDP_DesktopHeight);
@@ -186,7 +191,7 @@ static BOOL sized(rdpContext* c)
 	g_w = w, g_h = h, g_there = TRUE, g_pointer.shown = (RECT){ 0 };
 	say_numbers("size %u %u", w, h);
 	const RECT all = inside(0, 0, WIDTH, HEIGHT);
-	show(&all, 1);
+	show(&all, 1, "moved");
 	LeaveCriticalSection(&g_lock);
 	return TRUE;
 }
@@ -224,7 +229,7 @@ static BOOL pointer_set(rdpContext* c, rdpPointer* p)
 	g_pointer.points = points;
 	if (points)
 		g_pointer.w = (int)p->width, g_pointer.h = (int)p->height, g_pointer.hot_x = (int)p->xPos, g_pointer.hot_y = (int)p->yPos;
-	show(NULL, 0);
+	show(NULL, 0, "moved");
 	LeaveCriticalSection(&g_lock);
 	return TRUE;
 }
@@ -242,7 +247,7 @@ static BOOL pointer_arrow(rdpContext* c)
 	EnterCriticalSection(&g_lock);
 	free(g_pointer.points);
 	g_pointer.points = points, g_pointer.w = 12, g_pointer.h = 19, g_pointer.hot_x = g_pointer.hot_y = 0;
-	show(NULL, 0);
+	show(NULL, 0, "moved");
 	LeaveCriticalSection(&g_lock);
 	return TRUE;
 }
@@ -255,7 +260,7 @@ static BOOL pointer_at(rdpContext* c, UINT32 x, UINT32 y)
 	{
 		g_pointer.x = (int)x, g_pointer.y = (int)y, g_pointer.known = TRUE;
 		if (g_pointer.points)
-			show(NULL, 0);
+			show(NULL, 0, "moved");
 	}
 	LeaveCriticalSection(&g_lock);
 	return TRUE;
@@ -907,6 +912,7 @@ int main(int argc, char** argv)
 	     freerdp_settings_set_string(s, FreeRDP_ServerHostname, "|") && freerdp_settings_set_uint32(s, FreeRDP_ServerPort, feeds ? 3389 : (UINT32)g_socket) && /* "|": the port is an open socket */
 	     freerdp_settings_set_uint32(s, FreeRDP_DesktopWidth, g_want_w) && freerdp_settings_set_uint32(s, FreeRDP_DesktopHeight, g_want_h) &&
 	     freerdp_settings_set_uint32(s, FreeRDP_DesktopScaleFactor, g_scale) && freerdp_settings_set_uint32(s, FreeRDP_DeviceScaleFactor, 100) &&
+	     freerdp_settings_set_uint32(s, FreeRDP_TcpAckTimeout, OPENING) &&
 	     freerdp_settings_set_uint32(s, FreeRDP_ColorDepth, 32) && freerdp_settings_set_uint32(s, FreeRDP_MultitransportFlags, 0) &&
 	     freerdp_settings_set_uint32(s, FreeRDP_GfxCapsFilter, 1 << 3) && /* 10.1 always means H.264 */
 	     freerdp_settings_set_uint32(s, FreeRDP_ClipboardFeatureMask, CLIPRDR_FLAG_LOCAL_TO_REMOTE | CLIPRDR_FLAG_REMOTE_TO_LOCAL |
@@ -914,6 +920,7 @@ int main(int argc, char** argv)
 	if (!ok || !freerdp_connect(f))
 		end(ok ? freerdp_get_last_error(g_rdp) : 0);
 	(void)freerdp_settings_set_string(s, FreeRDP_Password, NULL); /* the login is over */
+	(void)freerdp_settings_set_uint32(s, FreeRDP_TcpAckTimeout, STUCK);
 	pointer_arrow(g_rdp);
 	if (!CreateThread(NULL, 0, commands, feeds ? &feeds : NULL, 0, NULL))
 		end(0);

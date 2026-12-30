@@ -22,6 +22,7 @@ type Screen struct {
 	Words   map[string]string // on the page
 	Light   bool
 	Dial    func(context.Context) (net.Conn, error) // to VNC, once
+	Open    func()                                  // VNC has taken the login. From now on the page shows something of it
 	Over    func(refused bool)                      // when that has ended. refused: VNC doesn't take the login
 }
 
@@ -35,7 +36,7 @@ func NewVNC(s Screen) (*Proxy, error) {
 	p := &Proxy{encrypted: func(host string) bool { return host == place }}
 	files := http.FileServerFS(s.Files)
 	var once sync.Once
-	refused := make(chan struct{}, 1)
+	refused, open := make(chan struct{}, 1), sync.OnceFunc(s.Open)
 	p.answer = func(w http.ResponseWriter, r *http.Request, scheme, host string) {
 		if scheme != "https" || host != place {
 			panic(http.ErrAbortHandler) // as if nobody were there
@@ -56,6 +57,8 @@ func NewVNC(s Screen) (*Proxy, error) {
 			case refused <- struct{}{}:
 			default:
 			}
+		case at == "POST /open":
+			open()
 		case at == "GET /vnc":
 			first := false
 			once.Do(func() { first = true })

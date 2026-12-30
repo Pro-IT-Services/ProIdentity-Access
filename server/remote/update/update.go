@@ -20,7 +20,7 @@ import (
 
 // Version of this program. release.ps1 writes it, only when something in the agent has changed. Tests build others with
 // -ldflags "-X proidentity/remote/update.Version=0.9.9".
-var Version = "0.8.0"
+var Version = "0.8.1"
 
 var (
 	ErrNotNewer = errors.New("update: this version isn't newer than the one that runs")

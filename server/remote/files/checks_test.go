@@ -181,6 +181,9 @@ func TestChecked(t *testing.T) {
 					t.Errorf("the recording says %q", said)
 				}
 				if c.want != "" {
+					for n := 0; n < 100 && !empty(t, target); n++ { // the other side tidies up while this one hears the reason already
+						time.Sleep(20 * time.Millisecond)
+					}
 					if !empty(t, target) {
 						t.Error("something lies there")
 					}

@@ -14,7 +14,8 @@ import (
 
 const codeNameTaken = "name-taken"
 
-// Devices is the page of the devices, with those that wait to be added.
+// Devices is the page of the devices, with those that wait to be added. Whoever may not confirm changes has only those on which he has a right,
+// or for which a question of his waits. The server gives the app no others, but those that it needs for something else (papers.Device).
 type Devices struct {
 	List    uint64   `json:"list"` // as in Access
 	Groups  []Group  `json:"groups"`
@@ -50,16 +51,26 @@ type Device struct {
 	// that this person could ask for.
 	Until int64    `json:"until"`
 	Ask   []string `json:"ask"`
+	Kinds []string `json:"kinds,omitempty"` // only for whoever may confirm changes: what others can get there for a limited time
 	// Code is the short code of a device that was let in among many, as long as nobody has compared it. Gone: somebody has taken the
 	// agent away there, says the server.
 	Code string `json:"code,omitempty"`
 	Gone bool   `json:"gone"`
 	// Outside: it is connected from outside the company's network. Blocked: it reaches the server, but its network lets the tunnel not through.
-	Outside bool `json:"outside"`
-	Blocked bool `json:"blocked"`
+	Outside bool   `json:"outside"`
+	Blocked bool   `json:"blocked"`
+	Way     string `json:"way"` // papers.Way…, while it is connected. "": its agent doesn't say it
 	// Shut is the private port of the server, if it reaches the server, but not that port, and computers outside are switched off.
 	Shut    uint16 `json:"shut,omitempty"`
-	Scanner bool `json:"scanner"` // it checks files for everybody, and nobody can do anything else with it
+	Scanner bool   `json:"scanner"` // it checks files for everybody, and nobody can do anything else with it
+	// Approval: for these kinds each connection of this person needs somebody's yes, by a rule, and who can say it: usernames. None: nobody is
+	// left. A critical device asks for its others besides.
+	Approval map[string][]string `json:"approval,omitempty"`
+	// RulesWait: what comes only from a rule doesn't work there yet, because its agent (or that of the one in between) is older than rules.
+	RulesWait bool `json:"rules_wait,omitempty"`
+	// Rules of this machine, and the kinds that one can give there: only for whoever may confirm changes.
+	Rules     []Rule   `json:"rules,omitempty"`
+	RuleKinds []string `json:"rule_kinds,omitempty"`
 	// Target is what stands in the list about a device without a program of ours. nil: it has one.
 	Target *Target `json:"target,omitempty"`
 }
@@ -118,7 +129,7 @@ func (r *rights) device(d papers.Device) (v stands) {
 		return v
 	}
 	v.Confirmed = Confirmed{OK: true, Name: name, GroupID: v.group.String()}
-	for _, g := range r.list.Groups {
+	for _, g := range r.list.MachineGroups() {
 		if g.ID == v.group {
 			v.Group = g.Name
 		}
@@ -135,21 +146,39 @@ func (s *Service) Devices() (Devices, error) {
 	out.List, out.Groups = r.list.Number, r.groups()
 	for _, d := range list {
 		v := r.device(d)
+		if v.OK && !r.me.Manages && !r.list.Sees(r.me.ID, v.place(), d.System, v.target) {
+			continue
+		}
 		x := Device{ID: pageID(v, d), Confirmed: v.Confirmed, Computer: d.Computer, System: cmp.Or(d.Version, d.System), Connected: d.Connected, LastSeen: d.LastSeen,
-			Critical: r.list.Others(v.hash), Alone: r.me.Alone, Ask: []string{}, Gone: d.Gone != 0, Outside: d.Outside, Blocked: d.Blocked != 0 && !d.Connected, Shut: d.Shut, Scanner: r.scans(v.hash)}
+			Critical: r.list.Others(v.hash), Alone: r.me.Alone, Ask: []string{}, Gone: d.Gone != 0, Outside: d.Outside, Way: d.Way, Blocked: d.Blocked != 0 && !d.Connected, Shut: d.Shut, Scanner: r.scans(v.hash)}
 		if v.OK && v.target == nil && !v.seen {
 			x.Code = text.ShortCode(v.hash)
 		}
 		may := func(kind string) bool {
 			until, ok := r.list.MayOn(r.me.ID, v.place(), kind)
-			x.Until = max(x.Until, int64(until))
-			return v.OK && ok
+			if x.Until = max(x.Until, int64(until)); !v.OK || !ok {
+				return false
+			}
+			if r.list.ByRule(r.me.ID, v.place(), kind) && !d.Rules {
+				x.RulesWait = true
+				return false
+			}
+			if asks := r.list.Asks(r.me.ID, v.place(), kind); len(asks.Rules) > 0 {
+				if x.Approval == nil {
+					x.Approval = map[string][]string{}
+				}
+				x.Approval[kind] = r.asked(asks)
+			}
+			return true
 		}
 		// can is what this person may do there. What the device could do besides is only asked for.
 		copies := false
 		can := func(kind string, there bool) bool {
 			if !there || !v.OK || x.Scanner || x.Critical > 0 && !copies && !access.OnCritical(kind) {
 				return false
+			}
+			if r.me.Manages {
+				x.Kinds = append(x.Kinds, kind)
 			}
 			if !may(kind) {
 				x.Ask = append(x.Ask, kind)
@@ -174,6 +203,12 @@ func (s *Service) Devices() (Devices, error) {
 			for _, kind := range []string{text.AbilityCopyTo, text.AbilityCopyFrom} {
 				can(kind, true)
 			}
+		}
+		if r.me.Manages && v.OK && !x.Scanner {
+			if x.Rules, x.RuleKinds = r.rulesOf(v.place()), append(slices.Clone(x.Kinds), text.SessionWatch); windows {
+				x.RuleKinds = append(x.RuleKinds, text.RightDirect)
+			}
+			x.RulesWait = x.RulesWait || len(x.Rules) > 0 && !d.Rules
 		}
 		out.Devices = append(out.Devices, x)
 	}
@@ -250,6 +285,9 @@ type Line struct {
 	Scanner string `json:"scanner"` // makes a Linux machine a scanner
 	Eset    string `json:"eset"`    // the same with ESET beside ClamAV. Empty: that isn't offered
 	Until   int64  `json:"until"`
+	// LocalOnly is as in Lines. NeedsPermit: without a permit there is no line for a computer, only for a scanner.
+	LocalOnly   bool `json:"local_only"`
+	NeedsPermit bool `json:"needs_permit"`
 }
 
 // NewLine is for one device. The app puts the code of the main key that it knows into the line, so
@@ -267,7 +305,12 @@ func (s *Service) NewLine() (Line, error) {
 	if known.Access != nil && known.Access.Settings.Address != nil {
 		address = *known.Access.Settings.Address
 	}
-	if err := s.mayGoTo(in, address); err != nil { // before there is a code that nobody can use
+	to, at, only, err := s.leads(in, address)
+	none := false
+	if p, ok := errors.AsType[*Problem](err); ok && p.Code == papers.CodeNeedsPermit {
+		none, to, err = true, address, nil
+	}
+	if err != nil { // before there is a code that nobody can use
 		return Line{}, err
 	}
 	release, err := s.released(context.Background(), in)
@@ -278,15 +321,18 @@ func (s *Service) NewLine() (Line, error) {
 	if _, err := s.ask(context.Background(), "POST", "/v1/app/joins", nil, &j); err != nil {
 		return Line{}, err
 	}
-	lines, err := linesFor(address, j.Code, known.MainKey, text.ID{}, text.ID{}, release)
+	lines, err := linesFor(to, address, j.Code, known.MainKey, text.ID{}, text.ID{}, at, release)
 	if err != nil {
 		return Line{}, err
 	}
-	windows, err := papers.JoinLineWindows(address, j.Code, known.MainKey)
+	windows, err := papers.JoinLineWindows(to, j.Code, known.MainKey, at)
 	if err != nil {
 		return Line{}, problem(codeServer, err)
 	}
-	return Line{lines.Unix, windows, lines.Scanner, lines.Eset, j.Until}, nil
+	if none {
+		lines.Unix, windows = "", ""
+	}
+	return Line{lines.Unix, windows, lines.Scanner, lines.Eset, j.Until, only, none}, nil
 }
 
 // AddDevice confirms a device whose code the person has compared, with its name and group. newGroup
@@ -344,8 +390,8 @@ func (s *Service) setDevice(number uint64, of func(*rights) (stands, error), nam
 	if name == "" && is.OK {
 		name, group = is.Name, is.group.String()
 	}
-	if is.scans && group == "" && newGroup == "" && len(r.list.Groups) > 0 { // nobody has a session with it, so the group says nothing
-		group = r.list.Groups[0].ID.String()
+	if groups := r.list.MachineGroups(); is.scans && group == "" && newGroup == "" && len(groups) > 0 { // nobody has a session with it, so the group says nothing
+		group = groups[0].ID.String()
 	}
 	if err := text.CheckName(name); err != nil {
 		return Draft{}, problem(codeName, err)
@@ -381,11 +427,12 @@ func (r *rights) groupFor(c *text.ApprovalAccess, group, newGroup string) (id te
 	if newGroup != "" {
 		return r.newGroup(c, newGroup)
 	}
-	i := slices.IndexFunc(r.list.Groups, func(g text.AccessGroup) bool { return g.ID.String() == group })
+	groups := r.list.MachineGroups()
+	i := slices.IndexFunc(groups, func(g text.AccessGroup) bool { return g.ID.String() == group })
 	if i < 0 {
 		return id, problem(codeRequest, errors.New("this group isn't there any more"))
 	}
-	return r.list.Groups[i].ID, nil
+	return groups[i].ID, nil
 }
 
 // RemoveDevice takes a device out, with all that are reached through it. It gets no more connections, and
@@ -405,6 +452,8 @@ func (s *Service) RemoveDevice(list uint64, id string) (Draft, error) {
 			}
 		}
 		slices.Sort(c.Gone[1:])
+		gone := slices.Clone(c.Gone)
+		r.list.DropRules(&c.ApprovalAccess, func(x access.Rule) bool { return slices.Contains(gone, access.DeviceName(x.Device)) })
 		return nil
 	})
 }

@@ -27,6 +27,9 @@ func InstallAgent(address, lineCode string, fetch Fetch) error {
 	if _, err := fetch("unix-setup", &script); err != nil {
 		return err
 	}
+	if at := papers.Local(lineCode); len(at) > 0 { // the script loads the program from there, or from the web address
+		address = "https://" + at[0] + "," + address
+	}
 	line := "/bin/echo " + base64.StdEncoding.EncodeToString(script.Bytes()) + " | /usr/bin/base64 -D | /bin/sh -s -- " + address + " " + lineCode
 	said, err := exec.Command("/usr/bin/osascript", "-e", `do shell script "`+line+`" with administrator privileges`).CombinedOutput()
 	if err != nil {

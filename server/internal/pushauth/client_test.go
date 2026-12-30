@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 	"time"
 )
@@ -20,7 +19,7 @@ func TestCreateAuthRequestReportsNeedsSetup(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	c := NewClientWithBaseURL("test-key", ts.URL, ts.Client())
+	c := NewCloud(ts.URL, nil).Client(Account{APIKey: "test-key"})
 	_, err := c.CreateAuthRequest(context.Background(), "user@example.com", "Example User", "Title", "Detail", "127.0.0.1")
 	if err == nil || !NeedsSetup(err) {
 		t.Fatalf("want a needs-setup error, got %v", err)
@@ -43,7 +42,7 @@ func TestCreateAuthRequestSendsDisplayName(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	c := NewClientWithBaseURL("test-key", ts.URL, ts.Client())
+	c := NewCloud(ts.URL, nil).Client(Account{APIKey: "test-key"})
 	ar, err := c.CreateAuthRequest(context.Background(), "user@example.com", "Example User", "ProIdentity Access", "VPN connection", "127.0.0.1")
 	if err != nil || ar.RequestID != "request-1" {
 		t.Fatalf("CreateAuthRequest: %v %+v", err, ar)
@@ -69,7 +68,7 @@ func TestStatusAndRefusalsAreRead(t *testing.T) {
 		}
 	}))
 	defer ts.Close()
-	c := NewClientWithBaseURL("k", ts.URL, ts.Client())
+	c := NewCloud(ts.URL, nil).Client(Account{APIKey: "k"})
 
 	st, err := c.PollStatus(context.Background(), "ok")
 	if err != nil || st.Status != "approved" || !st.TOTPVerified || st.RespondedAt == nil {
@@ -79,46 +78,6 @@ func TestStatusAndRefusalsAreRead(t *testing.T) {
 	apiErr, ok := AsAPIError(err)
 	if !ok || apiErr.Status != 429 || apiErr.Code != "rate_limited" || apiErr.RetryAfter != 42*time.Second {
 		t.Fatalf("rate limit: %+v", apiErr)
-	}
-	if got := c.CheckKey(context.Background(), true); got.OK {
-		t.Fatalf("missing capability reported as fine: %+v", got)
-	}
-}
-
-func TestCheckKey(t *testing.T) {
-	status, body := http.StatusNotFound, `{"code":"not_found","message":"no such request"}`
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(status)
-		_, _ = w.Write([]byte(body))
-	}))
-	defer ts.Close()
-	c := NewClientWithBaseURL("k", ts.URL, ts.Client())
-	if got := c.CheckKey(context.Background(), false); !got.OK {
-		t.Fatalf("accepted key: %+v", got)
-	}
-	status, body = http.StatusUnauthorized, `{"code":"unauthorized","message":"invalid API key"}`
-	if got := c.CheckKey(context.Background(), false); got.OK {
-		t.Fatalf("bad key: %+v", got)
-	}
-	// Restrictions of the key that this version can't work with: what is wrong
-	// and what to turn off, not the service's code.
-	status = http.StatusForbidden
-	for code, want := range map[string][]string{
-		"api_v2_required":     {"Only API v2", "Extra, and nothing else", "Signed requests", "turn off"},
-		"address_not_allowed": {"this server's address", "Allowed addresses"},
-	} {
-		body = `{"code":"` + code + `","message":"refused"}`
-		for _, notifications := range []bool{false, true} {
-			got := c.CheckKey(context.Background(), notifications)
-			if got.OK || strings.Contains(got.Message, code) {
-				t.Errorf("%s: %+v", code, got)
-			}
-			for _, w := range want {
-				if !strings.Contains(got.Message, w) {
-					t.Errorf("%s: %q is not in %q", code, w, got.Message)
-				}
-			}
-		}
 	}
 }
 

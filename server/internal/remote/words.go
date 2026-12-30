@@ -119,6 +119,21 @@ func factWords(x access.Fact) string {
 			return fmt.Sprintf("%s may on %s until %s: %s", who, device, time.Unix(int64(x.Until), 0).UTC().Format("2006-01-02 15:04 UTC"), rightNames(x.Kinds))
 		}
 		return fmt.Sprintf("the access of %s to %s for a limited time is over", who, device)
+	case access.FactRule:
+		if !x.More {
+			return fmt.Sprintf("the rule for %s on %s is gone: %s", who, device, rightNames(x.Kinds))
+		}
+		asks := "without approval"
+		if x.Ask {
+			var yes []string
+			for _, y := range x.Yes {
+				if yes = append(yes, fmt.Sprintf("%q", y.Who)); y.Role {
+					yes[len(yes)-1] = fmt.Sprintf("the role %q", y.Who)
+				}
+			}
+			asks = "each connection needs the yes of " + strings.Join(yes, " or ")
+		}
+		return fmt.Sprintf("%s may on %s: %s, %s", who, device, rightNames(x.Kinds), asks)
 	case access.FactDevice:
 		if !x.More {
 			return fmt.Sprintf("the device %s is gone", device)

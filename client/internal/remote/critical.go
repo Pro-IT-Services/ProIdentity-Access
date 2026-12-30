@@ -8,12 +8,13 @@ import (
 	"strings"
 	"time"
 
+	"proidentity/remote/access"
 	"proidentity/remote/papers"
 	"proidentity/remote/text"
 )
 
-// Critical devices: nobody connects to them alone (first-terminal.md, stage 10). The person says why, and others read
-// that in their app and sign the very same connection. The device counts them itself.
+// Connections to which others have to agree: with a critical device (first-terminal.md, stage 10), or by a rule on one machine. The person says
+// why, and others read that in their app or on their phone and sign the very same connection. The device counts them itself.
 
 const (
 	codeWhy        = "why-line"      // it is missing, too long, or has something in it that others can't see
@@ -38,33 +39,43 @@ func shows(v text.ApprovalConnection) Approve {
 	return a
 }
 
-// othersAgree sends the approval, which counts once, and waits for the others if there have to be some.
-func (s *Service) othersAgree(ctx context.Context, x *session, r *rights, path string, show Approve, yes papers.Approval) (granted papers.Granted, err error) {
+// othersAgree sends the approval, which counts once, and waits for the others if there have to be some. Without yes the own phone has been asked:
+// then it waits for that one first.
+func (s *Service) othersAgree(ctx context.Context, x *session, r *rights, asks access.Asks, path string, show Approve, yes *papers.Approval) (granted papers.Granted, err error) {
 	var missing papers.Missing
 	answer := later{out: &granted, meanwhile: &missing}
-	_, err = s.askOnce(ctx, "POST", path, yes, &answer)
-	who := []string{}
+	if yes != nil {
+		_, err = s.askOnce(ctx, "POST", path, *yes, &answer)
+	}
+	who := r.asked(asks)
 	for _, p := range r.list.People {
-		if p.Manages && len(p.Keys) > 0 && p.ID != r.me.ID {
+		if asks.Critical > 0 && p.Manages && len(p.Keys) > 0 && p.ID != r.me.ID && !slices.Contains(who, p.Username) {
 			who = append(who, p.Username)
 		}
 	}
-	for told := -1; err == nil && !answer.over; {
-		if len(missing.Agreed) != told || missing.Others != show.Others {
+	told := -1 // so many yes the page knows of
+	for err == nil && !answer.over {
+		if missing.Others > 0 && (len(missing.Agreed) != told || missing.Others != show.Others) {
 			told, show.Others = len(missing.Agreed), missing.Others
 			now := show
-			now.Waits = &Agreeing{Agreed: append([]string{}, missing.Agreed...), Until: missing.Until,
+			now.Phone, now.Waits = nil, &Agreeing{Agreed: append([]string{}, missing.Agreed...), Until: missing.Until,
 				Who: slices.DeleteFunc(slices.Clone(who), func(n string) bool { return slices.Contains(missing.Agreed, n) })}
 			x.step(Step{Do: doApprove, Approve: &now})
 		}
 		select {
 		case <-x.ended.Done(): // so that nobody goes on being asked
 			_, _ = s.ask(context.WithoutCancel(x.ended), "POST", strings.TrimSuffix(path, "/approval")+"/end", nil, nil)
+			if told < 0 {
+				return granted, problem(codePhoneCancelled, nil)
+			}
 			return granted, problem(codeOthersLate, context.Cause(x.ended))
-		case <-time.After(othersAsk):
+		case <-time.After(min(othersAsk, phoneAsk)):
 		}
 		missing = papers.Missing{}
-		_, err = s.ask(x.ended, "GET", path, nil, &answer)
+		_, err = s.ask(context.WithoutCancel(x.ended), "GET", path, nil, &answer)
+	}
+	if told < 0 && yes == nil { // it is about the own phone
+		return granted, phoneProblem(err)
 	}
 	if p, ok := errors.AsType[*Problem](err); ok {
 		switch p.Code {

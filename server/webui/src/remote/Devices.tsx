@@ -8,7 +8,10 @@ import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '
 import { TableCell, TableRow } from '@/components/ui/table'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { remoteApi, type Join, type State } from './api'
-import { CopyLine, Frame, Problem, through, time, Two, useFresh } from './parts'
+import { CopyLine } from '@/components/CopyLine'
+import { Frame, LocalOnly, Problem, through, time, Two, useFresh } from './parts'
+
+const WAYS = { local: 'local', vpn: 'VPN', outside: 'outside' }
 
 /** The devices of remote management, and the line that adds a new one. */
 export default function Devices() {
@@ -61,7 +64,7 @@ function List() {
                   ? <><StatusPill kind="warn" label="Trouble" /><p className="mt-1 text-xs text-muted-foreground">{d.trouble}</p></>
                   : d.through
                   ? <StatusPill kind={d.connected ? 'ok' : 'idle'} label={`${d.through} is ${d.connected ? '' : 'not '}connected`} />
-                  : <StatusPill kind={d.connected ? 'ok' : 'idle'} label={d.connected ? 'Connected' : d.last_seen ? `Last seen ${time(d.last_seen)}` : 'Never connected'} />}
+                  : <StatusPill kind={d.connected ? 'ok' : 'idle'} label={d.connected ? `Connected${d.way ? `, ${WAYS[d.way]}` : ''}` : d.last_seen ? `Last seen ${time(d.last_seen)}` : 'Never connected'} />}
               </TableCell>
             </TableRow>
           ))}
@@ -90,7 +93,7 @@ function AddDevice({ close }: { close: () => void }) {
             </TabsList>
           </Tabs>
         )}
-        {join && !join[system] && <p className="text-sm">The panel is open under an IP address, so there is no line for Windows. Make an installer on the page Installers. It is fine for one PC, too.</p>}
+        {join && !join[system] && <p className="text-sm">{join.local_only ? 'Without a permit' : 'The panel is open under an IP address, so'} there is no line for Windows. Make an installer on the page Installers. It is fine for one PC, too.</p>}
         {join && join[system] && (
           <ol className="space-y-4 text-sm list-decimal pl-5">
             <li>
@@ -101,6 +104,7 @@ function AddDevice({ close }: { close: () => void }) {
           </ol>
         )}
         {join && join[system] && <p className="text-xs text-muted-foreground">For one device, until {time(join.until)}.</p>}
+        {join?.local_only && <LocalOnly />}
         <DialogFooter><Button variant="ghost" onClick={close}>Close</Button></DialogFooter>
       </DialogContent>
     </Dialog>

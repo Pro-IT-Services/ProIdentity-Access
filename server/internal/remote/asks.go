@@ -10,13 +10,14 @@ import (
 	"strings"
 	"time"
 
+	"proidentity/internal/remote/phones"
 	"proidentity/internal/remote/store"
 	"proidentity/remote/access"
 	"proidentity/remote/papers"
 	"proidentity/remote/text"
 )
 
-// What somebody asks the others for: a yes to a connection with a critical device, or access for a limited time.
+// What somebody asks the others for: a yes to a connection, with a critical device or by a rule on one machine, or access for a limited time.
 // This server only passes questions and answers on. A yes counts because a person has signed it, and the devices
 // check that themselves.
 
@@ -32,33 +33,89 @@ const (
 // others is what a session still lacks: the person has touched the key for it, and others have to agree.
 type others struct {
 	yes    papers.Approval
-	needed int
 	agreed []papers.Approval
-	names  []string
-	who    []string // user IDs
+	who    []string // beside each of them the user ID
 	no     string   // who has refused it
 	seen   time.Time
 }
 
-// reason is the line that says why, exactly with a critical device. The caller holds c.mu.
+// connection is what the person of a session has approved, and what the others approve.
+func (s *session) connection() text.ApprovalConnection { return access.Connection(s.ticket) }
+
+// asks is whose yes a session needs by this list.
+func (s *session) asks(l access.List) access.Asks {
+	return l.Asks(s.app.Person, place(s.device, s.target), s.kind(), s.ticket.Abilities...)
+}
+
+// mayAgree says whether a session of somebody else needs the yes of this person. The caller holds c.mu.
+func (c *Control) mayAgree(l access.List, person string, s *session) bool {
+	return l.MayAgree(person, place(s.device, s.target), s.connection())
+}
+
+// reason is the line that says why, exactly if others have to agree. The caller holds c.mu.
 func (c *Control) reason(l access.List, person string, at access.Place, ask papers.AskSession) (*string, error) {
-	if l.Others(at.Keys) == 0 || ask.Kind == text.SessionWatch {
-		if ask.Why != "" {
-			return nil, &refusal{http.StatusConflict, papers.CodeOldList, "this isn't a critical device, or not any more"}
-		}
+	critical, rules := l.Others(at.Keys) > 0 && ask.Kind != text.SessionWatch, l.Asks(person, at, ask.Kind, ask.Abilities...).Rules
+	switch {
+	case len(rules) > 0 && len(c.list.Asks(person, at, ask.Kind, ask.Abilities...).Rules) == 0: // app and device go by the signed roles
+		return nil, &refusal{http.StatusConflict, papers.CodeRoles, "the roles of this person have changed. Somebody who confirms changes has to confirm that first"}
+	case !critical && len(rules) == 0 && ask.Why == "":
 		return nil, nil
-	}
-	if !access.OnCritical(ask.Kind) {
+	case !critical && len(rules) == 0:
+		return nil, &refusal{http.StatusConflict, papers.CodeOldList, "nobody else has to agree to this, or not any more"}
+	case critical && !access.OnCritical(ask.Kind):
 		return nil, &refusal{http.StatusForbidden, papers.CodeNotAllowed, "this is a critical device, and " + kindWords[ask.Kind] + " isn't possible there"}
+	case ask.Why == "":
+		return nil, &refusal{http.StatusConflict, papers.CodeOldList, "others have to agree to this now. Say why you connect"}
 	}
-	if ask.Why == "" {
-		return nil, &refusal{http.StatusConflict, papers.CodeOldList, "this is a critical device now. Say why you connect"}
+	err := text.CheckWhy(ask.Why)
+	if err == nil && !critical { // a phone shows it, too
+		err = text.CheckName(ask.Why)
 	}
-	if err := text.CheckWhy(ask.Why); err != nil {
+	if err != nil {
 		return nil, invalid("why: %v", err)
 	}
 	return &ask.Why, c.notAgain(person, at.Keys)
 }
+
+// byRules are those of these people whose yes a session needs by a rule. The caller holds c.mu.
+func (c *Control) byRules(s *session, ids []string) (list []string) {
+	asks := s.asks(*c.list)
+	for _, id := range ids {
+		if slices.ContainsFunc(asks.Rules, func(who []string) bool { return slices.Contains(who, id) }) {
+			list = append(list, id)
+		}
+	}
+	return list
+}
+
+// nobodyLeft refuses a session for which a rule asks for somebody's yes if nobody is left who could give it for just that rule, also because by
+// today's tables all of them are blocked or out of the role. Those who confirm changes hear of it.
+func (c *Control) nobodyLeft(id text.ID, s *session) error {
+	c.mu.Lock()
+	var could []string
+	for _, who := range s.asks(*c.list).Rules {
+		could = append(could, who...)
+	}
+	c.mu.Unlock()
+	now, err := c.lookUp(could)
+	if err != nil {
+		return err
+	}
+	c.mu.Lock()
+	nobody, line := s.asks(c.now(s.app.Person, s.person, now)).Nobody(), s.line(papers.AlertNobody, id)
+	c.mu.Unlock()
+	if !nobody {
+		return nil
+	}
+	if line.Detail = s.words(); c.limits.ok("nobody "+askName(s.app.Person, place(s.device, s.target).Keys), 1, time.Hour) {
+		if err := c.record(line); err != nil {
+			return err
+		}
+	}
+	return errNobody
+}
+
+var errNobody = &refusal{http.StatusConflict, papers.CodeNobody, "somebody has to say yes to this, and nobody is left who could. Those who manage access hear of it"}
 
 func askName(person string, device text.Hash) string { return person + " " + name(device) }
 
@@ -98,13 +155,12 @@ func fresh(q papers.AskedLimited) bool { return time.Since(time.Unix(q.Asked, 0)
 
 var errAsks = &refusal{http.StatusTooManyRequests, papers.CodeLimit, "too many of your questions wait already"}
 
-// --- a connection with a critical device ----------------------------------------------------
+// --- a connection to which others have to agree ----------------------------------------------
 
 // askOthers: the person has touched the key, and now the others hear of it.
 func (c *Control) askOthers(id text.ID, s *session, yes papers.Approval) error {
 	c.mu.Lock()
-	at := place(s.device, s.target)
-	needed, again, before := c.list.Others(at.Keys), s.others != nil, c.questions(s)
+	needed, again, before := c.list.Lacks(s.asks(*c.list), nil), s.others != nil, c.questions(s)
 	full := c.open(s.app.Person, s)-len(before) >= mostAsks
 	c.mu.Unlock()
 	switch {
@@ -126,7 +182,7 @@ func (c *Control) askOthers(id text.ID, s *session, yes papers.Approval) error {
 	for _, o := range c.questions(s) {
 		c.end(o, "the person has asked anew")
 	}
-	s.others = &others{yes: yes, needed: needed, names: []string{}, seen: time.Now()}
+	s.others = &others{yes: yes, seen: time.Now()}
 	return nil
 }
 
@@ -141,20 +197,20 @@ func (c *Control) questions(s *session) (list []text.ID) {
 	return list
 }
 
-func (c *Control) stillWaits(w http.ResponseWriter, s *session) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if s.others == nil {
-		refuseWith(w, errGone)
-		return
+// stillWaits says who has agreed so far, and how many are still missing at least.
+func (c *Control) stillWaits(w http.ResponseWriter, s *session, agreed []access.Yes, missing int) {
+	names := []string{}
+	for _, y := range agreed {
+		names = append(names, y.Username)
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusAccepted)
-	reply(w, papers.Missing{Others: s.others.needed, Agreed: s.others.names, Until: s.asked.Add(approveTime).Unix()})
+	reply(w, papers.Missing{Others: len(names) + missing, Agreed: names, Until: s.asked.Add(approveTime).Unix()})
 }
 
 // howItStands is what the app asks every second or two while the person waits: for the own phone, or for others. The
-// ticket is made only here, so while the app is there.
+// ticket is made only here, so while the app is there. What counts now is asked each time: whoever has lost a key or the right to say yes since
+// is asked again, or somebody else is.
 func (c *Control) howItStands(w http.ResponseWriter, r *http.Request, a app, p person) {
 	id, err := text.ParseID(r.PathValue("id"))
 	c.mu.Lock()
@@ -166,30 +222,46 @@ func (c *Control) howItStands(w http.ResponseWriter, r *http.Request, a app, p p
 	}
 	o := s.others
 	o.seen = time.Now()
-	no, yes, agreed, enough := o.no, o.yes, slices.Clone(o.agreed), len(o.agreed) >= o.needed
+	no, yes, all, said := o.no, o.yes, slices.Clone(o.agreed), c.byRules(s, o.who)
 	if no != "" {
 		c.end(id, "others have refused it")
 	}
 	c.mu.Unlock()
-	switch {
-	case no != "":
+	if no != "" {
 		refuse(w, http.StatusForbidden, papers.CodeRefused, fmt.Errorf("%q has said no", no))
 		return
-	case !enough:
-		c.stillWaits(w, s)
+	}
+	now, err := c.lookUp(said) // somebody may have been blocked, or have left the role, after his yes
+	if err != nil {
+		refuseWith(w, err)
 		return
 	}
-	t, err := c.grant(id, s, p, yes, nil, agreed...) // with a critical device no code counts
-	if errors.Is(err, access.ErrOthers) { // one of them doesn't count any more, or it needs more now
+	c.mu.Lock()
+	s.agreers = now
+	list := c.now(a.Person, p, now)
+	c.mu.Unlock()
+	var agreed []access.Yes
+	var count []papers.Approval
+	for _, x := range all {
+		if who, err := list.Agreed(c.policy, place(s.device, s.target), s.connection(), x); err == nil {
+			agreed, count = append(agreed, who), append(count, x)
+		}
+	}
+	if missing := list.Lacks(s.asks(list), agreed); missing > 0 {
 		c.mu.Lock()
-		o.agreed, o.who, o.names, o.needed = nil, nil, []string{}, max(c.list.Others(place(s.device, s.target).Keys), 1)
-		for _, a := range agreed {
-			if who, err := c.list.Agreed(c.policy, access.Connection(s.ticket), a); err == nil {
-				o.agreed, o.who, o.names = append(o.agreed, a), append(o.who, who.ID), append(o.names, who.Username)
+		if len(o.agreed) == len(all) {
+			o.agreed, o.who = count, nil
+			for _, y := range agreed {
+				o.who = append(o.who, y.ID)
 			}
 		}
 		c.mu.Unlock()
-		c.stillWaits(w, s)
+		c.stillWaits(w, s, agreed, missing)
+		return
+	}
+	t, err := c.grant(id, s, p, yes, nil, count...) // a code was checked when the person has approved it
+	if errors.Is(err, access.ErrOthers) {           // since a moment. The next question says it
+		c.stillWaits(w, s, nil, 1)
 		return
 	}
 	if err != nil {
@@ -199,76 +271,152 @@ func (c *Control) howItStands(w http.ResponseWriter, r *http.Request, a app, p p
 	reply(w, papers.Granted{Ticket: t})
 }
 
-// waitsForOthers finds a connection of somebody else that waits for this person's yes.
-func (c *Control) waitsForOthers(session, person string) (id text.ID, s *session, err error) {
+// waitsForOthers finds a connection of somebody else that waits for this person's yes. list is the one that counts for this person now.
+func (c *Control) waitsForOthers(session string, a app, p person) (id text.ID, s *session, list access.List, err error) {
 	id, err = text.ParseID(session)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if s = c.sessions[id]; err != nil || s == nil || s.others == nil || s.others.no != "" || s.app.Person == person {
-		return id, nil, errGone
+	if s = c.sessions[id]; err != nil || s == nil || s.others == nil || s.others.no != "" {
+		return id, nil, list, errGone
 	}
-	return id, s, nil
+	if list = c.now(a.Person, p); !c.mayAgree(list, a.Person, s) { // it doesn't hear that there is one
+		return id, nil, list, errGone
+	}
+	if len(c.byRules(s, []string{a.Person})) > 0 && (s.app.Installation == a.Installation || strings.EqualFold(s.person.Computer, p.Computer)) {
+		return id, nil, list, errSamePC
+	}
+	return id, s, list, nil
 }
 
-// agree is the yes of somebody else who may confirm changes. Whether it counts, the signed list says, here and on the
+// errSamePC: nobody can see who sits there, so with a second account one person could say yes to himself. Each account, and each user of Windows, has
+// an installation of its own, so the name of the computer says it, too. An app that somebody has changed can give another name.
+var errSamePC = &refusal{http.StatusConflict, papers.CodeSamePC, "this is the computer from which somebody wants to connect. Say yes on another one"}
+
+// agree is the yes of somebody else, with a security key or the code from the phone. Whether it counts, the signed list says, here and on the
 // device.
 func (c *Control) agree(w http.ResponseWriter, r *http.Request, a app, p person) {
 	var yes papers.Approval
 	if !body(w, r, &yes) {
 		return
 	}
-	id, s, err := c.waitsForOthers(r.PathValue("id"), a.Person)
+	id, s, list, err := c.waitsForOthers(r.PathValue("id"), a, p)
+	if err == nil && yes.Phone != nil {
+		err = errOnlyAsked
+	}
 	if err == nil && !c.limits.ok("agree "+a.Person, 20, time.Minute) {
 		err = &refusal{http.StatusTooManyRequests, papers.CodeLimit, "too many tries"}
+	}
+	if err == nil {
+		err = c.takeYes(id, s, list, a, p, yes, func() error {
+			if yes.Computer == nil {
+				return nil
+			}
+			return c.code(r, a, p)
+		})
 	}
 	if err != nil {
 		refuseWith(w, err)
 		return
 	}
-	c.mu.Lock()
-	list, line := *c.list, s.line(criticalAgreed, id)
-	c.mu.Unlock()
-	who, err := list.Agreed(c.policy, access.Connection(s.ticket), yes)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// takeYes notes somebody's yes, if it is one. last is what is asked when everything else is right.
+func (c *Control) takeYes(id text.ID, s *session, list access.List, a app, p person, yes papers.Approval, last func() error) error {
+	who, err := list.Agreed(c.policy, place(s.device, s.target), s.connection(), yes)
 	if err != nil || who.ID != a.Person {
-		refuse(w, http.StatusForbidden, papers.CodeNotAllowed, fmt.Errorf("this isn't a yes of this person to this connection: %v", err))
-		return
+		return &refusal{http.StatusForbidden, papers.CodeNotAllowed, fmt.Sprintf("this isn't a yes of this person to this connection: %v", err)}
 	}
-	line.Detail = "to " + s.words()
+	if err := last(); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	line := s.line(criticalAgreed, id)
+	c.mu.Unlock()
+	line.Detail = "to " + s.words() + ", with " + with(yes, who.Key)
 	line.Person, line.Username, line.Computer = a.Person, p.Username, p.Computer
 	if err := c.record(line); err != nil {
-		refuseWith(w, err)
-		return
+		return err
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	o := s.others
 	if c.sessions[id] != s || o == nil || o.no != "" {
+		return errGone
+	}
+	if !slices.Contains(o.who, a.Person) {
+		o.agreed, o.who = append(o.agreed, yes), append(o.who, a.Person)
+	}
+	return nil
+}
+
+// agreeing names what a phone is asked for when somebody else connects.
+func agreeing(id text.ID) string { return "agree " + id.String() }
+
+// agreeOnPhone lets this person say yes on the own phone, which shows who connects, to what, and why.
+func (c *Control) agreeOnPhone(w http.ResponseWriter, r *http.Request, a app, p person) {
+	id, s, list, err := c.waitsForOthers(r.PathValue("id"), a, p)
+	if err != nil {
+		refuseWith(w, err)
+		return
+	}
+	q, err := list.OnPhone(a.Person, s.connection())
+	if err != nil {
+		refuseWith(w, invalid("%v", err))
+		return
+	}
+	c.mu.Lock()
+	line := s.line("", id)
+	c.mu.Unlock()
+	line.Detail = "for " + s.words()
+	line.Person, line.Username, line.Computer = a.Person, p.Username, p.Computer
+	c.onPhone(w, a, p, agreeing(id), q, line, func(p person, _ phones.Key, yes papers.Approval) (any, error) {
+		_, s, list, err := c.waitsForOthers(id.String(), a, p) // after these minutes
+		if err != nil {
+			return nil, err
+		}
+		return nil, c.takeYes(id, s, list, a, p, yes, func() error { return nil })
+	})
+}
+
+// agreed is what the app of that person asks until the phone has answered.
+func (c *Control) agreed(w http.ResponseWriter, r *http.Request, a app, p person) {
+	id, err := text.ParseID(r.PathValue("id"))
+	if err != nil {
 		refuseWith(w, errGone)
 		return
 	}
-	if !slices.Contains(o.who, a.Person) {
-		o.agreed, o.who, o.names = append(o.agreed, yes), append(o.who, a.Person), append(o.names, who.Username)
-	}
-	w.WriteHeader(http.StatusNoContent)
+	c.phoneAnswer(agreeing(id))(w, r, a, p)
 }
 
 // disagree is a no. One is enough, also if the connection is open already: then it ends.
 func (c *Control) disagree(w http.ResponseWriter, r *http.Request, a app, p person) {
 	id, err := text.ParseID(r.PathValue("id"))
+	if err != nil {
+		err = errGone
+	} else {
+		err = c.saysNoTo(id, a, p)
+	}
+	if err != nil {
+		refuseWith(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (c *Control) saysNoTo(id text.ID, a app, p person) error {
 	c.mu.Lock()
 	s := c.sessions[id]
-	if err != nil || s == nil || s.app.Person == a.Person || (s.others == nil || s.others.no != "") && !(s.granted && s.by.Critical) {
+	if s == nil || (s.others == nil || s.others.no != "") && !s.granted || !c.mayAgree(c.now(a.Person, p), a.Person, s) {
 		c.mu.Unlock()
-		refuseWith(w, errGone)
-		return
+		return errGone
 	}
 	line := s.line(criticalRefused, id)
 	line.Detail = s.words()
 	c.mu.Unlock()
 	line.Person, line.Username, line.Computer = a.Person, p.Username, p.Computer
 	if err := c.record(line); err != nil {
-		refuseWith(w, err)
-		return
+		return err
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -279,7 +427,7 @@ func (c *Control) disagree(w http.ResponseWriter, r *http.Request, a app, p pers
 	} else {
 		s.others.no = p.Username
 	}
-	w.WriteHeader(http.StatusNoContent)
+	return nil
 }
 
 // getAsks is what waits for this person's yes, and what this person has asked for.
@@ -287,10 +435,10 @@ func (c *Control) getAsks(w http.ResponseWriter, _ *http.Request, a app, p perso
 	out := papers.Asks{Connections: []papers.AskedConnection{}, Limited: []papers.AskedLimited{}}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	manages := c.standing(a.Person, p).manages
+	manages, list := c.standing(a.Person, p).manages, c.now(a.Person, p)
 	for id, s := range c.sessions {
-		if o := s.others; manages && o != nil && o.no == "" && s.app.Person != a.Person && !slices.Contains(o.who, a.Person) {
-			b, err := text.Bytes(access.Connection(s.ticket))
+		if o := s.others; o != nil && o.no == "" && !slices.Contains(o.who, a.Person) && c.mayAgree(list, a.Person, s) {
+			b, err := text.Bytes(s.connection())
 			if err != nil {
 				refuseWith(w, err)
 				return
@@ -309,7 +457,7 @@ func (c *Control) getAsks(w http.ResponseWriter, _ *http.Request, a app, p perso
 
 // --- access for a limited time ---------------------------------------------------------------
 
-// askLimited lets somebody ask for a right that this person doesn't have. It is only a question: whoever agrees signs
+// askLimited lets somebody ask for a further right on a device that he sees. It is only a question: whoever agrees signs
 // a step of his own.
 func (c *Control) askLimited(w http.ResponseWriter, r *http.Request, a app, p person) {
 	var q papers.AskLimited
@@ -326,6 +474,10 @@ func (c *Control) askLimited(w http.ResponseWriter, r *http.Request, a app, p pe
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if d, t := c.at(q.Device); !c.on() || !c.shows(a.Person, p)(d, t) { // somebody has taken it away since a moment
+		refuseWith(w, errNoTarget)
+		return
+	}
 	next := c.access
 	next.Asks = append(slices.DeleteFunc(slices.Clone(next.Asks), func(o papers.AskedLimited) bool {
 		return !fresh(o) || o.Person == a.Person && o.Device == q.Device
@@ -348,7 +500,7 @@ func (c *Control) mayAsk(a app, p person, q papers.AskLimited) (line store.Event
 	switch {
 	case len(me.Keys)+len(me.Computers)+len(me.Phones) == 0:
 		return line, asked, &refusal{http.StatusForbidden, papers.CodeNoKey, "nobody has confirmed a security key or phone of this person yet"}
-	case d == nil:
+	case !c.shows(a.Person, p)(d, t):
 		return line, asked, errNoTarget
 	case q.Hours < 1 || q.Hours > mostHours:
 		return line, asked, invalid("between 1 hour and %d days", mostHours/24)
@@ -366,7 +518,7 @@ func (c *Control) mayAsk(a app, p person, q papers.AskLimited) (line store.Event
 	if err := c.list.After(step); err != nil {
 		return line, asked, invalid("%v", err)
 	}
-	if !slices.ContainsFunc(q.Kinds, func(kind string) bool { return !c.can(a.Person, p, d, t, kind) }) {
+	if now := c.now(a.Person, p); !slices.ContainsFunc(q.Kinds, func(kind string) bool { _, ok := now.MayAlone(a.Person, at, kind); return !ok }) {
 		return line, asked, invalid("this person may do that already")
 	}
 	if err := c.notAgain(a.Person, at.Keys); err != nil {
@@ -405,7 +557,20 @@ func askLine(kind string, a app, p person, d *device, t *access.Target) store.Ev
 // given says whether a question has got its yes: the list gives all of it. The caller holds c.mu.
 func (c *Control) given(l access.List, q papers.AskedLimited) bool {
 	d, t := c.at(q.Device)
-	return !fresh(q) || d == nil || !slices.ContainsFunc(q.Kinds, func(kind string) bool { _, ok := l.MayOn(q.Person, place(d, t), kind); return !ok })
+	return !fresh(q) || d == nil || !slices.ContainsFunc(q.Kinds, func(kind string) bool { _, ok := l.MayAlone(q.Person, place(d, t), kind); return !ok })
+}
+
+// couldSee says whether the person of a question sees its device by this list, whose entries are in r. The caller holds c.mu.
+func (c *Control) couldSee(l access.List, r rights, q papers.AskedLimited) bool {
+	if t := r.target(func(t access.Target) bool { return t.ID == q.Device }); t != nil {
+		return sees(l, q.Person, t.Place(), "", t)
+	}
+	d := c.deviceOf(q.Device)
+	if d == nil {
+		return false
+	}
+	e, err := l.Device(r.Entries[name(d.sum)])
+	return err == nil && sees(l, q.Person, access.Place{Keys: d.sum, Group: e.Group}, d.System, nil)
 }
 
 // refuseAsk is somebody's no, or the person has thought better of it.

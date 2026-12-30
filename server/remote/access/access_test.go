@@ -638,7 +638,7 @@ func TestJoinLine(t *testing.T) {
 	if _, err := papers.JoinSettings(line, code[:20], s.Server); err == nil {
 		t.Error("half a code passes")
 	}
-	w := vectors.Must(papers.JoinLineWindows(line, papers.NewJoinCode(), s.Server.MainKey))
+	w := vectors.Must(papers.JoinLineWindows(line, papers.NewJoinCode(), s.Server.MainKey, nil))
 	if !strings.HasSuffix(w[:strings.LastIndex(w, " ")], "/agent/install?system=windows) } "+line) {
 		t.Error(w)
 	}

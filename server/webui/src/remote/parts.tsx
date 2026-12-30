@@ -1,6 +1,4 @@
 import { useCallback, useEffect, useState } from 'react'
-import { Check, Copy } from 'lucide-react'
-import { Button } from '@/components/ui/button'
 import { Table, TableBody, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 
 const REFRESH_MS = 5000
@@ -30,6 +28,11 @@ export function Problem({ text }: { text: string }) {
   return <div role="alert" className="mb-4 rounded-md border border-destructive/30 bg-destructive/10 px-4 py-3 text-sm text-destructive">{text}</div>
 }
 
+/** Under an installer or a line that carries only the server's local addresses (papers.InstallerFiles.LocalOnly). */
+export function LocalOnly() {
+  return <p className="text-xs text-muted-foreground">It works in the network of this server and in its VPN. With a free permit it also works under your domain, from everywhere: Access app, Remote management, Ask for a free permit.</p>
+}
+
 export function Frame({ heads, children }: { heads: string[]; children: React.ReactNode }) {
   return (
     <div className="rounded-xl border border-border bg-card overflow-hidden">
@@ -47,20 +50,6 @@ export function Two({ first, second }: { first: string; second: string }) {
       <p className="font-medium">{first}</p>
       {second && <p className="text-xs text-muted-foreground">{second}</p>}
     </>
-  )
-}
-
-/** A line that somebody runs elsewhere. */
-export function CopyLine({ text }: { text: string }) {
-  const [copied, setCopied] = useState(false)
-  useEffect(() => setCopied(false), [text])
-  return (
-    <div className="mt-1.5 flex items-start gap-2">
-      <code className="min-w-0 flex-1 select-all break-all rounded-md border border-border bg-secondary/60 p-3 font-mono text-xs">{text}</code>
-      <Button variant="outline" size="sm" onClick={() => navigator.clipboard.writeText(text).then(() => setCopied(true)).catch(() => {})}>
-        {copied ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}{copied ? 'Copied' : 'Copy'}
-      </Button>
-    </div>
   )
 }
 

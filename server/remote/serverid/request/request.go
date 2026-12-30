@@ -1,4 +1,4 @@
-// Package request is what a customer sends to the owner of the permit key. Only the app and the owner's command have it: which domains a permit
+// Package request is what a customer sends to whoever gives permits. Only the app, relsign and the owner's page for permits have it: which domains a permit
 // may name is looked at before one is signed, and never by an agent, whose lists would get old.
 package request
 
@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 
+	"proidentity/remote/serverid"
 	"proidentity/remote/sign"
 	"proidentity/remote/text"
 )
@@ -21,13 +22,19 @@ type Request struct {
 	Domain       *string   `json:"domain,omitempty"` // as Domain gives it. None: the server has only an IP address
 	MainKey      text.Pair `json:"main_key"`
 	List         uint64    `json:"list"` // number of the newest list of working keys
+	// Pages are the codes of the owner's keys that this app takes permits from (serverid.PageKey.ID), so he sees whether a permit from his page would
+	// count there. An app before 0.8.1 names none.
+	Pages []string `json:"pages,omitempty"`
 }
 
 const format = "proidentity-permit-request-1"
 
 // Bytes is the file that the person sends.
 func (r Request) Bytes() ([]byte, error) {
-	r.Format = format
+	r.Format, r.Pages = format, nil
+	for _, k := range serverid.PermitKey().Own {
+		r.Pages = append(r.Pages, k.ID())
+	}
 	if err := r.check(); err != nil {
 		return nil, err
 	}

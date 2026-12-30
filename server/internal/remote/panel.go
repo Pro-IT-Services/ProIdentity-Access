@@ -4,6 +4,7 @@ package remote
 
 import (
 	"net/http"
+	"net/netip"
 	"slices"
 	"strings"
 	"time"
@@ -25,13 +26,14 @@ func (c *Control) panelDevices() papers.PanelDevices {
 		return out
 	}
 	c.forget()
+	outside := c.outsideNow()
 	for _, d := range c.setup.Agents {
 		x := papers.PanelDevice{Computer: d.Computer, Version: d.Version, Address: d.Address, Asked: d.Asked}
 		switch d.State {
 		case waiting:
 			out.Waiting = append(out.Waiting, x)
 		case accepted:
-			x.Name, x.Group, x.Connected, x.LastSeen, x.Critical = d.Name, c.groupName(d.entry.Group), d.events != nil, d.LastSeen, c.list.Others(d.sum)
+			x.Name, x.Group, x.Connected, x.Way, x.LastSeen, x.Critical = d.Name, c.groupName(d.entry.Group), d.events != nil, d.way(outside), d.LastSeen, c.list.Others(d.sum)
 			if o := c.twin(d); o != nil {
 				x.Trouble = "Same SSH host key as " + o.Name + ", so nobody can connect to either of them"
 			} else if d.Knows > c.list.Number {
@@ -58,7 +60,7 @@ func (c *Control) panelDevices() papers.PanelDevices {
 }
 
 func (c *Control) panelRights() papers.PanelRights {
-	out := papers.PanelRights{People: []papers.PanelPerson{}, Groups: []papers.PanelGroup{}, Limited: []papers.PanelLimited{}}
+	out := papers.PanelRights{People: []papers.PanelPerson{}, Groups: []papers.PanelGroup{}, Limited: []papers.PanelLimited{}, Rules: []papers.PanelRule{}}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !c.on() {
@@ -101,7 +103,24 @@ func (c *Control) panelRights() papers.PanelRights {
 	for _, r := range c.list.Roles {
 		names[access.RoleName(r.ID)] = "Role " + r.Name
 	}
-	for _, g := range c.list.Groups {
+	for _, r := range c.list.Rules() {
+		x := papers.PanelRule{Who: names[r.Who], Rights: rightNames(r.Kinds), Ask: []string{}}
+		for _, h := range c.list.Devices {
+			if e, ok := entry(h); ok && h.Keys == r.Device {
+				x.Device = e.Name
+			}
+		}
+		for _, y := range r.Yes {
+			if names[y] != "" { // whoever is gone doesn't stand there any more
+				x.Ask = append(x.Ask, names[y])
+			}
+		}
+		if r.Ask && len(x.Ask) == 0 {
+			x.Ask = append(x.Ask, "nobody any more")
+		}
+		out.Rules = append(out.Rules, x)
+	}
+	for _, g := range c.list.MachineGroups() {
 		x := papers.PanelGroup{Name: g.Name, Rights: []papers.PanelRight{}}
 		for _, d := range c.setup.Agents {
 			if d.State == accepted && d.entry.Group == g.ID {
@@ -132,10 +151,11 @@ func (c *Control) panelJoin(w http.ResponseWriter, r *http.Request, who remoteho
 	c.installers.remember(c, r)
 	c.mu.Lock()
 	k, on, address, may := c.keys, c.on(), "", error(nil)
+	var at []netip.AddrPort
+	only := false
 	script, ok := c.agents.file("unix-setup")
 	if on {
-		address = c.address(r)
-		may = c.mayGoTo(address)
+		address, at, only, may = c.leads(c.address(r))
 	}
 	c.mu.Unlock()
 	switch {
@@ -157,11 +177,11 @@ func (c *Control) panelJoin(w http.ResponseWriter, r *http.Request, who remoteho
 	if err == nil {
 		code, err = papers.LineCode(j.Code, k.server.MainKey, text.ID{})
 	}
-	if err == nil {
-		j.Line, err = papers.UnixLine(address, code, script.SHA256)
+	if j.LocalOnly = only; err == nil {
+		j.Line, err = papers.UnixLine(address, papers.WithLocal(code, at), script.SHA256)
 	}
 	if err == nil {
-		j.Windows, err = papers.JoinLineWindows(address, j.Code, k.server.MainKey)
+		j.Windows, err = papers.JoinLineWindows(address, j.Code, k.server.MainKey, at)
 	}
 	if err != nil {
 		refuseWith(w, err)

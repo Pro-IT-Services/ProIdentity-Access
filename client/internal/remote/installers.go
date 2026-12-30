@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -54,8 +55,9 @@ type Lines struct {
 	Script    string `json:"script"`
 	Arguments string `json:"arguments"`
 	Unix      string `json:"unix"`
-	Scanner   string `json:"scanner"` // Unix with one more word: the machine checks files for everybody
-	Eset      string `json:"eset"`    // the same with the ESET that is there already. Empty: this program doesn't offer it (scan.EsetOffered)
+	LocalOnly bool   `json:"local_only"` // as in papers.InstallerFiles
+	Scanner   string `json:"scanner"`    // Unix with one more word: the machine checks files for everybody
+	Eset      string `json:"eset"`       // the same with the ESET that is there already. Empty: this program doesn't offer it (scan.EsetOffered)
 }
 
 func (s *Service) Installers() ([]Installer, error) {
@@ -77,7 +79,7 @@ func (s *Service) showInstallers(r *rights, got []papers.Installer) []Installer 
 	defer s.mu.Unlock()
 	for _, i := range got {
 		x := Installer{ID: i.ID.String(), By: i.By, Until: i.Until, Computers: i.Computers, Used: i.Used, Stopped: i.Stopped, Own: i.Own, Outside: i.Outside}
-		for _, g := range r.list.Groups {
+		for _, g := range r.list.MachineGroups() {
 			if g.ID == i.Group {
 				x.Group = g.Name
 			}
@@ -117,8 +119,10 @@ func (s *Service) NewInstaller(group string, computers, days int, own, outside b
 	if err := n.Check(); err != nil {
 		return Installer{}, problem(codeRequest, err)
 	}
-	if err := s.mayGoTo(r.SignIn, r.address()); err != nil {
+	if _, _, only, err := s.leads(r.SignIn, r.address()); err != nil {
 		return Installer{}, err
+	} else if only && outside { // out there nobody reaches a local address
+		return Installer{}, problem(papers.CodeNeedsPermit, nil)
 	}
 	if err := papers.CheckOutside(r.address()); outside && err != nil {
 		return Installer{}, problem(codeOutside, err)
@@ -158,7 +162,11 @@ func (s *Service) shownInstaller(ctx context.Context, id string) (SignIn, *relsi
 	if err != nil {
 		return fails(err)
 	}
-	if err := s.mayGoTo(r.SignIn, r.address()); err != nil {
+	address, at, only, err := s.leads(r.SignIn, r.address())
+	if err == nil && i.Outside {
+		address, at, err = r.address(), nil, s.mayGoTo(r.SignIn, r.address())
+	}
+	if err != nil {
 		return fails(err)
 	}
 	release, err := s.released(ctx, r.SignIn)
@@ -171,7 +179,8 @@ func (s *Service) shownInstaller(ctx context.Context, id string) (SignIn, *relsi
 			return fails(err)
 		}
 	}
-	l, err := linesFor(r.address(), i.Code, r.known.MainKey, i.Group, secret, release)
+	l, err := linesFor(address, r.address(), i.Code, r.known.MainKey, i.Group, secret, at, release)
+	l.LocalOnly = only
 	return r.SignIn, release, l, err
 }
 
@@ -183,7 +192,8 @@ func (r *rights) address() string {
 	return strings.TrimSuffix(r.Address, "/")
 }
 
-func linesFor(address, code string, mainKey text.Pair, group, secret text.ID, release *relsig.AgentRelease) (Lines, error) {
+// linesFor gives all of them. A scanner needs no permit, so its line may lead to web, the domain, also when address is a local one.
+func linesFor(address, web, code string, mainKey text.Pair, group, secret text.ID, at []netip.AddrPort, release *relsig.AgentRelease) (Lines, error) {
 	script, ok := release.File("unix-setup")
 	if !ok {
 		return Lines{}, problem(codeNotOurs, errors.New("the release has no script"))
@@ -192,10 +202,11 @@ func linesFor(address, code string, mainKey text.Pair, group, secret text.ID, re
 	if secret != (text.ID{}) {
 		c = papers.WithSecret(c, secret)
 	}
+	c = papers.WithLocal(c, at)
 	word, e2 := papers.Word(address, c)
 	unix, e3 := papers.UnixLine(address, c, script.SHA256)
-	scanner, e4 := papers.UnixLineScanner(address, c, script.SHA256, false)
-	eset, e5 := papers.UnixLineScanner(address, c, script.SHA256, true)
+	scanner, e4 := papers.UnixLineScanner(web, c, script.SHA256, false)
+	eset, e5 := papers.UnixLineScanner(web, c, script.SHA256, true)
 	if !scan.EsetOffered() {
 		eset = ""
 	}
@@ -251,7 +262,7 @@ var releaseKeys = relsig.Builtin
 // released is the agent that this server gives out for new computers, if we have released it. The app remembers the newest one that it has
 // ever seen, and takes no older one: it may have a hole that is known since.
 func (s *Service) released(ctx context.Context, in SignIn) (*relsig.AgentRelease, error) {
-	res, err := s.open443(ctx, in, "/remote/agent/release", askTime)
+	res, err := s.loads(ctx, in, "/release", askTime)
 	if err != nil {
 		return nil, err
 	}
@@ -293,7 +304,7 @@ func (s *Service) loadAgent(ctx context.Context, in SignIn, release *relsig.Agen
 	if !ok {
 		return problem(codeNotOurs, errors.New("the release has no file for this system"))
 	}
-	res, err := s.open443(ctx, in, "/remote/agent/program?system="+system, loadAgent)
+	res, err := s.loads(ctx, in, "/program?system="+system, loadAgent)
 	if err != nil {
 		return err
 	}
@@ -304,10 +315,18 @@ func (s *Service) loadAgent(ctx context.Context, in SignIn, release *relsig.Agen
 	return nil
 }
 
-// open443 asks for something that everybody may load. What it gives has to be checked.
-func (s *Service) open443(ctx context.Context, in SignIn, path string, within time.Duration) (*http.Response, error) {
-	client := &http.Client{Timeout: within, Transport: managed.Transport}
-	q, err := http.NewRequestWithContext(ctx, "GET", in.Client.BaseURL+"/api/v1"+path, nil)
+// loads asks for something that everybody may load: over the link if there is one, and otherwise at the web address. What it gives has to be checked.
+func (s *Service) loads(ctx context.Context, in SignIn, path string, within time.Duration) (*http.Response, error) {
+	if h := s.overLink(in); h != nil {
+		if res, err := opens(ctx, &http.Client{Timeout: within, Transport: h.Transport}, "http://control/v1/app"+path); err == nil {
+			return res, nil
+		}
+	}
+	return opens(ctx, &http.Client{Timeout: within, Transport: managed.Transport}, in.Client.BaseURL+"/api/v1/remote/agent"+path)
+}
+
+func opens(ctx context.Context, client *http.Client, url string) (*http.Response, error) {
+	q, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
 		return nil, problem(codeServer, err)
 	}
@@ -339,7 +358,7 @@ func (s *Service) mayAdd(in SignIn) bool {
 		return false
 	}
 	var own papers.Own
-	return in.Client.Ask("/remote/own", nil, &own) == nil
+	return s.asksAs(in, s.overLink(in), "/own", nil, &own) == nil
 }
 
 func (s *Service) askOwn() (in SignIn, own papers.Own, known *knownServer, err error) {
@@ -347,7 +366,7 @@ func (s *Service) askOwn() (in SignIn, own papers.Own, known *knownServer, err e
 	if !ok {
 		return in, own, nil, problem(codeSignedOut, nil)
 	}
-	if err := in.Client.Ask("/remote/own", nil, &own); err != nil {
+	if err := s.asksAs(in, s.overLink(in), "/own", nil, &own); err != nil {
 		return in, own, nil, problem(papers.CodeNotFound, coded(err))
 	}
 	if known, err = s.memory.server(in.Address); err == nil && known != nil && known.MainKey != own.Server.MainKey {
@@ -379,7 +398,8 @@ func (s *Service) AddOwn(code string) error {
 		return problem(codeOther, errors.New("the server shows another main key now"))
 	}
 	permit, _ := judge(own.Server.MainKey, own.Server.Papers, own.Permit)
-	if err := mayGo(strings.TrimSuffix(in.Address, "/"), permit); err != nil {
+	address, at, _, err := leads(strings.TrimSuffix(in.Address, "/"), permit, own.Local)
+	if err != nil {
 		return err
 	}
 	ctx := context.Background()
@@ -391,7 +411,7 @@ func (s *Service) AddOwn(code string) error {
 	if err != nil {
 		return problem(codeServer, err)
 	}
-	return s.host.Install(strings.TrimSuffix(in.Address, "/"), lineCode, func(system string, w io.Writer) (relsig.AgentFile, error) {
+	return s.host.Install(address, papers.WithLocal(lineCode, at), func(system string, w io.Writer) (relsig.AgentFile, error) {
 		f, _ := release.File(system)
 		return f, s.loadAgent(ctx, in, release, system, w)
 	})

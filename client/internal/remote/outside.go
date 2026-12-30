@@ -40,8 +40,10 @@ func (s *Service) toControl(ctx context.Context, l *linked) (*link.Conn, error) 
 			s.outside = t
 		}
 		l.way.Dial = s.outside.DialContext
-		if c, err := l.way.ToControl(ctx); err == nil || !had || ctx.Err() != nil {
-			return c, err
+		if c, err := l.way.ToControl(ctx); err == nil {
+			return c, nil
+		} else if !had || ctx.Err() != nil {
+			return nil, errors.Join(err, inside)
 		}
 		s.noTunnel() // the server may have forgotten its place
 	}

@@ -11,7 +11,9 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/binary"
+	"fmt"
 
 	"github.com/fxamacker/cbor/v2"
 
@@ -48,14 +50,38 @@ func (k *Key) Record(person string) approval.Key {
 }
 
 // Register gives the complete registration, as Windows or our Mac client hand it over.
-func (k *Key) Register(v text.ApprovalRegisterKey) []byte {
+func (k *Key) Register(v text.ApprovalRegisterKey) []byte { return k.register(must(text.Bytes(v))) }
+
+func (k *Key) register(signed []byte) []byte {
 	point := must(k.private.PublicKey.Bytes())
 	cose := Encode(map[int]any{1: 2, 3: -7, -1: 1, -2: point[1:33], -3: point[33:]})
 	tail := binary.BigEndian.AppendUint16(k.Model[:], uint16(len(k.Credential)))
 	tail = append(append(tail, k.Credential...), cose...)
 	data := k.authData(k.Flags|0x40, tail, k.Outputs)
-	format, statement := k.Proof(message(data, must(text.Bytes(v))))
+	format, statement := k.Proof(message(data, signed))
 	return Encode(map[string]any{"fmt": format, "attStmt": statement, "authData": data})
+}
+
+// RegisterOn is what a browser gives after a registration on a web page (https://permits.example.com). The key's Name is that of the page.
+func (k *Key) RegisterOn(page string, challenge []byte) (clientData, object []byte) {
+	clientData = ClientData("webauthn.create", page, challenge)
+	return clientData, k.register(clientData)
+}
+
+// SignOn is what a browser gives after a touch on a web page.
+func (k *Key) SignOn(page string, challenge []byte) (authData, clientData, signature []byte) {
+	return k.SignClientData(ClientData("webauthn.get", page, challenge))
+}
+
+// SignClientData signs whatever a browser may have written.
+func (k *Key) SignClientData(clientData []byte) (authData, same, signature []byte) {
+	data := k.authData(k.Flags, nil, nil)
+	return data, clientData, signWith(k.private, message(data, clientData))
+}
+
+// ClientData is written by the browser, not by the page.
+func ClientData(kind, page string, challenge []byte) []byte {
+	return fmt.Appendf(nil, `{"type":"%s","challenge":"%s","origin":"%s","crossOrigin":false}`, kind, base64.RawURLEncoding.EncodeToString(challenge), page)
 }
 
 // Sign approves v. With a salt it also gives the recording secret.

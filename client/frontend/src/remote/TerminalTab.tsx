@@ -18,7 +18,7 @@ import { LookAgain } from './Target'
 import { rt, why } from './texts'
 
 /** A terminal that somebody has asked for. Lives as long as its tab. */
-export interface TerminalOf { device: string; name: string; user: string; keyFile: string; through?: string /* the device that reaches it, if it has no program of ours */; mac?: boolean; why?: string /* for a critical device */ }
+export interface TerminalOf { device: string; name: string; user: string; keyFile: string; through?: string /* the device that reaches it, if it has no program of ours */; mac?: boolean; why?: string /* for others who have to agree */; files?: boolean /* also those for which somebody has to agree */ }
 
 /** Names with which somebody has got in since the app has started. Nothing of a login is ever stored. */
 export const usedUsers = new Set<string>()
@@ -95,7 +95,7 @@ export function TerminalTab({ tab, visible, active, light, onLook, onLogin, onCh
     setWatch(nobody)
     let id: string
     try {
-      id = await service.Connect(tab.device, { user: tab.user, key_file: tab.keyFile, passphrase, phone: wantsPhone(), cols: t.cols, rows: t.rows, before: before(), why: tab.why ?? '' })
+      id = await service.Connect(tab.device, { user: tab.user, key_file: tab.keyFile, passphrase, phone: wantsPhone(), cols: t.cols, rows: t.rows, before: before(), why: tab.why ?? '', files: !!tab.files })
     } catch (e) {
       const p = problemOf(e)
       if (mine !== run.current) return

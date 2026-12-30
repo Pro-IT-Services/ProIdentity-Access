@@ -502,7 +502,7 @@ func TestNoRulesNoTunnel(t *testing.T) {
 // In Docker only the host can open the port. The guard says which one it is, and that it holds back the tunnel.
 func TestOutsideInDocker(t *testing.T) {
 	c := New("config.yaml", nil, nil)
-	c.vpn = fakeVPN{&[]string{}}
+	c.vpn = fakeVPN{names: &[]string{}}
 	c.host.Containers, c.relay.user, c.host.State = true, relayUser, t.TempDir()
 	c.wall.set, c.wall.find = func(int, uint16, bool) (int, error) { return 0, nil }, func() ([]netip.Addr, error) { return nil, nil }
 	c.setup = &setup{Port: 7443, TunnelPort: papers.TunnelPort}

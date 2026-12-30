@@ -328,7 +328,7 @@ var oldFiles = []string{"lab", "viewers"}
 // forgetEverything is for a server that begins anew: devices join again. The recordings go, too,
 // because nobody could open them any more.
 func (c *Control) forgetEverything() (err error) {
-	for _, f := range append(oldFiles, fileSetup, fileAccess, fileInstallers, fileScanners, fileUpdates, fileOutside, filePermit, fileCodes, fileCleared, "recordings", "halves", "sessions") {
+	for _, f := range append(oldFiles, fileSetup, fileAccess, fileInstallers, fileScanners, fileUpdates, fileOutside, filePermit, fileCodes, fileCleared, "recordings", "halves", "sessions", "seen") {
 		err = errors.Join(err, os.RemoveAll(filepath.Join(c.host.State, f)))
 	}
 	return err

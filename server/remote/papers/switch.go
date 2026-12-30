@@ -39,6 +39,7 @@ const (
 	NeedPort    = "port"       // the port is free on the chosen addresses, for TCP
 	NeedDisk    = "disk"       // FreeDisk is free where the recordings go
 	NeedParts   = "containers" // only in Docker: relay, tunnel and guard run
+	NeedFilter  = "filter"     // not a must, and there only if somebody has switched the filter for the VPN off: then everybody there reaches the port
 	NeedAgents  = "agents"     // not a must: the programs for the devices came with the server, and are genuine
 )
 

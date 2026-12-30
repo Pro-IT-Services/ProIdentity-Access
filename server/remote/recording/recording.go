@@ -65,6 +65,9 @@ const (
 	Picture = 'p'
 	// File is one line about a copied file: a files.Fact.
 	File = 'f'
+	// Seen stands where somebody could see something for the first time, or has done something. Before it is only how the
+	// session came about. Without it nobody has.
+	Seen = 's'
 	// More stands only in the end piece: so many lines about notes, gaps and files (8) had no place in it, and
 	// the numbers of the pieces in which these lie, each as the distance to the one before (varint).
 	More = 'm'
@@ -80,6 +83,14 @@ type Store interface {
 	// Begin gets the first piece and the server's half of the key.
 	Begin(piece []byte, half text.Random) error
 	Piece(number uint64, piece []byte) error
+}
+
+// Marks is a Store that also notes whether anybody could see something in this session, or has done something. A
+// connection that comes to nothing has a recording like any other one, but nobody has to look for it among the rest.
+type Marks interface {
+	Store
+	Seen()              // now, for the first time
+	Nothing(why string) // the session ends, and that never was
 }
 
 // Writer makes one recording. It is safe for several goroutines.
@@ -107,6 +118,8 @@ type Writer struct {
 	err      error // of the last attempt to store
 	ended    bool
 	size     []byte // the last SizeData
+	seen     bool   // Seen was called, or something has come that somebody could see
+	blank    bool   // pictures don't count for that
 	since    int    // bytes of output since playing could begin
 	marks    []byte // notes, gaps and files once more, for the end piece
 	more     uint64 // so many lines don't fit in there
@@ -149,6 +162,39 @@ func newWriter(out Store, key sign.Key, list text.RecordingViewers, ticket text.
 	return w, w.err
 }
 
+// Seen says that somebody could see something from now on, or does something. Output, files and pictures say it by
+// themselves: in doubt it was seen.
+func (w *Writer) Seen() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.see()
+}
+
+func (w *Writer) see() {
+	if w.seen || w.ended {
+		return
+	}
+	w.seen = true
+	w.event(Seen, nil)
+	if m, ok := w.out.(Marks); ok {
+		m.Seen()
+	}
+}
+
+// Blank is for pictures that show nothing yet but an empty window. They count only after Seen.
+func (w *Writer) Blank() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.blank = true
+}
+
+// WasSeen says whether there was anything, also after the end.
+func (w *Writer) WasSeen() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.seen
+}
+
 func lockHalf(list text.RecordingViewers, key text.Hash, session text.ID) text.LockRecordingHalf {
 	return text.LockRecordingHalf{LockFor: text.LockFor{Server: list.Server, Recipient: key, Item: session.String()}}
 }
@@ -173,6 +219,7 @@ func contentKey(mine, half text.Random, session text.ID) (cipher.AEAD, text.Hash
 func (w *Writer) Output(p []byte) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	w.see()
 	for len(p) > 0 {
 		n := min(len(p), PieceSize/2)
 		w.event(Output, p[:n])
@@ -205,6 +252,9 @@ func (w *Writer) Resize(cols, rows uint32) {
 func (w *Writer) Picture(p []byte) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if !w.blank {
+		w.see()
+	}
 	return w.kept(Picture, p)
 }
 
@@ -212,6 +262,9 @@ func (w *Writer) Picture(p []byte) bool {
 func (w *Writer) Whole(p []byte) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if !w.blank {
+		w.see()
+	}
 	w.begin()
 	return w.kept(Picture, p)
 }
@@ -221,7 +274,7 @@ func (w *Writer) Whole(p []byte) bool {
 func (w *Writer) File(fact []byte, over bool) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.err != nil || !w.kept(File, fact) {
+	if w.see(); w.err != nil || !w.kept(File, fact) {
 		return false
 	}
 	if over && w.lies > 0 {
@@ -297,7 +350,7 @@ func (w *Writer) add(kind byte, t time.Duration, data []byte) {
 		return
 	}
 	// Nothing is left out unnoticed: many small files could hide one that nobody should see.
-	if kind != File { // File counts those itself
+	if kind != File && kind != Seen { // File counts those itself
 		w.more++
 	}
 	if n := w.head.Number; n != w.lies {
@@ -305,7 +358,7 @@ func (w *Writer) add(kind byte, t time.Duration, data []byte) {
 	}
 }
 
-func isMark(kind byte) bool { return kind == Note || kind == Gap || kind == File }
+func isMark(kind byte) bool { return kind == Note || kind == Gap || kind == File || kind == Seen }
 
 // Tick closes a piece that is old enough and tries again to store one that failed. The agent
 // calls it every second, so a quiet terminal is written too.
@@ -324,6 +377,9 @@ func (w *Writer) End(why string) error {
 	defer w.mu.Unlock()
 	if w.ended {
 		return w.err
+	}
+	if m, ok := w.out.(Marks); ok && !w.seen {
+		m.Nothing(why)
 	}
 	w.flush()
 	w.event(Note, []byte("end "+why))
@@ -346,6 +402,7 @@ func (w *Writer) End(why string) error {
 func (w *Writer) Cut() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	w.see() // nobody knows
 	w.event(Note, []byte("cut"))
 	w.flush()
 	w.ended = true

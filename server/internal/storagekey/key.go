@@ -59,6 +59,9 @@ func newKey() Key {
 	return keyOf(secret)
 }
 
+// ForTests is a key that no file and no database knows.
+func ForTests() *Key { k := newKey(); return &k }
+
 func keyOf(secret []byte) Key { return Key{secret: func() []byte { return secret }} }
 
 func (k Key) equal(other Key) bool { return bytes.Equal(k.secret(), other.secret()) }

@@ -46,6 +46,21 @@ export default function People() {
               </TableRow>
             ))}
           </Frame>
+          {all.rules.length > 0 && (
+            <>
+              <h2 className="mt-8 mb-3 text-sm font-semibold">Rules for single devices</h2>
+              <Frame heads={['Who', 'Device', 'May', 'Each connection needs the yes of']}>
+                {all.rules.map((r, i) => (
+                  <TableRow key={i}>
+                    <TableCell className="font-medium">{r.who}</TableCell>
+                    <TableCell>{r.device}</TableCell>
+                    <TableCell>{r.rights}</TableCell>
+                    <TableCell>{r.ask.join(' or ') || 'nobody, no approval'}</TableCell>
+                  </TableRow>
+                ))}
+              </Frame>
+            </>
+          )}
           {all.limited.length > 0 && (
             <>
               <h2 className="mt-8 mb-3 text-sm font-semibold">Access for a limited time</h2>

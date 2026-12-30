@@ -79,7 +79,7 @@ function Keys({ access: a, load, phoneFirst, onPhone }: { access: Access; load: 
             ))}
           </ul>
         </>}
-        {a.older && <Notice><p>{rt('olderState')}{!!a.older_by?.length && ` ${rt('alert.olderBy', { name: a.older_on ?? '', who: a.older_by.join(', ') })}`}</p><Button size="sm" className="mt-2" onClick={() => setRecovering(true)}>{rt('recoverOpen')}</Button></Notice>}
+        {a.older && <Notice><p>{rt('olderState')}{!!a.older_on && !!a.older_by?.length && ` ${rt('alert.olderBy', { name: a.older_on, who: a.older_by.join(', ') })}`}</p><Button size="sm" className="mt-2" onClick={() => setRecovering(true)}>{rt('recoverOpen')}</Button></Notice>}
         {a.further && (a.one_admin && a.manage ? <p>{rt('furtherOne')}</p> : <><p>{rt('furtherText')}</p><Code code={a.further} /></>)}
         {a.next && <Notice><p className="font-medium">{rt(has ? 'nextTitle' : 'nextTitleCode')}</p><p className="mt-0.5">{has ? rt(a.one_admin && a.manage ? 'nextTextOne' : 'nextText') : rt(a.one_admin && a.manage ? 'nextCode' : 'nextCodeTwo')}</p></Notice>}
         {touch.busy ? !(byCode && !has) && <TouchNow twice={!a.next} /> : (touch.problem ?? confirms.problem) && <ProblemText problem={(touch.problem ?? confirms.problem)!} />}

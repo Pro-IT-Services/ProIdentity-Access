@@ -5,6 +5,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"proidentity/internal/api/admin"
 	"proidentity/internal/audit"
 	"proidentity/internal/notify"
+	"proidentity/internal/pushauth"
 )
 
 type notificationAdmin struct {
@@ -67,7 +69,7 @@ func (s *Server) handleAdminNotifications(w http.ResponseWriter, r *http.Request
 	lastError, unknown := s.notify.Status()
 	jsonOK(w, map[string]any{
 		"enabled":        s.notify.Enabled(),
-		"key_configured": s.notificationClient() != nil,
+		"key_configured": s.pushAuthClient() != nil,
 		"admins":         admins,
 		"users":          users,
 		"recent":         recent,
@@ -247,6 +249,10 @@ func (s *Server) handleAdminTestNotification(w http.ResponseWriter, r *http.Requ
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 	res, err := s.notify.SendTest(ctx)
+	if _, refused := pushauth.AsAPIError(err); refused || errors.Is(err, pushauth.ErrNoAnswer) {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": pushauth.Explain(err)})
+		return
+	}
 	if err != nil {
 		jsonError(w, http.StatusBadGateway, err.Error())
 		return

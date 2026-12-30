@@ -2,7 +2,8 @@ import { useState } from 'react'
 import { StatusPill } from '@/components/StatusPill'
 import { Button } from '@/components/ui/button'
 import { remoteApi, type ScannerHere } from './api'
-import { CopyLine, Problem, useFresh } from './parts'
+import { CopyLine } from '@/components/CopyLine'
+import { Problem, useFresh } from './parts'
 
 const PILL: Record<ScannerHere['state'], ['idle' | 'ok' | 'warn', string]> = {
   none: ['idle', 'Not on this server'],

@@ -4,6 +4,7 @@ package remotehook
 
 import (
 	"net/http"
+	"net/netip"
 
 	"github.com/go-chi/chi/v5"
 
@@ -21,9 +22,21 @@ type Hook interface {
 	Routes(open, signedIn chi.Router, who func(*http.Request) Caller)
 }
 
-// VPN is what this part may ask the VPN server.
+// VPN is what this part may ask the VPN server, and the one thing that it tells it.
 type VPN interface {
 	All() []*wireguard.ServerInstance
+	// Open says who in the VPN reaches the private port without a resource for it. It counts until the next call. The VPN never
+	// asks back, so nothing that goes wrong in this part holds up a connection. An error means that not every session has it yet:
+	// whoever calls has to try it again.
+	Open(Opening) error
+}
+
+// Opening is the private port for the VPN: TCP to exactly these addresses of this server, for full admins, these people and these
+// sessions. Everybody else needs a resource for it, as for any other port.
+type Opening struct {
+	At       []netip.AddrPort // none: it is closed for all
+	People   []string         // user IDs
+	Sessions []string         // VPN sessions of computers that people reach through remote management, whoever works there
 }
 
 // Tell sends a message to these people (user IDs) and to those who are chosen for alerts, also while alerts are

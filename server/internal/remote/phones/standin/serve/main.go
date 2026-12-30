@@ -2,7 +2,8 @@
 
 // serve is the stand-in for ProIdentity as a program, for test machines, with phones made of
 // software. A server built with the tag lab asks it instead of ProIdentity if the file that serve
-// writes lies in Control's state folder as "proidentity-standin".
+// writes lies in Control's state folder as "proidentity-standin". For signing in, codes and alerts it also needs
+// PROIDENTITY_PUSH_BASE_URL (https, or an address of the same machine) and PROIDENTITY_PUSH_STANDIN, the name of that file.
 //
 //	go run -tags lab,softkey ./internal/remote/phones/standin/serve -listen :9898 -url http://ADDRESS:9898 -file standin.json
 //
@@ -31,7 +32,7 @@ func main() {
 	listen, url, file := flag.String("listen", "127.0.0.1:9898", ""), flag.String("url", "http://127.0.0.1:9898", "how the server reaches it"), flag.String("file", "standin.json", "for the server")
 	flag.Parse()
 	s := standin.Make()
-	s.URL = *url
+	s.URL, s.Rights = *url, append(s.Rights, "notifications")
 	b, err := json.Marshal(standin.File{URL: s.URL, Roots: s.Roots})
 	if err == nil {
 		err = os.WriteFile(*file, b, 0o600)

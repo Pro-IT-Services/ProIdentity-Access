@@ -1,9 +1,11 @@
 package serverid_test
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
+	"encoding/json/v2"
+	"fmt"
 	"os"
 	"slices"
 	"testing"
@@ -13,7 +15,6 @@ import (
 	"proidentity/remote/relsig"
 	"proidentity/remote/serverid"
 	"proidentity/remote/serverid/permittest"
-	"proidentity/remote/sign"
 	"proidentity/remote/text"
 )
 
@@ -116,24 +117,6 @@ func TestReleaseKey(t *testing.T) {
 	}
 }
 
-// A key only for permits, if there is one some day, stands beside the release key.
-func TestOwnKey(t *testing.T) {
-	keys := serverid.Keys{Release: by.Release, Own: vectors.Pair("permit key")}
-	s := vectors.Must(vectors.Key("permit key").Sign(permit(nil)))
-	if _, err := keys.Open(s); err != nil {
-		t.Error(err)
-	}
-	if _, err := keys.Open(*signed("release key", permit(nil))); err != nil {
-		t.Error("the release key doesn't count beside it:", err)
-	}
-	if _, err := by.Open(s); err == nil {
-		t.Error("counts without being built in")
-	}
-	if _, err := keys.Open(vectors.Must(vectors.Key("somebody").Sign(permit(nil)))); err == nil {
-		t.Error("one by somebody else")
-	}
-}
-
 // After a new release key exactly the permits that were out go on counting, and nothing else that the earlier key has signed.
 func TestEarlier(t *testing.T) {
 	out, thief := signed("somebody", permit(nil)), signed("somebody", permit(func(p *text.PermitServer) { p.Number = 13 }))
@@ -151,16 +134,54 @@ func TestEarlier(t *testing.T) {
 	}
 }
 
-// What is in the programs: our release key, and no key only for permits yet.
+// What is in the programs: our release key, and permit-key.json as the owner's page has written it.
 func TestPermitKey(t *testing.T) {
 	k := serverid.PermitKey()
 	if k.Release.ID() == "" || k.Release.ID() != relsig.Builtin().Release.ID() {
 		t.Error("it isn't the release key of this program")
 	}
-	if k.Own != (text.Pair{}) {
-		if _, _, err := sign.Parse(k.Own); err != nil {
+	b := vectors.Must(os.ReadFile("permit-key.json"))
+	none := string(bytes.TrimSpace(b)) == "null" // there is no page yet
+	var f serverid.FromPage
+	if err := json.Unmarshal(b, &f, json.RejectUnknownMembers(true)); err != nil || (len(f.Keys) == 0) != none || len(f.Keys) != len(k.Own) {
+		t.Fatal("permit-key.json isn't the file of the owner's page:", err)
+	}
+	for _, own := range f.Keys {
+		if err := serverid.CheckPageKey(own); err != nil {
 			t.Error("permit-key.json:", err)
 		}
+	}
+	if slices.ContainsFunc(f.Earlier, func(s string) bool { return len(s) != 64 }) {
+		t.Error("permit-key.json: earlier")
+	}
+
+	// "release.ps1 check" compares (K24), LAST_PERMIT_KEY is the file of the last release. The page may have been put back from an older backup, so nothing
+	// that was taken back there may be missing here, nor a permit that counts there. The owner says yes to whatever is new.
+	path := os.Getenv("LAST_PERMIT_KEY")
+	if path == "" {
+		return
+	}
+	var last serverid.FromPage
+	if err := json.Unmarshal(vectors.Must(os.ReadFile(path)), &last); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range last.Withdrawn {
+		if !slices.Contains(f.Withdrawn, n) {
+			t.Errorf("permit %d was taken back in the last release, and would count again", n)
+		}
+	}
+	for _, s := range last.Earlier {
+		if !slices.Contains(f.Earlier, s) {
+			t.Errorf("a permit that counts in the last release would count no more: %s", s)
+		}
+	}
+	for _, k := range f.Keys {
+		if !slices.Contains(last.Keys, k) {
+			fmt.Printf("NEW: the YubiKey %s of %s gives permits\n", k.ID(), k.Page)
+		}
+	}
+	if n := len(slices.DeleteFunc(f.Earlier, func(s string) bool { return slices.Contains(last.Earlier, s) })); n > 0 {
+		fmt.Printf("NEW: permits that go on counting although their YubiKey was taken out: %d\n", n)
 	}
 }
 

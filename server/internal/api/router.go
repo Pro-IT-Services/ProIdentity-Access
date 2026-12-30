@@ -23,6 +23,7 @@ import (
 	"proidentity/internal/auth"
 	"proidentity/internal/config"
 	"proidentity/internal/notify"
+	"proidentity/internal/pushauth"
 	"proidentity/internal/remotehook"
 	"proidentity/internal/requestip"
 	"proidentity/internal/session"
@@ -46,6 +47,9 @@ type Server struct {
 	key    *storagekey.Key
 	remote remotehook.Hook
 	router *chi.Mux
+	// cloud is only for tests, see proIdentity. checking: one asks at a time how ProIdentity takes requests.
+	cloud    *pushauth.Cloud
+	checking sync.Mutex
 }
 
 func NewServer(cfg *config.Config, db *sqlx.DB, sessions *session.Manager, registry *wireguard.Registry, wa *webauthn.WebAuthn, key *storagekey.Key, remote remotehook.Hook) *Server {
@@ -53,7 +57,7 @@ func NewServer(cfg *config.Config, db *sqlx.DB, sessions *session.Manager, regis
 	if db != nil {
 		s.notify = notify.New(db, s.setting, func() notify.Sender {
 			// A nil *Client must not become a non-nil Sender.
-			if c := s.notificationClient(); c != nil {
+			if c := s.pushAuthClient(); c != nil {
 				return c
 			}
 			return nil
@@ -357,11 +361,19 @@ func (s *Server) buildRouter() *chi.Mux {
 
 			// System settings
 			r.With(RequirePerm(auth.PermSystemSettings)).Group(func(r chi.Router) {
-				sth := &admin.SettingsHandler{DB: s.db, Key: s.key, Notify: s.notify, Confirm: s.confirmAdmin, PushTurnedOn: func() { s.syncPushUsers() }}
+				sth := &admin.SettingsHandler{DB: s.db, Key: s.key, Notify: s.notify, Confirm: s.confirmAdmin, PushTurnedOn: func() {
+					select { // another key, so how is it used?
+					case s.proIdentity().Changed <- struct{}{}:
+					default:
+					}
+					s.syncPushUsers()
+				}}
 				r.With(RequireAdmin).Get("/admin/push-sync", s.handlePushSyncStatus)
 				// Contacts ProIdentity for many people: full admins only, like the push settings.
 				r.With(RequireAdmin, rateLimit(5, time.Minute)).Post("/admin/push-sync", s.handlePushSync)
+				r.With(rateLimit(20, time.Minute)).Get("/admin/settings/proidentity", s.handleTestProIdentity)
 				r.With(rateLimit(10, time.Minute)).Post("/admin/settings/proidentity/test", s.handleTestProIdentity)
+				r.With(RequireAdmin, rateLimit(5, time.Minute)).Post("/admin/settings/proidentity/signing-key", s.handleNewSigningKey)
 				r.Get("/admin/settings", sth.List)
 				r.Put("/admin/settings", sth.Update)
 			})

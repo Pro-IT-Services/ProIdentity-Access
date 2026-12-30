@@ -7,6 +7,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unicode/utf8"
 
 	"wg-client/internal/remote/browse"
@@ -43,8 +44,8 @@ func (s *Service) Page(device string, light bool, words map[string]string, phone
 }
 
 // VNC is the same for a device with VNC. In the window stands a page of ours, whose browser reads what VNC sends.
-func (s *Service) VNC(device string, light bool, words map[string]string, phone bool) (string, error) {
-	return s.page(text.SessionVNC, device, light, words, phone, "")
+func (s *Service) VNC(device string, light bool, words map[string]string, phone bool, why string) (string, error) {
+	return s.page(text.SessionVNC, device, light, words, phone, why)
 }
 
 func (s *Service) page(kind, device string, light bool, words map[string]string, phone bool, why string) (string, error) {
@@ -59,7 +60,7 @@ func (s *Service) page(kind, device string, light bool, words map[string]string,
 	if s.host.OldMac {
 		return "", problem(codeOldMac, nil)
 	}
-	return s.start(&session{signIn: in.Client, device: d.ID, phone: phone, why: why, kind: kind}, func(x *session) error {
+	return s.start(&session{signIn: in.Client, device: d.ID, phone: phone, why: why, kind: kind}, func(x *session) (err error) {
 		c, keys, target, err := s.open(x, papers.AskSession{Kind: kind, Agent: d.ID}, d)
 		if err != nil {
 			return err
@@ -82,17 +83,23 @@ func (s *Service) page(kind, device string, light bool, words map[string]string,
 		if err != nil {
 			return err
 		}
-		defer r.Close()
-		go func() { ends(r.Run()); close(orders) }()
+		defer func() { r.End(wordOf(err)) }()
+		go func() { ends(r.Run()) }()
 
 		there := make(chan struct{})
+		var open *atomic.Bool // VNC
 		begin := browse.Begin{Folder: s.pages(), Name: target.Name, Light: light, Words: words, Say: s.first(device)}
 		var proxy *browse.Proxy
 		if kind == text.SessionVNC {
+			open = new(atomic.Bool)
+			opens := sync.OnceFunc(func() {
+				open.Store(true)
+				orders <- browse.Order{Do: browse.Whole}
+			})
 			begin.Ours, begin.Unsafe = true, words["plain"]
 			start := url.URL{Scheme: "https", Host: strings.TrimSuffix(net.JoinHostPort(target.Found.Address, ""), ":"), Path: "/"}
 			begin.Start, begin.Own = start.String(), []string{browse.Place(&start)}
-			proxy, err = browse.NewVNC(browse.Screen{Address: target.Found.Address, Files: s.host.Pages, Words: words, Light: light, Dial: recorded{r, there}.Desktop, Over: func(refused bool) {
+			proxy, err = browse.NewVNC(browse.Screen{Address: target.Found.Address, Files: s.host.Pages, Words: words, Light: light, Dial: recorded{r, there, opens}.Desktop, Open: opens, Over: func(refused bool) {
 				if refused {
 					ends(&Problem{Code: codeVNCLogin})
 				}
@@ -108,7 +115,7 @@ func (s *Service) page(kind, device string, light bool, words map[string]string,
 			if strings.HasPrefix(begin.Start, "http:") {
 				begin.Unsafe = words["plain"]
 			}
-			proxy, err = browse.NewProxy(*target, recorded{r, there}, words, func(error) { ends(&Problem{Code: codeIdentity}) })
+			proxy, err = browse.NewProxy(*target, recorded{r, there, nil}, words, func(error) { ends(&Problem{Code: codeIdentity}) })
 		}
 		if err != nil {
 			return err
@@ -136,11 +143,16 @@ func (s *Service) page(kind, device string, light bool, words map[string]string,
 		x.live.Store(webPage{r, w})
 		x.step(Step{Do: doReady})
 		go func() {
-			for o := range orders {
-				_ = w.Tell(o)
+			for {
+				select {
+				case o := <-orders:
+					_ = w.Tell(o)
+				case <-x.ended.Done():
+					return
+				}
 			}
 		}()
-		go func() { ends(shown(r, w, checks, sync.OnceFunc(func() { close(there) }))) }()
+		go func() { ends(shown(r, w, checks, open, sync.OnceFunc(func() { close(there) }))) }()
 		return <-over
 	}), nil
 }
@@ -165,6 +177,7 @@ func (s *Service) first(device string) bool {
 type recorded struct {
 	*reach.Session
 	there <-chan struct{}
+	open  func() // see heard
 }
 
 func (r recorded) wait(ctx context.Context) error {
@@ -194,12 +207,42 @@ func (r recorded) Desktop(ctx context.Context) (net.Conn, error) {
 	if err := r.wait(ctx); err != nil {
 		return nil, err
 	}
-	return r.Session.Desktop(ctx)
+	c, err := r.Session.Desktop(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &heard{c, reach.Login{Kind: r.Kind}, r.open}, nil
+}
+
+// heard sees what passes between our page and VNC. After the login the page may show a desktop, whatever it says itself: it
+// reads what a hostile server sends. The device in between goes by the same rule.
+type heard struct {
+	net.Conn
+	login reach.Login
+	open  func()
+}
+
+func (h *heard) Read(b []byte) (int, error) {
+	n, err := h.Conn.Read(b)
+	if h.login.Came(n) {
+		h.open()
+	}
+	return n, err
+}
+
+func (h *heard) Write(b []byte) (int, error) {
+	if h.login.Sent(b) {
+		h.open()
+	}
+	return h.Conn.Write(b)
 }
 
 // shown passes on what the window shows, until it is closed. there is called when the first picture is on its way.
-// With VNC the window has only a page of ours, which opens nothing and gives no files.
-func shown(r *reach.Session, w PageWindow, checks *pageFiles, there func()) error {
+// With VNC the window has only a page of ours, which opens nothing and gives no files. Until VNC is open it shows only
+// its own words, and they belong into no recording. It is open when the page says so, or with the bytes that have come
+// (heard), whichever is first.
+func shown(r *reach.Session, w PageWindow, checks *pageFiles, open *atomic.Bool, there func()) error {
+	own := false // only words of ours have come since the first picture
 	for {
 		n, err := w.Next()
 		if err != nil {
@@ -207,10 +250,14 @@ func shown(r *reach.Session, w PageWindow, checks *pageFiles, there func()) erro
 		}
 		switch n.Do {
 		case browse.Picture:
-			if n.Picture != nil {
-				if err = r.Picture(*n.Picture); err == nil && n.Picture.Last {
-					there()
-				}
+			if n.Picture == nil {
+				continue
+			}
+			if own = own && !(open.Load() && n.Picture.First); own {
+				err = r.Same()
+			} else if err = r.Picture(*n.Picture); err == nil && n.Picture.Last {
+				there()
+				own = open != nil && !open.Load()
 			}
 		case browse.Same:
 			err = r.Same()

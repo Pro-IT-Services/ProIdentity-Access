@@ -13,6 +13,7 @@ import (
 
 	"github.com/jmoiron/sqlx"
 
+	"proidentity/internal/pushauth"
 	"proidentity/internal/remote/store"
 	"proidentity/internal/storagekey"
 	"proidentity/remote/papers"
@@ -51,7 +52,7 @@ type person struct {
 
 var errNotAllowed = errors.New("this sign-in or this computer doesn't count any more, or this person was blocked")
 
-// tables asks the database of the VPN server. key opens the one secret in it that this part needs (apiKey).
+// tables asks the database of the VPN server. key opens the one secret in it that this part needs (proIdentity).
 type tables struct {
 	db  *sqlx.DB
 	key *storagekey.Key
@@ -155,6 +156,17 @@ func (t tables) everybody() (out papers.People, err error) {
 	return out, nil
 }
 
+// vpnSession is a connection with one of our VPN servers.
+type vpnSession struct {
+	ID     string `db:"id"`
+	Source string `db:"source"` // where the app has asked for it from, on 443
+}
+
+func (t tables) sessionsAt(address netip.Addr) (list []vpnSession, err error) {
+	err = t.db.Select(&list, "SELECT id, COALESCE(source_ip, '') AS source FROM sessions WHERE assigned_ip=?", address.String())
+	return list, err
+}
+
 func (t tables) add(e store.Event) error { return store.Add(t.db, e) }
 
 func (t tables) events(before int64, n int) ([]papers.LogEntry, error) {
@@ -168,19 +180,8 @@ func (t tables) alerts(after int64) ([]papers.Alert, error) {
 func (t tables) seen(person string) (int64, error)   { return store.Seen(t.db, person) }
 func (t tables) see(person string, line int64) error { return store.See(t.db, person, line) }
 
-// apiKey is the key for ProIdentity that the panel has, the same as for signing in. Empty: there is none.
-func (t tables) apiKey() (string, error) {
-	var stored string
-	err := t.db.Get(&stored, "SELECT `value` FROM settings WHERE `key`=?", storagekey.PushAPIKey)
-	if errors.Is(err, sql.ErrNoRows) || err == nil && stored == "" {
-		return "", nil
-	}
-	if err != nil {
-		return "", err
-	}
-	plain, err := t.key.Open(storagekey.Setting, storagekey.PushAPIKey, stored)
-	return string(plain), err
-}
+// proIdentity is the key for ProIdentity that the panel has and how it is used, the same as for signing in. Without a key it is empty.
+func (t tables) proIdentity() (pushauth.Account, error) { return pushauth.Read(t.db, t.key) }
 
 // secondFactor says whether somebody signs in with a second one, a code or the phone.
 func (t tables) secondFactor(id string) (has bool, err error) {

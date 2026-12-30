@@ -18,10 +18,15 @@ import (
 )
 
 func theOwner(t *testing.T) *permittest.Owner {
-	owner, was := permittest.New(t), permitKey
+	owner := permittest.New(t)
+	setOwner(t, owner)
+	return owner
+}
+
+func setOwner(t *testing.T, owner *permittest.Owner) {
+	was := permitKey
 	permitKey = func() serverid.Keys { return owner.Public }
 	t.Cleanup(func() { permitKey = was })
-	return owner
 }
 
 // verified gives the server a permit for example.com.
@@ -81,7 +86,13 @@ func TestDomainNeedsPermit(t *testing.T) {
 // Who the server is only those hear who have the code of its main key. A permit counts only if the owner has signed it for exactly this
 // server. Then all devices and apps get it, also after a new start, and everybody hears in time that it ends.
 func TestPermit(t *testing.T) {
-	owner := theOwner(t)
+	for how, owner := range permittest.Both(t) {
+		t.Run(how, func(t *testing.T) { onePermit(t, owner) })
+	}
+}
+
+func onePermit(t *testing.T, owner *permittest.Owner) {
+	setOwner(t, owner)
 	m := startAll(t)
 	boss, k := m.boss(), m.c.keys
 	sum, err := text.Sum(text.KeyMain{Keys: k.server.MainKey})

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 
+	"proidentity/remote/access"
 	"proidentity/remote/papers"
 	"proidentity/remote/text"
 )
@@ -21,6 +22,8 @@ type Running struct {
 	Gap      bool     `json:"gap"`   // it can't be recorded now
 	Mine     bool     `json:"mine"`  // it runs in this app
 	Watch    bool     `json:"watch"` // this person may watch it
+	// Asks: somebody has to say yes to that first, by a rule, and these can. None: nobody is left. Not there: it needs nobody.
+	Asks *[]string `json:"asks,omitempty"`
 }
 
 // runs is a running connection with its device, as somebody has confirmed it.
@@ -58,9 +61,13 @@ func (s *Service) Running() ([]Running, error) {
 				continue
 			}
 			if c := r.device(d); c.OK {
-				v.Name, v.Watch = c.Name, x.Kind != text.SessionWatch && r.list.May(r.me.ID, c.group, text.SessionWatch)
+				v.Name, v.Watch = c.Name, x.Kind != text.SessionWatch && r.may(c.place(), text.SessionWatch)
 				if v.Watch {
 					one.device = &d
+					if asks := r.list.Asks(r.me.ID, c.place(), text.SessionWatch); len(asks.Rules) > 0 {
+						who := append([]string{}, r.asked(asks)...)
+						v.Asks = &who
+					}
 				}
 				if c.target != nil {
 					v.Through = r.nameOf(c.target.Through, devices)
@@ -74,6 +81,12 @@ func (s *Service) Running() ([]Running, error) {
 	defer s.mu.Unlock()
 	s.running = running
 	return out, nil
+}
+
+// may says whether this person has a right on a device now, also one that needs somebody's yes.
+func (r *rights) may(at access.Place, kind string) bool {
+	_, ok := r.list.MayOn(r.me.ID, at, kind)
+	return ok
 }
 
 // End ends a running connection of anybody. The person there reads who it was.

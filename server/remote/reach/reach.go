@@ -122,9 +122,14 @@ const (
 	WhySignedOut  = "signed-out" // the person has signed out in Windows
 	WhyLeft       = "left"       // the person has chosen "Disconnect" in Windows. The desktop stays
 	WhyIdle       = "idle"       // Windows ends desktops that nobody uses
+	WhyNotOpened  = "not-opened" // it has taken the login, or not even answered it, but no desktop came for minutes
 	WhyFrozen     = "frozen"     // it sends no picture any more, so nobody would see what keys and clicks do
 	WhyWindows    = "windows"    // an administrator there, or Windows itself, has ended it
 )
+
+// ByApp stands before a reason that only the app knows, because the device in between can't read what the target says. It signs
+// that as the app's word, and whoever shows it says so.
+const ByApp = "app:"
 
 // WhyOf translates the numbers of FreeRDP (freerdp_get_last_error). Those of Windows itself (Set Error Info)
 // are the same with class 1. What isn't here is terminal.WhyError.
@@ -144,6 +149,8 @@ func WhyOf(number uint32) string {
 		return WhyChanged
 	case 0x2000c:
 		return WhyNoNLA
+	case 0x2001c:
+		return WhyNotOpened
 	case 0x10005:
 		return WhyTaken
 	case 0x1000c:

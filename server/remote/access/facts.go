@@ -38,6 +38,15 @@ type Fact struct {
 	// Proven: nobody had to, because the app of whoever proposes it has checked that it came with an installer of that app
 	// (text.AccessDevice.Installer).
 	Proven bool `json:"proven,omitempty"`
+	// Ask: of a rule. Each connection needs the yes of one of Yes.
+	Ask bool    `json:"ask,omitempty"`
+	Yes []Named `json:"yes,omitempty"`
+}
+
+// Named is a person by the username, or a role of the server.
+type Named struct {
+	Who  string `json:"who"`
+	Role bool   `json:"role,omitempty"`
 }
 
 const (
@@ -57,6 +66,7 @@ const (
 	FactChecked       = "checked"        // More: files count only once a scanner has looked at them. Otherwise nobody looks at them any more
 	FactRight         = "right"          // in the group Group
 	FactLimited       = "limited"        // on the device Name
+	FactRule          = "rule"           // the same, for good. A rule that changes goes and comes
 	FactDevice        = "device"         // comes, goes, or (with Was) has another entry
 	FactCompared      = "compared"       // More: somebody has compared the code of the device Name, or of a phone of Who, since. Otherwise that doesn't count any more
 	FactCritical      = "critical"       // More: it becomes one, or needs more others
@@ -126,6 +136,7 @@ func Between(old, now List, entry func(text.AccessDeviceHash) (Entry, bool)) (fa
 	f.people()
 	f.groups()
 	f.devices()
+	f.rules()
 	before, after := *old.Settings, *now.Settings
 	f.flag(FactPhones, before.Phones, after.Phones, Fact{})
 	f.flag(FactCodes, before.Codes, after.Codes, Fact{})
@@ -328,14 +339,14 @@ func group(l List, id text.ID) text.AccessGroup {
 var known = append([]string{text.SessionWatch, text.RightDirect}, limitedKinds...)
 
 func (f *teller) groups() {
-	for _, g := range f.now.Groups {
+	for _, g := range f.now.MachineGroups() {
 		b := group(f.old, g.ID)
 		if b.Name != g.Name {
 			f.tell(Fact{What: FactGroup, More: true, Name: g.Name, Was: b.Name})
 		}
 		f.flag(FactUnscanned, b.Unscanned, g.Unscanned, Fact{Name: g.Name})
 	}
-	for _, g := range f.old.Groups {
+	for _, g := range f.old.MachineGroups() {
 		if group(f.now, g.ID).Name == "" {
 			f.tell(Fact{What: FactGroup, Name: g.Name})
 		}
@@ -361,7 +372,7 @@ func (f *teller) right(g text.AccessGrant, others, kinds []string, more bool) {
 	x, there := who(f.now, g.Who)
 	in := group(f.now, g.Group)
 	kinds = slices.DeleteFunc(slices.Clone(kinds), func(k string) bool { return slices.Contains(others, k) })
-	if !there || in.Name == "" || len(kinds) == 0 {
+	if !there || in.Name == "" || len(kinds) == 0 || HoldsRule(g.Group) {
 		return
 	}
 	if more && !subset(kinds, known) {
@@ -491,4 +502,52 @@ func (f *teller) limited(x text.AccessLimited, more bool) {
 	t := f.device(f.now, x.Device, more)
 	t.What, t.Who, t.Kinds, t.Until = FactLimited, p.Username, x.Kinds, x.Until
 	f.tell(t)
+}
+
+// rules tells those that come or go. Whoever or whatever is gone was named already. In their groups nothing else may come, and nothing that isn't
+// told here.
+func (f *teller) rules() {
+	before, now := f.old.Rules(), f.now.Rules()
+	has := func(list []Rule, r Rule) bool {
+		return slices.ContainsFunc(list, func(o Rule) bool { return reflect.DeepEqual(o, r) })
+	}
+	for _, g := range f.now.Groups {
+		holds := func(r Rule) bool { return r.ID == g.ID }
+		if HoldsRule(g.ID) && !slices.Contains(f.old.Groups, g) && (g != (text.AccessGroup{ID: g.ID, Name: holderName(g.ID)}) || !slices.ContainsFunc(now, holds)) {
+			f.cant(fmt.Sprintf("the group %q, which holds no rule", g.Name))
+		}
+	}
+	for _, g := range f.now.Grants {
+		same := func(o text.AccessGrant) bool { return reflect.DeepEqual(o, g) }
+		if r, ok := ruleOf(g); HoldsRule(g.Group) && !slices.ContainsFunc(f.old.Grants, same) && (!ok || !has(now, r)) {
+			f.cant("a rule that nobody can read, or for a device that isn't there")
+		}
+	}
+	for _, r := range now { // also if somebody whom it names has come back into the list
+		if !has(before, r) || slices.ContainsFunc(r.Yes, func(y string) bool { _, there := who(f.old, y); _, back := who(f.now, y); return back && !there }) {
+			f.rule(f.now, r, true)
+		}
+	}
+	for _, r := range before {
+		if _, there := who(f.now, r.Who); there && len(f.now.entry(r.Device)) > 0 && !has(now, r) {
+			f.rule(f.old, r, false)
+		}
+	}
+}
+
+func (f *teller) rule(l List, r Rule, more bool) {
+	x := f.device(l, r.Device, more)
+	by, _ := who(l, r.Who)
+	x.What, x.Who, x.Role, x.Kinds, x.Ask = FactRule, by.Who, by.Role, r.Kinds, r.Ask
+	for _, y := range r.Yes {
+		by, there := who(l, y)
+		if !there {
+			if more {
+				f.cant("whose yes a rule needs")
+			}
+			continue
+		}
+		x.Yes = append(x.Yes, Named{by.Who, by.Role})
+	}
+	f.tell(x)
 }

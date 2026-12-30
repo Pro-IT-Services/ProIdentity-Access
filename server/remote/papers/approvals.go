@@ -229,6 +229,8 @@ type Access struct {
 	Older    []OlderKey `json:"older,omitempty"`
 	Recovery Bytes      `json:"recovery,omitempty"`
 	Docker   bool       `json:"docker,omitempty"` // as in Status
+	// Rules: this server knows rules on one machine (access.Rule). One before 0.8.1 takes no step with one.
+	Rules bool `json:"rules,omitempty"`
 	// NewCodes are the people whose codes don't count at the moment, because they come from another phone than before: this one, and
 	// for those who may confirm all others, too.
 	NewCodes []NewCodes `json:"new_codes,omitempty"`
@@ -283,8 +285,9 @@ type Asks struct {
 	Limited     []AskedLimited    `json:"limited"`
 }
 
-// AskedConnection is a connection with a critical device that waits for others. Their app checks it
-// (access.List.ToAgree) before it shows it, and signs exactly Text: POST /v1/app/sessions/{session}/agree with an Approval.
+// AskedConnection is a connection that waits for others, because its device is a critical one or by a rule. Their app checks it
+// (access.List.ToAgree) before it shows it, and signs exactly Text: POST /v1/app/sessions/{session}/agree with an Approval, or
+// …/agree/phone, and GET …/agree until the phone has answered. Whoever is asked by a rule doesn't have to see the device.
 type AskedConnection struct {
 	Session  text.ID  `json:"session"`
 	Text     Bytes    `json:"text"`     // text.ApprovalConnection
@@ -356,6 +359,7 @@ const (
 	AlertPermit    = "permit.ends"       // the permit of this server ends soon, or has ended (serverid.AlertDue)
 	AlertCodes     = "codes.wrong"       // somebody with the key of a person's computer has typed several wrong codes
 	AlertNewCodes  = "codes.new"         // the codes of a person come from another phone, and somebody has confirmed that
+	AlertNobody    = "rule.nobody"       // a rule asks for somebody's yes, and nobody is left who could give it, so the connection was refused
 )
 
 // People is GET /v1/app/people, for those who may confirm: whom the server knows. What counts is
@@ -393,7 +397,8 @@ type PanelDevice struct {
 	Address   string `json:"address"` // where it asked from
 	Asked     int64  `json:"asked"`
 	Connected bool   `json:"connected"`
-	LastSeen  int64  `json:"last_seen"` // 0 = never
+	LastSeen  int64  `json:"last_seen"`     // 0 = never
+	Way       string `json:"way,omitempty"` // Can.Way, while it is connected
 	Trouble   string `json:"trouble,omitempty"`
 	Critical  int    `json:"critical,omitempty"` // so many others have to agree to each connection. 0: it isn't critical
 }
@@ -404,9 +409,18 @@ type PanelRights struct {
 	People  []PanelPerson  `json:"people"`
 	Groups  []PanelGroup   `json:"groups"`
 	Limited []PanelLimited `json:"limited"`
+	Rules   []PanelRule    `json:"rules"`
 	// OneAdmin: whoever may change rights does so alone. Otherwise two of them.
 	OneAdmin bool `json:"one_admin"`
 	Codes    bool `json:"codes"` // people may confirm with the code from the phone
+}
+
+// PanelRule is a right on one device alone. Ask names those of whom one has to say yes to each connection. Empty: it needs no approval.
+type PanelRule struct {
+	Who    string   `json:"who"`
+	Device string   `json:"device"`
+	Rights string   `json:"rights"` // in English
+	Ask    []string `json:"ask"`
 }
 
 // PanelLimited is an access for a limited time.
@@ -471,18 +485,20 @@ type Join struct {
 	// Windows is the same for a Windows PC (JoinLineWindows).
 	Windows string `json:"windows,omitempty"`
 	Until   int64  `json:"until"`
+	// LocalOnly is as in InstallerFiles.
+	LocalOnly bool `json:"local_only,omitempty"`
 }
 
 // WaitingDevice is one line of GET /v1/app/waiting. A device that stands in a change that waits stays in it, so the second
 // person sees user and address, too (appside.Newcomers).
 type WaitingDevice struct {
-	Question text.Signed `json:"question"`          // text.QuestionJoin as the device has signed it. For OpenJoin
-	Address  string      `json:"address"`           // where it asked from
-	VPN      bool        `json:"vpn,omitempty"`     // that lies in one of this server's own VPNs
+	Question text.Signed `json:"question"`      // text.QuestionJoin as the device has signed it. For OpenJoin
+	Address  string      `json:"address"`       // where it asked from
+	VPN      bool        `json:"vpn,omitempty"` // that lies in one of this server's own VPNs
 	// NoLocal: the server has only a public address and no VPN. So all come over the internet, and the address says nothing about whose computer it is.
-	NoLocal bool `json:"no_local,omitempty"`
-	Outside  bool        `json:"outside,omitempty"` // it came with an installer for computers outside
-	Asked    int64       `json:"asked"`
+	NoLocal bool  `json:"no_local,omitempty"`
+	Outside bool  `json:"outside,omitempty"` // it came with an installer for computers outside
+	Asked   int64 `json:"asked"`
 }
 
 // DeviceAccess is GET /v1/agent/access?after=N.

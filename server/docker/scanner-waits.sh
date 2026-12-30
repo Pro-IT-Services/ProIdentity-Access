@@ -13,10 +13,19 @@ scanner)
   exec /opt/proidentity-scanner/bin/agent starter
   ;;
 line)
+  # Why the scanner isn't connected: the panel shows it. The scanner itself writes this file, so only an ordinary small one is taken, and nothing in
+  # it holds up the loop below.
+  (
+    said=/var/lib/proidentity-scanner/agent/status.json
+    while :; do
+      if [ -f "$said" ] && [ ! -L "$said" ] && timeout 2 head -c 16384 "$said" > /line/.status 2>/dev/null; then mv -f /line/.status /line/status; fi
+      sleep 5
+    done
+  ) &
   while :; do
     until [ -s /line/new ]; do sleep 2; done
     read -r address code < /line/new
-    rm -f /line/new
+    rm -f /line/new /line/status
     # An admin has asked for it because there is none, or none that works. So nothing of an earlier one counts.
     # Below which version it never goes, and which release keys are withdrawn, stays (lowest and keys of the starter).
     rm -rf /opt/proidentity-scanner/bin /opt/proidentity-scanner/versions /opt/proidentity-scanner/update /var/lib/proidentity-scanner/agent

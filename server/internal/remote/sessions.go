@@ -16,6 +16,9 @@ import (
 	"proidentity/remote/access"
 	"proidentity/remote/local"
 	"proidentity/remote/papers"
+	"proidentity/remote/reach"
+	"proidentity/remote/screen"
+	"proidentity/remote/terminal"
 	"proidentity/remote/text"
 )
 
@@ -32,7 +35,8 @@ type session struct {
 	ticket  text.TicketSession // what the person has to approve, once the device has given its value
 	granted bool               // everybody has approved it who has to, and the ticket is signed
 	by      access.By          // who has approved it, once it is granted. The session ends with the key in it
-	others  *others            // while others have to agree to a connection with a critical device
+	others  *others            // while others have to agree to it
+	agreers today              // those who have said yes by a rule, when somebody has looked last
 	asked   time.Time          // when it was allowed to go on the last time
 	until   time.Time
 	runs    bool // the device or the relay has said that app and device have met
@@ -84,9 +88,11 @@ func (s *session) still(c *Control, p person) error {
 		return o.still(c, p)
 	}
 	if s.granted {
-		switch err := c.now(s.app.Person, p).Still(s.by, place(s.device, s.target), s.kind(), s.ticket.Abilities...); {
+		switch err := c.now(s.app.Person, p, s.agreers).Still(s.by, place(s.device, s.target), s.kind(), s.ticket.Abilities...); {
 		case errors.Is(err, access.ErrKeyGone):
 			return errKeyGone
+		case errors.Is(err, access.ErrOthers) && c.list.Others(place(s.device, s.target).Keys) == 0:
+			return errAgreed
 		case errors.Is(err, access.ErrOthers), errors.Is(err, access.ErrOnlyKey):
 			return errCritical
 		case errors.Is(err, access.ErrCritical):
@@ -147,6 +153,10 @@ func (c *Control) newSession(w http.ResponseWriter, r *http.Request, a app, p pe
 			c.end(id, "it wasn't opened")
 		}
 	}()
+	if err := c.nobodyLeft(id, s); err != nil {
+		refuseWith(w, err)
+		return
+	}
 	var value text.Random
 	select {
 	case value = <-s.value:
@@ -177,9 +187,10 @@ func (c *Control) begin(a app, p person, ask papers.AskSession) (id text.ID, s *
 	}
 	var watched *text.ID
 	d, target := c.at(ask.Agent)
+	shows := c.shows(a.Person, p)
 	switch ask.Kind {
 	case text.SessionTerminal, text.SessionScreen, text.SessionScreenView, text.SessionWeb, text.SessionDesktop, text.SessionVNC:
-		if d == nil {
+		if !shows(d, target) {
 			return id, nil, errNoTarget
 		}
 		if target != nil && !target.Has(ask.Kind) || target == nil && (ask.Kind == text.SessionWeb || ask.Kind == text.SessionVNC) {
@@ -190,10 +201,10 @@ func (c *Control) begin(a app, p person, ask papers.AskSession) (id text.ID, s *
 		}
 	case text.SessionWatch:
 		o := c.sessions[ask.Watch]
-		if o == nil || !o.runs || o.watched != nil || o.scans != nil {
-			return id, nil, &refusal{http.StatusNotFound, papers.CodeNotFound, "this session doesn't run any more"}
+		if o == nil || !o.runs || o.watched != nil || o.scans != nil || !c.can(a.Person, p, o.device, o.target, ask.Kind) {
+			return id, nil, errNotRunning
 		}
-		if err := c.older(); err != nil {
+		if err := c.older(false); err != nil {
 			return id, nil, err
 		}
 		d, target, watched = o.device, o.target, &ask.Watch
@@ -213,13 +224,15 @@ func (c *Control) begin(a app, p person, ask papers.AskSession) (id text.ID, s *
 		return id, nil, &refusal{http.StatusForbidden, papers.CodeNotAllowed, "this person has no right to that on this device"}
 	case slices.ContainsFunc(ask.Abilities, func(a string) bool { return !slices.Contains(abilities, a) }):
 		return id, nil, &refusal{http.StatusConflict, papers.CodeOldList, "this person may not copy files there, or not any more"}
+	case !d.Rules && list.ByRule(a.Person, at, append([]string{ask.Kind}, ask.Abilities...)...):
+		return id, nil, &refusal{http.StatusConflict, papers.CodeOldAgent, fmt.Sprintf("the agent on %q doesn't know rules for one machine yet. It updates itself, and then this works", d.Name)}
 	}
 	why, err := c.reason(list, a.Person, at, ask)
 	if err != nil {
 		return id, nil, err
 	}
 	if ask.Kind == text.SessionTerminal && target == nil {
-		if why := c.unusable(d); why != nil {
+		if why := c.unusable(d, shows); why != nil {
 			return id, nil, why
 		}
 	}
@@ -289,9 +302,18 @@ func (c *Control) approve(w http.ResponseWriter, r *http.Request, a app, p perso
 			return c.code(r, a, p)
 		})
 	}
-	if errors.Is(err, access.ErrOthers) {
-		if err = c.askOthers(id, s, yes); err == nil {
-			c.stillWaits(w, s)
+	if errors.Is(err, access.ErrOthers) { // nobody is asked before everything about the own approval is right, also its code
+		if err = nil; yes.Computer != nil {
+			err = c.code(r, a, p)
+		}
+		if err == nil {
+			err = c.askOthers(id, s, yes)
+		}
+		if err == nil {
+			c.mu.Lock()
+			missing := c.list.Lacks(s.asks(*c.list), nil)
+			c.mu.Unlock()
+			c.stillWaits(w, s, nil, missing)
 			return
 		}
 	}
@@ -313,8 +335,7 @@ func (c *Control) waitsFor(session string, a app) (id text.ID, s *session, err e
 	return id, s, nil
 }
 
-// grant signs the ticket if the person has approved exactly this session, and with a critical device enough others,
-// too. The device checks all of it once more, by itself (access.Door), so an error here opens nothing there.
+// grant signs the ticket if the person has approved exactly this session, and enough others have, too, if they have to. The device checks all of it once more, by itself (access.Door), so an error here opens nothing there.
 // access.ErrOthers: only those are missing. last is what is asked when everything else is right: the code from the phone.
 func (c *Control) grant(id text.ID, s *session, p person, yes papers.Approval, last func() error, others ...papers.Approval) (t text.Signed, err error) {
 	gone := &refusal{http.StatusConflict, papers.CodeNotConnected, "the device isn't connected any more"}
@@ -323,7 +344,7 @@ func (c *Control) grant(id text.ID, s *session, p person, yes papers.Approval, l
 		c.mu.Unlock()
 		return t, gone
 	}
-	list, device, ticket := c.now(s.app.Person, p), s.device.entry, s.ticket
+	list, device, ticket := c.now(s.app.Person, p, s.agreers), s.device.entry, s.ticket
 	ticket.Made = uint64(time.Now().Unix())
 	line := s.line(sessionApproved, id)
 	line.Detail = kindWords[s.kind()] + abilityWords(s.ticket.Abilities) + ", "
@@ -340,8 +361,13 @@ func (c *Control) grant(id text.ID, s *session, p person, yes papers.Approval, l
 	}
 	if err != nil {
 		log.Printf("remote management: the approval of %q for %q is refused: %v", s.person.Username, s.name, err)
-		if errors.Is(err, access.ErrOnlyKey) {
+		switch {
+		case errors.Is(err, access.ErrOnlyKey):
 			return t, errOnlyKey
+		case errors.Is(err, access.ErrNobody):
+			return t, errNobody
+		case errors.Is(err, access.ErrWhy):
+			return t, &refusal{http.StatusConflict, papers.CodeOldList, "somebody has just changed who has to agree to this. Connect again"}
 		}
 		return t, &refusal{http.StatusForbidden, papers.CodeNotAllowed, err.Error()}
 	}
@@ -364,7 +390,7 @@ func (c *Control) grant(id text.ID, s *session, p person, yes papers.Approval, l
 	if err := c.record(line); err != nil {
 		return t, err
 	}
-	if by.Critical && len(by.Agreed) == 0 {
+	if by.Critical && by.Alone {
 		line.Kind, line.Detail, line.Reason = papers.AlertAlone, kindWords[s.kind()], ""
 		if err := c.record(line); err != nil {
 			return t, err
@@ -434,13 +460,35 @@ func (c *Control) goOn(w http.ResponseWriter, r *http.Request, d *device) {
 	c.mu.Lock()
 	s := c.sessions[g.Session]
 	granted := s != nil && s.device == d && s.granted
+	var said []string
+	if granted {
+		for _, y := range s.by.Agreed {
+			said = append(said, y.ID)
+		}
+		said = c.byRules(s, said)
+	}
 	c.mu.Unlock()
 	unknown := errors.New("the server doesn't know this session, for example after a new start")
 	if !granted {
 		refuse(w, http.StatusForbidden, papers.CodeNotAllowed, unknown)
 		return
 	}
+	if g.Nothing != "" { // it has ended by itself
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.sessions[g.Session] == s {
+			c.begun(g.Session, s) // it may be the first word about it, too
+			c.over(g.Session, nothingSeen(g.Nothing))
+			c.leaves(g.Session)
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 	_, p, err := c.may(s.app.ID)
+	var now today
+	if err == nil {
+		now, err = c.lookUp(said) // whoever has said yes to it may be blocked by now, or out of the role
+	}
 	if err != nil && !errors.Is(err, errNotAllowed) {
 		// Nobody knows, because the database doesn't answer. Without any answer the device
 		// goes on for a while (60 seconds), and so do we.
@@ -453,7 +501,7 @@ func (c *Control) goOn(w http.ResponseWriter, r *http.Request, d *device) {
 		refuse(w, http.StatusForbidden, papers.CodeNotAllowed, unknown)
 		return
 	}
-	if err != nil {
+	if s.agreers = now; err != nil {
 		err = errNoLonger
 	} else if err = s.still(c, p); err == nil && time.Now().After(s.until) {
 		err = errTime
@@ -492,11 +540,43 @@ func (c *Control) begun(id text.ID, s *session) {
 	}
 }
 
+// nothingSeen is why a session has ended of which nobody has seen anything, for the log.
+func nothingSeen(why string) string { return "before there was anything to see: " + wordsOf(why) }
+
+// wordsOf says it in words. The word comes from the device, and with reach.ByApp only from the app.
+func wordsOf(why string) string {
+	why, byApp := strings.CutPrefix(why, reach.ByApp)
+	words, ok := map[string]string{
+		terminal.WhyExit: "the shell ended", terminal.WhyEnded: "somebody else ended it", terminal.WhyShutDown: "the device or its program was stopped", terminal.WhyError: "something went wrong on the device",
+		terminal.WhyNoWindow: "the warning that the server has no permit couldn't be shown there",
+		terminal.WhyClosed:   "it was closed", terminal.WhyLogin: "the login was refused", terminal.WhyLoginKind: "this kind of login isn't taken there", terminal.WhyNoSSH: "no SSH server answers there",
+		terminal.WhyHostKey: "the SSH server showed another key than its own", terminal.WhyNoRecording: "the device couldn't record it", terminal.WhyWithdrawn: "it may not go on", terminal.WhyTime: "nobody signed in in time",
+		reach.WhyNotOpened: "Windows didn't open the desktop in time", reach.WhyNoDesktop: "Remote Desktop doesn't answer there", reach.WhyChanged: "it showed another certificate than its own",
+		reach.WhyAccount: "the account is switched off, locked or has run out", reach.WhyPassword: "the password has to be changed first", reach.WhyRestricted: "the login was refused, or isn't allowed from here", reach.WhyNoRight: "the account may not use Remote Desktop there",
+		screen.WhyRefused: "somebody at the computer said no", screen.WhyNoAnswer: "nobody at the computer answered", screen.WhyNobody: "nobody works at the computer, or its screen is locked",
+		screen.WhyBusy: "somebody else had the screen already", screen.WhyNoScreen: "the computer can't show its screen", screen.WhyThere: "the person at the computer ended it",
+		screen.WhyNoBar: "the bar that names whoever is connected couldn't be shown there", screen.WhyLeft: "the person has left the computer or the desktop", // reach.WhyLeft is the same word
+		reach.WhyForbidden: "something came that is never let through", reach.WhyLost: "the app said nothing any more", reach.WhyNoNLA: "it shows its screen before anybody has signed in, so it isn't opened",
+		reach.WhyTaken: "somebody signed in there with the same account", reach.WhySignedOut: "the person signed out in Windows", reach.WhyIdle: "Windows ended it because nobody used it",
+		reach.WhyFrozen: "Windows sent no picture any more", reach.WhyWindows: "Windows or an administrator there ended it",
+	}[why]
+	if !ok {
+		words = fmt.Sprintf("%q", why[:min(len(why), 40)])
+	}
+	if byApp {
+		words = "by the word of the app: " + words
+	}
+	return words
+}
+
+var errNotRunning = &refusal{http.StatusNotFound, papers.CodeNotFound, "this session doesn't run any more"}
+
 var (
 	errTime     = fmt.Errorf("it has reached the longest time of %.0f hours", access.Longest.Hours())
 	errKeyGone  = errors.New("the security key, computer or phone that has approved it doesn't count any more")
 	errLimited  = errors.New("the access for a limited time is over")
 	errCritical = errors.New("this device is a critical one now. It needs a security key, and others who agree first")
+	errAgreed   = errors.New("somebody else has to agree to this now, or whoever has done so may not any more")
 	errNotThere = errors.New("this isn't possible any more with a critical device")
 	errNoLonger = errors.New("this person or computer may no longer use it: blocked, signed out, or without the right")
 )
@@ -559,6 +639,11 @@ func (c *Control) end(id text.ID, why string) {
 	if s.device.events != nil {
 		s.device.events.send(papers.Event{Do: papers.DoEnd, Session: id, By: s.ender, Why: why})
 	}
+	c.leaves(id)
+}
+
+// leaves cuts a session in a moment that isn't in the list any more. Until then its device tells the person why.
+func (c *Control) leaves(id text.ID) {
 	c.leaving[id] = true
 	c.work.Go("cut", func() {
 		time.Sleep(goodbye)
@@ -602,12 +687,8 @@ func (c *Control) endSession(w http.ResponseWriter, session string, by store.Eve
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	if err != nil || s == nil || !s.granted {
-		refuse(w, http.StatusNotFound, papers.CodeNotFound, errors.New("this session doesn't run any more"))
-		return
-	}
-	if !all && s.app.Person != by.Person {
-		refuse(w, http.StatusForbidden, papers.CodeNotAllowed, errors.New("only somebody who manages access may end the connections of others"))
+	if err != nil || s == nil || !s.granted || !all && s.app.Person != by.Person { // whoever may not end it doesn't hear that it is there
+		refuseWith(w, errNotRunning)
 		return
 	}
 	e := s.line(sessionEndedBy, id)

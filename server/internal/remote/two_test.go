@@ -269,7 +269,7 @@ func TestCritical(t *testing.T) {
 		t.Error("she is asked herself:", all, err)
 	}
 	path := "/v1/app/sessions/" + q.Session.String()
-	refused(t, papers.CodeNotAllowed, carla.Call("POST", path+"/agree", q.Approval, nil))
+	refused(t, papers.CodeGone, carla.Call("POST", path+"/agree", q.Approval, nil))
 	refused(t, papers.CodeNotAllowed, boss.Call("POST", path+"/agree", q.Approval, nil)) // her own yes as his
 	other, _, err := boss.Connection(q)
 	check(t, err)
@@ -384,7 +384,7 @@ func again(err error, within time.Duration) bool {
 	return ok && in > 0 && in <= within
 }
 
-// Somebody without a right asks for it for a limited time. One yes is enough, and the device ends it.
+// Somebody who only may watch asks for more, for a limited time. One yes is enough, and the device ends it.
 func TestLimited(t *testing.T) {
 	m := startAll(t)
 	m.agent("SRV-ONE", faketarget.NewKey())
@@ -392,8 +392,8 @@ func TestLimited(t *testing.T) {
 	d := m.find(boss, "SRV-ONE")
 	ask := papers.AskLimited{Device: d.ID, Kinds: []string{text.SessionTerminal}, Hours: 2, Why: "to look at the logs"}
 	refused(t, papers.CodeNoKey, carla.Call("POST", "/v1/app/asks", ask, nil))
-	m.lets(carla, false)
-	m.lets(dora, false)
+	m.lets(carla, false, text.SessionWatch)
+	m.lets(dora, false, text.SessionWatch)
 	told := m.tells()
 	for what, change := range map[string]func(*papers.AskLimited){
 		"no time":         func(q *papers.AskLimited) { q.Hours = 0 },
@@ -600,9 +600,9 @@ func TestNewRecordingsKey(t *testing.T) {
 	if len(got.Older) != 1 || len(got.Recovery) == 0 {
 		t.Error("nothing is there for the recovery file:", len(got.Older), len(got.Recovery))
 	}
-	// Whoever has the file and its code may stand in the list without any right.
+	// Whoever has the file and its code needn't be somebody who may confirm.
 	carla := m.newcomer("u3")
-	m.lets(carla, false)
+	m.lets(carla, false, text.SessionWatch)
 	got = papers.Access{}
 	check(t, carla.Call("GET", "/v1/app/access", nil, &got))
 	if len(got.Recovery) == 0 || len(got.Older) != 1 || got.Older[0].Recovery == nil || got.Older[0].Box != nil {

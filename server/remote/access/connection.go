@@ -70,7 +70,7 @@ func times(asked, until uint64) error {
 // the server asks it before it signs a ticket. device is what the device itself has stored and
 // checked (List.Device). The caller has already checked the ticket itself (papers.OpenTicket,
 // ForAgent) and taken the one-time value (Values). others are the answers of those who have to agree to
-// a connection with a critical device. ErrOthers: only those are still missing.
+// a connection with a critical device or by a rule. ErrOthers: only those are still missing.
 func (l List) Allows(policy attest.Policy, device text.AccessDevice, t text.TicketSession, a papers.Approval, others ...papers.Approval) (p By, err error) {
 	return l.AllowsThrough(policy, device, nil, t, a, others...)
 }
@@ -80,17 +80,23 @@ func (l List) Allows(policy attest.Policy, device text.AccessDevice, t text.Tick
 // there. Whoever may use only the device in between gets nowhere from it.
 func (l List) AllowsThrough(policy attest.Policy, device text.AccessDevice, target *Target, t text.TicketSession, a papers.Approval, others ...papers.Approval) (p By, err error) {
 	v := Connection(t)
-	p, missing, err := l.connects(policy, device, target, v, a)
+	p, at, err := l.connects(policy, device, target, v, a)
 	if err != nil {
 		return p, err
 	}
 	if t.Made < t.Asked || t.Made >= t.Until {
 		return p, ErrLate
 	}
-	if missing > 0 {
-		if l.agreed(policy, &p, v, others); len(p.Agreed) < missing {
-			return p, ErrOthers
-		}
+	asks := l.Asks(p.ID, at, v.Kind, v.Abilities...)
+	if asks.None() {
+		return p, nil
+	}
+	l.agreed(policy, &p, at, v, others)
+	switch {
+	case asks.Nobody():
+		return p, ErrNobody
+	case l.Lacks(asks, p.Agreed) > 0:
+		return p, ErrOthers
 	}
 	return p, nil
 }
@@ -102,7 +108,7 @@ func (l List) Approved(policy attest.Policy, p text.AccessPerson, v text.Approva
 		if !l.Settings.Phones {
 			return id, ErrPhones
 		}
-		by, err := approval.CheckPhone(Phones(p), v, approval.Extra{Name: p.Name}, a.Phone.Answer())
+		by, err := approval.CheckPhone(Phones(p), v, l.beside(p, v), a.Phone.Answer())
 		return by.Key.ID(), err
 	}
 	if a.Computer != nil {
@@ -335,7 +341,7 @@ type Opened struct {
 }
 
 // Open decides about a ticket that the server has sent for a session, together with the person's
-// approval, and those of the others for a critical device. Nothing else opens a device.
+// approval, and those of the others whose yes it needs. Nothing else opens a device.
 func (d Door) Open(values *Values, session text.ID, signed text.Signed, a papers.Approval, others ...papers.Approval) (o Opened, err error) {
 	value, age, err := values.Take(session)
 	if err != nil {

@@ -45,12 +45,14 @@ type device struct {
 	Lost     text.ID        `json:"lost,omitzero"`      // it says that it was here before and has lost its keys: the installer that it came with
 	Knows    uint64         `json:"knows,omitempty"`    // number of its newest list, as it says
 	Proven   uint64         `json:"proven,omitempty"`   // the same, if it was newer than ours and signed (takeProof)
+	Rules    bool           `json:"rules,omitempty"`    // its agent has said over the last link that it knows rules on one machine (papers.Can)
 	// ProvenBy are the usernames of those who have signed what we don't have there. None: the main key.
 	ProvenBy []string `json:"proven_by,omitempty"`
 
 	keys   text.KeyAgent     // Keys, read
 	sum    text.Hash         // its keys hash
 	entry  text.AccessDevice // while it is accepted: what somebody has confirmed about it
+	vpn    string            // ID of the VPN session in which it was last (isAt)
 	events *stream           // while it is connected
 	can    papers.Can        // the same
 
@@ -357,9 +359,11 @@ func (c *Control) twin(d *device) *device {
 	})
 }
 
-// unusable says why no terminal may be opened on a device although it is accepted.
-func (c *Control) unusable(d *device) error {
-	if o := c.twin(d); o != nil {
+// unusable says why no terminal may be opened on a device although it is accepted. shows: of which others this person may hear.
+func (c *Control) unusable(d *device, shows func(*device, *access.Target) bool) error {
+	if o := c.twin(d); o != nil && !shows(o, nil) {
+		return &refusal{http.StatusConflict, papers.CodeSameHostKey, "the SSH host key of this device isn't only its own, so nobody can open a terminal there. Whoever manages access sees why"}
+	} else if o != nil {
 		return &refusal{http.StatusConflict, papers.CodeSameHostKey, fmt.Sprintf("%q and %q have the same SSH host key, so a login for one would also work on the other, and both are refused. "+
 			"If they are two machines, on the copy: %s. If it is one that was added again, remove the old entry", d.Name, o.Name, newHostKeys(d))}
 	}
@@ -373,7 +377,7 @@ func (c *Control) unusable(d *device) error {
 }
 
 func (c *Control) groupName(id text.ID) string {
-	for _, g := range c.list.Groups {
+	for _, g := range c.list.MachineGroups() {
 		if g.ID == id {
 			return g.Name
 		}
@@ -502,7 +506,7 @@ func (c *Control) takeProof(w http.ResponseWriter, r *http.Request, d *device) {
 				d.ProvenBy = append(d.ProvenBy, s.by)
 			}
 		}
-		log.Printf("ERROR: remote management: %v", c.older())
+		log.Printf("ERROR: remote management: %v", c.older(true))
 		c.note(store.Event{Kind: papers.AlertOlder, Agent: d.ID.String(), Device: d.Name, Detail: fmt.Sprintf("the device knows list %d of who may do what, and this server only %d. It was put back to an older state, or somebody hides something. The newer steps are signed by %s", l.Number, c.list.Number, d.provenBy())})
 		if err := c.save(); err != nil {
 			log.Printf("ERROR: remote management: %v", err)

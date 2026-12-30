@@ -4,6 +4,7 @@ import (
 	"context"
 	"log"
 	"net/http"
+	"strings"
 	"time"
 
 	"proidentity/internal/model"
@@ -84,7 +85,7 @@ func (s *Server) alertPushOutcome(action, userID, ip, detail string) {
 			Note: "The approval request was denied on the phone (" + detail + "). If the person didn't deny a sign-in of their own, someone else has their password."})
 	case "auth.push.create_failed":
 		if s.notify.Burst("pushfail", pushFailureThreshold, failureWindow) {
-			s.notify.Emit(notify.Event{Kind: notify.PushFailing, Note: "Several approval requests could not be sent. Last reason: " + detail + "."})
+			s.notify.Emit(notify.Event{Kind: notify.PushFailing, Note: "Several approval requests could not be sent. Last reason: " + strings.TrimSuffix(detail, ".") + "."})
 		}
 	}
 }
@@ -139,4 +140,5 @@ func (s *Server) Tell(title string, lines, people []string) error { return s.not
 // StartBackground starts the work that outlives requests.
 func (s *Server) StartBackground(ctx context.Context) {
 	s.notify.Start(ctx)
+	go s.watchProIdentity(ctx)
 }

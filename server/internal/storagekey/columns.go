@@ -17,8 +17,9 @@ const keepUpdated = ", updated_at=updated_at"
 
 // Settings that are secrets.
 const (
-	PushAPIKey = "push_auth_api_key"
-	ProfileKey = "openvpn_profile_key"
+	PushAPIKey     = "push_auth_api_key"
+	PushProtection = "push_auth_protection" // how the API key is used, with the key that signs requests
+	ProfileKey     = "openvpn_profile_key"
 )
 
 var (
@@ -35,7 +36,7 @@ var (
 	WireGuardProfile = Column{purpose: "assigned-profiles", table: "wireguard_profiles", name: "config_encrypted", id: "id", keep: keepUpdated}
 	// Setting is a secret setting; its row is its name.
 	Setting = Column{purpose: "setting", table: "settings", name: "value", id: "key", keep: keepUpdated,
-		rows: "`key` IN ('" + PushAPIKey + "', '" + ProfileKey + "')"}
+		rows: "`key` IN ('" + PushAPIKey + "', '" + PushProtection + "', '" + ProfileKey + "')"}
 
 	// columns are all of them. A new secret belongs here and in docs/storage-key.md.
 	columns = []Column{TOTPSecret, TOTPPendingSecret, ConfigKey, ServerKey, DeviceKey, OpenVPNProfile, WireGuardProfile, Setting}

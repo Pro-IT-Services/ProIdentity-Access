@@ -8,7 +8,7 @@ import { t } from '../i18n'
 import { cn } from '../lib/cn'
 import { problemOf, service, type Access, type Installer, type InstallerLines, type Outside, type Problem, type Updates, type Version } from './api'
 import { FormDialog, Review, useDraft } from './Changes'
-import { Command, dateTime, Notice, ProblemText, usePolling, Way } from './parts'
+import { Command, dateTime, LocalOnly, Notice, ProblemText, usePolling, Way } from './parts'
 import { rt } from './texts'
 
 /** Putting the agent on many computers, and which of them has which version. For whoever may confirm changes. */
@@ -189,6 +189,7 @@ function Files({ installer: i, onClose }: { installer: Installer; onClose: () =>
         <p className="mt-4 text-xs font-medium text-foreground">{rt('scriptLine')}</p><Command text={lines.script} />
         <p className="mt-4 text-xs font-medium text-foreground">{rt('intuneLine')}</p><Command text={lines.arguments} />
       </> : <><p>{rt('unixText')}</p><Command text={lines.unix} /></>)}
+      {lines?.local_only && <LocalOnly />}
       {lines && <p className="mt-4 text-xs">{rt(i.outside ? 'installerSafeOutside' : 'installerSafe')}</p>}
       {problem && <div className="mt-4"><ProblemText problem={problem} /></div>}
     </DashboardDialog>

@@ -17,6 +17,7 @@ import { DangerZone, DangerAction } from '@/components/DangerZone'
 import { useHasPerm, useAuthStore } from '@/stores/useAuthStore'
 import { NotificationsTab } from '@/components/NotificationsTab'
 import { useAdminConfirm } from '@/components/AdminConfirm'
+import { ProIdentityProtection } from '@/components/ProIdentityProtection'
 import { cn } from '@/lib/utils'
 import { ApiKeyNote } from '@remote'
 
@@ -46,7 +47,7 @@ const SETTING_DEFS: { key: string; label: string; description: string; type?: st
   { key: 'retention_audit_days', label: 'Keep audit log (days)', description: 'Default: forever. Leave empty or 0 unless your policy sets a limit. At least 30.' },
   { key: 'retention_connection_events_days', label: 'Keep connection history (days)', description: 'Default: forever. Leave empty or 0 unless your policy sets a limit. At least 30.' },
   { key: 'push_auth_enabled',  label: 'Push Auth',         description: 'Enable ProIdentity Cloud push authentication. Replaces classic TOTP when enabled. Turning it on sends nothing to anyone: each person gets an approval request only when they sign in or connect, and their ProIdentity account is created on that first request.', type: 'text' },
-  { key: 'push_auth_api_key',  label: 'ProIdentity API key', description: 'One key (pi_live_xxx) for push approval and alerts. It needs both capabilities in the ProIdentity panel. Leave the restrictions under Protection off there ("Only API v2", "Extra, and nothing else", "Signed requests", "Allowed addresses"): they can stop the approvals, codes and alerts of this server version. Leave empty to keep the current key.', secret: true },
+  { key: 'push_auth_api_key',  label: 'ProIdentity API key', description: 'One key (pi_live_xxx) for push approval, alerts and remote management. In ProIdentity\'s panel it needs the rights for sign-in approvals and for notifications. How it is protected stands below. Leave empty to keep the current key.', secret: true },
   { key: 'require_2fa', label: 'Require 2FA', description: 'New accounts must choose their own password and set up 2FA at their first sign-in, before they can do anything else; so must anyone whose password or 2FA an admin resets. With ProIdentity push on, 2FA is set up in the ProIdentity app. Accounts that existed before this setting came in are not asked. Set up 2FA for your own account first. Turning this on signs out everyone who still has to set up 2FA and disconnects their VPN; they set it up at their next sign-in.', type: 'bool' },
   { key: 'allow_personal_import', label: 'Personal imports', description: 'Let users import their own WireGuard/OpenVPN profiles in the apps. When blocked, only connections you assign are available.', type: 'bool' },
 ]
@@ -851,7 +852,8 @@ function SettingsTab() {
   }
 
   return (
-    <form onSubmit={submit} className="space-y-4 max-w-2xl">
+    <div className="space-y-4 max-w-2xl">
+    <form onSubmit={submit} className="space-y-4">
       {error && <WarningCallout tone="error" title={error} />}
       {saved && <WarningCallout tone="success" title="Settings saved." />}
 
@@ -891,8 +893,10 @@ function SettingsTab() {
         <Button type="submit" disabled={busy}><Save className="w-4 h-4" /> {busy ? 'Saving…' : 'Save settings'}</Button>
       </div>
       {confirmDialog}
-      {settings.push_auth_enabled === 'true' && fullAdmin && <PushAccounts />}
     </form>
+    {fullAdmin && <ProIdentityProtection saved={saved} />}
+    {settings.push_auth_enabled === 'true' && fullAdmin && <PushAccounts />}
+    </div>
   )
 }
 

@@ -4,15 +4,18 @@ import { DashboardDialog } from '../components/dashboard/DashboardDialog'
 import { Button } from '../components/ui/Button'
 import { Input } from '../components/ui/Input'
 import { cn } from '../lib/cn'
-import { confirmLine, lonely, problemOf, service, signs, type Access, type Draft, type Grant, type Group, type Key, type Known, type Limited, type NewKey, type Person, type Problem, type Rights, type Role } from './api'
-import { AskChange, FormDialog, kindsText, Review, useDraft } from './Changes'
+import { confirmLine, lonely, problemOf, service, signs, type Access, type Device, type Devices, type Draft, type Grant, type Group, type Key, type Known, type Limited, type NewKey, type Person, type Problem, type Rights, type Role, type Rule } from './api'
+import { AskChange, FormDialog, kindsText, Review, ruleText, useDraft } from './Changes'
 import { LessSecure } from './Codes'
 import { Recover, RemoveKey, RemovePhone } from './Keys'
-import { Code, Command, dateTime, Notice, oneAdminThen, ProblemText } from './parts'
+import { Code, Command, dateTime, inside, Notice, oneAdminThen, ProblemText, roleOr } from './parts'
 import { t } from '../i18n'
 import { rt } from './texts'
+import { RemoveRule, RuleForm, RuleLine } from './Who'
 
-type Dialog = { person: Person } | { role: Role; known: boolean } | { group: Group | null } | 'invite' | 'role' | 'quiet' | 'checked' | 'how-many' | 'codes' | 'recover' | { computer: Key; of: Person } | { remove: Key; of: Person } | { phone: Key; of: Person } | { compare: Key; of: Person } | { end: Limited; of: Person }
+type Dialog = { person: Person } | { role: Role; known: boolean } | { group: Group | null } | 'invite' | 'role' | 'quiet' | 'checked' | 'how-many' | 'codes' | 'recover' | { computer: Key; of: Person } | { remove: Key; of: Person } | { phone: Key; of: Person } | { compare: Key; of: Person } | { end: Limited; of: Person } | { rule: OnDevice; remove: boolean; list: number }
+/** A rule with its device. */
+interface OnDevice { rule: Rule; device: Device }
 
 /** Who may what: only for people who may confirm it. Whatever gives something needs a second one of them, unless there is one admin. */
 export function RightsPage({ access: a, load }: { access: Access; load: () => Promise<void> }) {
@@ -22,11 +25,22 @@ export function RightsPage({ access: a, load }: { access: Access; load: () => Pr
   const setOpen = (open: Dialog) => setShown({ open, access: a })
   const goOn = (open: Dialog) => setShown({ open, access: before })
   const done = () => { void load(); setShown(null) }
-  const words = (r: Rights & { limited?: Limited[]; keys?: Key[]; computers?: Key[] }) => [r.computers?.length && !r.keys?.length && rt('confirmsByCode'), r.manages && rt('mayConfirm'), r.recordings && rt('maySeeRecordings'), r.alone && inside(rt('aloneRight')), ...grants(r.groups, a.groups), ...(r.limited ?? []).map(limitedText)].filter(Boolean).join(' · ') || rt('mayNothing')
+  // The rules stand at their devices. They are asked for as often as the rights.
+  const [there, setThere] = useState<Devices | null>(null)
+  const [problem, setProblem] = useState<Problem | null>(null)
+  useEffect(() => { service.Devices().then(x => { setThere(x); setProblem(null) }, e => setProblem(problemOf(e))) }, [a])
+  const devices = there?.devices ?? []
+  const rulesOf = (...who: string[]): OnDevice[] => devices.flatMap(device => (device.rules ?? []).filter(r => who.includes(r.who.id)).map(rule => ({ rule, device })))
+  const rulesHere = (...who: string[]) => <RuleList list={rulesOf(...who)} onChange={rule => goOn({ rule, remove: false, list: there!.list })} onRemove={rule => goOn({ rule, remove: true, list: there!.list })} />
+  const words = (who: string, r: Rights & { limited?: Limited[]; keys?: Key[]; computers?: Key[] }) => {
+    const says = devices.filter(d => d.rules?.some(x => x.yes.some(y => y.id === who))).map(d => d.name)
+    return [r.computers?.length && !r.keys?.length && rt('confirmsByCode'), r.manages && rt('mayConfirm'), r.recordings && rt('maySeeRecordings'), r.alone && inside(rt('aloneRight')), ...grants(r.groups, a.groups), ...rulesOf(who).map(x => `${x.device.name}: ${ruleText(x.rule.kinds, x.rule.ask, x.rule.yes)}`), ...(r.limited ?? []).map(limitedText), says.length > 0 && rt('agreesFor', { names: says.join(', ') })].filter(Boolean).join(' · ') || rt('mayNothing')
+  }
   const alone = lonely(a) // and never was there a second one
 
   return (
     <div className="max-w-3xl mx-auto px-6 py-5 space-y-8">
+      {problem && <ProblemText problem={problem} />}
       {alone ? (
         <section aria-label={rt('secondTitle')} className="flex items-start gap-3 px-4 py-4 rounded-lg border border-primary/40 bg-primary/10">
           <Users className="w-4 h-4 mt-0.5 shrink-0 text-primary" />
@@ -41,14 +55,14 @@ export function RightsPage({ access: a, load }: { access: Access; load: () => Pr
 
       <Section title={rt('people')} action={!alone && <Button size="sm" variant="outline" onClick={() => setOpen('invite')}><UserPlus className="w-3.5 h-3.5" />{rt('letSomebodyIn')}</Button>}>
         {a.people.map(p => (
-          <Line key={p.id} icon={Users} name={p.username} more={[p.name, p.me && rt('you')].filter(Boolean).join(' · ')} words={words(p)}
+          <Line key={p.id} icon={Users} name={p.username} more={[p.name, p.me && rt('you')].filter(Boolean).join(' · ')} words={words(`person:${p.id}`, p)}
             action={<Button size="sm" variant="ghost" onClick={() => setOpen({ person: p })} aria-label={`${rt('change')}: ${p.username}`}>{rt('change')}</Button>} />
         ))}
       </Section>
 
       <Section title={rt('roles')} action={!alone && <Button size="sm" variant="outline" onClick={() => setOpen('role')}>{rt('roleAdd')}</Button>} empty={rt('noRoles')}>
         {a.roles.map(r => (
-          <Line key={r.id} icon={Users} name={r.name} more={r.people.join(', ')} words={words(r)}
+          <Line key={r.id} icon={Users} name={r.name} more={r.people.join(', ')} words={words(`role:${r.id}`, r)}
             action={<Button size="sm" variant="ghost" onClick={() => setOpen({ role: r, known: false })} aria-label={`${rt('change')}: ${r.name}`}>{rt('change')}</Button>} />
         ))}
       </Section>
@@ -83,8 +97,9 @@ export function RightsPage({ access: a, load }: { access: Access; load: () => Pr
         : open && 'compare' in open ? <ComparePhone phone={open.compare} person={open.of} access={before} onClose={done} />
         : open && 'phone' in open ? <RemovePhone phone={open.phone} person={open.of} access={before} onClose={done} />
         : open && 'end' in open ? <AskChange danger label={rt('endLimited')} make={() => service.EndLimited(before.list, open.of.id, open.end.device)} onClose={done} onDone={done} />
-        : open && 'person' in open ? <ChangePerson person={open.person} access={before} onClose={done} onDone={done} onRemoveKey={k => goOn({ remove: k, of: open.person })} onRemoveComputer={k => goOn({ computer: k, of: open.person })} onRemovePhone={k => goOn({ phone: k, of: open.person })} onComparePhone={k => goOn({ compare: k, of: open.person })} onEnd={end => goOn({ end, of: open.person })} />
-        : open && 'role' in open ? <ChangeRole role={open.role} known={open.known} access={before} onClose={done} onDone={done} />
+        : open && 'rule' in open ? open.remove ? <RemoveRule rule={open.rule.rule} list={open.list} onClose={done} onDone={done} /> : <RuleForm device={open.rule.device} rule={open.rule.rule} list={open.list} access={before} onClose={done} onDone={done} />
+        : open && 'person' in open ? <ChangePerson rules={rulesHere(`person:${open.person.id}`, ...rolesOf(before, open.person).map(r => `role:${r.id}`))} person={open.person} access={before} onClose={done} onDone={done} onRemoveKey={k => goOn({ remove: k, of: open.person })} onRemoveComputer={k => goOn({ computer: k, of: open.person })} onRemovePhone={k => goOn({ phone: k, of: open.person })} onComparePhone={k => goOn({ compare: k, of: open.person })} onEnd={end => goOn({ end, of: open.person })} />
+        : open && 'role' in open ? <ChangeRole rules={rulesHere(`role:${open.role.id}`)} role={open.role} known={open.known} access={before} onClose={done} onDone={done} />
         : open && 'group' in open ? <ChangeGroup checked={before.checked} group={open.group} list={before.list} critical={!before.one_admin} onClose={done} onDone={done} />
         : open && <RemoveKey k={open.remove} person={open.of.id} list={before.list} onClose={done} />}
     </div>
@@ -93,8 +108,16 @@ export function RightsPage({ access: a, load }: { access: Access; load: () => Pr
 
 const limitedText = (l: Limited) => `${l.name} ${rt('accessUntil', { when: dateTime(l.until) })}: ${kindsText(l.kinds) ?? l.kinds.join(', ')}`
 
-/** Inside a sentence. Only the first letter: German nouns keep theirs. */
-const inside = (text: string) => text[0].toLowerCase() + text.slice(1)
+const rolesOf = (a: Access, p: Person) => a.roles.filter(r => r.people.includes(p.username))
+
+/** What somebody may do on single devices, in the window of the person or of the role. */
+function RuleList({ list, onChange, onRemove }: { list: OnDevice[]; onChange: (x: OnDevice) => void; onRemove: (x: OnDevice) => void }) {
+  if (!list.length) return null
+  return <section aria-label={rt('onlyDevices')} className="mt-3 pt-3 border-t border-border">
+    <h3 className="text-xs font-medium text-foreground">{rt('onlyDevices')}</h3>
+    <ul className="mt-1.5 max-h-40 overflow-y-auto rounded-md border border-border divide-y divide-border">{list.map(x => <RuleLine key={x.rule.id} rule={x.rule} on={x.device.name} onChange={() => onChange(x)} onRemove={() => onRemove(x)} />)}</ul>
+  </section>
+}
 
 const grants = (list: Grant[], groups: Group[]) => list.map(g => {
   const kinds = [g.terminal && rt('kindTerminal'), (g.screen || g.see) && screenWords(g), g.web && rt('web'), g.desktop && rt('desktop'), (g.copy_to || g.copy_from) && `${rt('files')} (${inside(rt(FILES[whichFiles(g)]))})`, g.watch && rt('kindWatch')].filter(Boolean).join(', ')
@@ -284,7 +307,7 @@ function ComparePhone({ phone: k, person: p, access: a, onClose }: { phone: Key;
   )
 }
 
-function ChangePerson({ person: p, access: a, onClose, onDone, onRemoveKey, onRemoveComputer, onRemovePhone, onComparePhone, onEnd }: { onRemoveComputer: (k: Key) => void; person: Person; access: Access; onClose: () => void; onDone: () => void; onRemoveKey: (k: Key) => void; onRemovePhone: (k: Key) => void; onComparePhone: (k: Key) => void; onEnd: (l: Limited) => void }) {
+function ChangePerson({ rules, person: p, access: a, onClose, onDone, onRemoveKey, onRemoveComputer, onRemovePhone, onComparePhone, onEnd }: { rules: React.ReactNode; onRemoveComputer: (k: Key) => void; person: Person; access: Access; onClose: () => void; onDone: () => void; onRemoveKey: (k: Key) => void; onRemovePhone: (k: Key) => void; onComparePhone: (k: Key) => void; onEnd: (l: Limited) => void }) {
   const draft = useDraft(onDone)
   const [give, setGive] = useState<Rights>({ manages: p.manages, recordings: p.recordings, alone: p.alone, groups: p.groups })
   const [removing, setRemoving] = useState(false)
@@ -294,6 +317,8 @@ function ChangePerson({ person: p, access: a, onClose, onDone, onRemoveKey, onRe
     <FormDialog wide="table" title={rt('mayWhatTitle', { name: p.username })} draft={draft} onClose={onClose} onGo={() => void draft.go(() => service.SetPerson(a.list, p.id, give))}
       left={!p.me && <Button variant="ghost" size="sm" onClick={() => setRemoving(true)}>{rt('remove')}</Button>}>
       <RightsForm person noKey={!signs(p)} me={p.me} first={lonely(a) && !p.manages} value={give} onChange={setGive} access={a} />
+      {rolesOf(a, p).filter(r => r.groups.length).map(r => <p key={r.id} className="mt-3 text-xs">{roleOr({ name: r.name, role: true })}: {grants(r.groups, a.groups).join(' · ')}</p>)}
+      {rules}
       {(!!p.limited?.length || !p.me && (p.keys.length > 1 || !!p.phones?.length || !!p.computers?.length)) && (
         <ul className="mt-3 pt-3 border-t border-border space-y-1 text-xs">
           {p.limited?.map(l => <li key={l.device} className="flex items-center gap-2"><Hourglass className="w-3.5 h-3.5 shrink-0" /><span className="min-w-0">{limitedText(l)}</span>
@@ -368,7 +393,7 @@ function ChooseRole({ access: a, onClose, onChosen }: { access: Access; onClose:
 const Without = ({ role: r }: { role: Role }) => r.without?.length ? <p className="mt-1 text-xs">{rt('noKeyYet', { names: r.without.join(', ') })}</p> : null
 
 /** The members are part of what is confirmed: otherwise the server could put somebody into the role. */
-function ChangeRole({ role: r, known, access: a, onClose, onDone }: { role: Role; known: boolean; access: Access; onClose: () => void; onDone: () => void }) {
+function ChangeRole({ rules, role: r, known, access: a, onClose, onDone }: { rules: React.ReactNode; role: Role; known: boolean; access: Access; onClose: () => void; onDone: () => void }) {
   const draft = useDraft(onDone)
   const [now, setNow] = useState<Role | null>(known ? r : null)
   const [gone, setGone] = useState(false)
@@ -387,6 +412,7 @@ function ChangeRole({ role: r, known, access: a, onClose, onDone }: { role: Role
         <Without role={now} />
         {changed && <div className="mt-3"><Notice><p>{rt('membersBefore', { names: r.people.join(', ') || rt('nobody') })}</p></Notice></div>}
         <RightsForm value={give} onChange={setGive} access={a} />
+        {rules}
       </>}
     </FormDialog>
   )

@@ -371,8 +371,8 @@ func TestNotCompared(t *testing.T) {
 	}
 	for kind, open := range map[string]func() (string, error){
 		"a terminal with a password": func() (string, error) { return a.Connect(id, Login{User: "root", Cols: 80, Rows: 24}) },
-		"a screen, to work on it":    func() (string, error) { return a.Screen(id, true, false, "", "") },
-		"Remote Desktop":             func() (string, error) { return a.Desktop(id, false, "") },
+		"a screen, to work on it":    func() (string, error) { return a.Screen(id, true, false, "", "", false) },
+		"Remote Desktop":             func() (string, error) { return a.Desktop(id, false, "", "", false) },
 		"a page behind it":           func() (string, error) { return a.Page(page, false, nil, false, "") },
 		"a terminal behind it":       func() (string, error) { return a.Connect(page, Login{User: "root", Cols: 80, Rows: 24}) },
 	} {
@@ -400,7 +400,7 @@ func TestNotCompared(t *testing.T) {
 	}
 	a.Close(key)
 	// The question at the PC shows the code, so it has to be possible to come that far. Nothing goes there with it.
-	see := must(a.Screen(id, false, false, "", ""))
+	see := must(a.Screen(id, false, false, "", "", false))
 	if st := a.Next(see); st.Do != doApprove || st.Approve.Kind != text.SessionScreenView || st.Approve.CopyTo || st.Approve.CopyFrom {
 		t.Errorf("only to see it: %+v", st)
 	}

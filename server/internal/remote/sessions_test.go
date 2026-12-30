@@ -11,8 +11,10 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -21,12 +23,14 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"proidentity/internal/pushauth"
 	"proidentity/internal/remote/store"
 	"proidentity/internal/remotehook"
 	"proidentity/remote/access"
 	"proidentity/remote/appside"
 	"proidentity/remote/cmd/lab/client"
 	"proidentity/remote/papers"
+	"proidentity/remote/reach"
 	"proidentity/remote/securitykey/softkey"
 	"proidentity/remote/sign"
 	"proidentity/remote/text"
@@ -39,8 +43,10 @@ type fakePeople struct {
 	blocked error
 	gone    string              // one person who is blocked
 	roles   map[string][]string // by person
+	sits    map[string]string   // by person, the name of the computer. Otherwise everybody has an own one
 	noLog   bool
 	key     string // for ProIdentity
+	vpn     []vpnSession // at 192.168.213.5
 	log     []store.Event
 	sees    map[string]int64 // up to which line of the log somebody has seen the alerts
 }
@@ -59,12 +65,25 @@ func (p *fakePeople) account(id string) (person, error) {
 
 func (p *fakePeople) person(s signIn) (person, error) {
 	x, err := p.account(s.Person)
-	x.Computer = "PC-" + strings.ToUpper(names[s.Person])
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if x.Computer = p.sits[s.Person]; x.Computer == "" {
+		x.Computer = "PC-" + strings.ToUpper(names[s.Person])
+	}
 	return x, err
 }
 
 func (p *fakePeople) everybody() (papers.People, error) {
 	return papers.People{People: []papers.Account{{ID: "u3", Username: "carla"}}, Roles: []papers.Role{{ID: "r1", Name: "Technicians", People: []string{"u3"}}}}, nil
+}
+
+func (p *fakePeople) sessionsAt(a netip.Addr) ([]vpnSession, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if a.String() != "192.168.213.5" {
+		return nil, nil
+	}
+	return p.vpn, nil
 }
 
 func (p *fakePeople) add(e store.Event) error {
@@ -130,10 +149,10 @@ func (p *fakePeople) serverName() string { return "Test server" }
 
 func (p *fakePeople) secondFactor(id string) (bool, error) { return id != "u1", nil }
 
-func (p *fakePeople) apiKey() (string, error) {
+func (p *fakePeople) proIdentity() (pushauth.Account, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.key, nil
+	return pushauth.Account{APIKey: p.key}, nil
 }
 
 func (p *fakePeople) set(err error) {
@@ -283,7 +302,11 @@ func (m *machine) lets(a *client.App, recordings bool, kinds ...string) {
 		}
 	}))
 	check(m.t, m.first.Load())
-	check(m.t, a.Load())
+	if err := a.Load(); recordings || len(kinds) > 0 {
+		check(m.t, err)
+	} else { // a key alone shows nothing
+		refused(m.t, papers.CodeNotAllowed, err)
+	}
 }
 
 // joined is a device that has asked.
@@ -648,7 +671,7 @@ func TestFalseNumber(t *testing.T) {
 	check(t, a.Call("GET", "/v1/app/recordings", nil, nil))
 	var got papers.Access
 	check(t, a.Call("GET", "/v1/app/access", nil, &got))
-	if err := m.c.older(); err != nil || got.Newer != 0 {
+	if err := m.c.older(true); err != nil || got.Newer != 0 {
 		t.Error("everybody hears of it:", got.Newer, err)
 	}
 	if x := m.c.panelDevices().Devices; len(x) != 1 || !strings.Contains(x[0].Trouble, "newer list") {
@@ -681,7 +704,7 @@ func TestPrivateStep(t *testing.T) {
 	defer c.Close()
 	before := m.c.list.Number
 	check(t, client.Call(way.Requests(c), "POST", "http://control/v1/agent/access", papers.Proof{Steps: append(slices.Clone(m.c.access.Steps), own)}, nil))
-	if err := m.c.older(); m.c.list.Number != before || err == nil || !strings.Contains(err.Error(), `"SRV-ONE" knows`) || !strings.Contains(err.Error(), "signed by second)") {
+	if err := m.c.older(true); m.c.list.Number != before || err == nil || !strings.Contains(err.Error(), `"SRV-ONE" knows`) || !strings.Contains(err.Error(), "signed by second)") {
 		t.Error(m.c.list.Number-before, err)
 	}
 	if l := m.logs(papers.AlertOlder); !strings.HasPrefix(l, "||SRV-ONE|") || !strings.HasSuffix(l, "The newer steps are signed by second") {
@@ -884,5 +907,25 @@ func (m *machine) logs(kind string) string {
 			m.t.Errorf("%s isn't in the log: %v", kind, kinds)
 			return ""
 		}
+	}
+}
+
+// Every reason why a session can end has words for the log and the panel, also one that comes later.
+func TestWordsOf(t *testing.T) {
+	n := 0
+	for _, f := range []string{"terminal/terminal.go", "reach/reach.go", "screen/screen.go"} {
+		b, err := os.ReadFile("../../remote/" + f)
+		check(t, err)
+		for _, m := range regexp.MustCompile(`(?m)^(?:\t|const )Why\w+ += "([^"]+)"`).FindAllSubmatch(b, -1) {
+			if n++; strings.Contains(wordsOf(string(m[1])), `"`) {
+				t.Errorf("%s: no words for %q", f, m[1])
+			}
+		}
+	}
+	if n < 35 {
+		t.Error("only so many reasons were found:", n)
+	}
+	if w := wordsOf(reach.ByApp + "a word that nobody knows"); w != `by the word of the app: "a word that nobody knows"` {
+		t.Error(w)
 	}
 }

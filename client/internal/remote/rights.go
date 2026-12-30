@@ -190,10 +190,11 @@ type Access struct {
 	Server     string   `json:"server"`     // code of the main key, for a colleague's new app
 	Registered bool     `json:"registered"` // has something that counts: a security key or a phone
 	Manage     bool     `json:"manage"`     // may confirm changes
+	Agrees     bool     `json:"agrees"`     // a rule asks for this person's yes
 	Recordings bool     `json:"recordings"`
 	Phone      bool     `json:"phone"`    // may approve on the phone, too
 	Older      bool     `json:"older"`    // the server was put back to an older state: only the recovery file helps
-	OlderOn    string   `json:"older_on"` // the device that knows newer steps, and who has signed them, as the server says
+	OlderOn    string   `json:"older_on"` // the device that knows newer steps, and who has signed them, as the server says. "": this person may not hear which one
 	OlderBy    []string `json:"older_by"`
 	// OlderHere: this app doesn't know these steps either, so after the recovery file only this person has rights.
 	OlderHere bool       `json:"older_here"`
@@ -354,7 +355,7 @@ func (s *Service) model(id text.Hash, k text.AccessKey) string {
 func (r *rights) of(who string) []Grant {
 	out := []Grant{}
 	for _, g := range r.list.Grants {
-		if g.Who == who {
+		if g.Who == who && !access.HoldsRule(g.Group) {
 			has := func(kind string) bool { return slices.Contains(g.Kinds, kind) }
 			out = append(out, Grant{g.Group.String(), has(text.SessionTerminal), has(text.SessionWatch), has(text.SessionScreen), has(text.SessionScreenView), has(text.RightDirect),
 				has(text.SessionWeb), has(text.SessionDesktop), has(text.AbilityCopyTo), has(text.AbilityCopyFrom)})
@@ -365,7 +366,7 @@ func (r *rights) of(who string) []Grant {
 
 func (r *rights) groups() []Group {
 	out := []Group{}
-	for _, g := range r.list.Groups {
+	for _, g := range r.list.MachineGroups() {
 		out = append(out, Group{g.ID.String(), g.Name, g.Unscanned})
 	}
 	slices.SortFunc(out, func(a, b Group) int { return strings.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name)) })
@@ -389,16 +390,19 @@ func (s *Service) Access() (Access, error) {
 	if err != nil {
 		return Access{}, problem(codeMemory, err)
 	}
-	out := Access{List: r.list.Number, Server: code, Registered: r.signs() || r.phone(), Codes: r.list.Settings.Codes, Code: r.pc != nil, Computers: computersOf(r.me, r.pc), NewPhones: r.newPhones(), Manage: r.me.Manages, Recordings: r.me.Recordings, Phone: r.phone(), Docker: r.got.Docker, Older: r.got.Newer > 0, OlderHere: r.behind(), OlderOn: r.got.NewerOn, OlderBy: append([]string{}, r.got.NewerBy...), Keys: s.keysOf(r.me),
+	out := Access{List: r.list.Number, Server: code, Registered: r.signs() || r.phone(), Codes: r.list.Settings.Codes, Code: r.pc != nil, Computers: computersOf(r.me, r.pc), NewPhones: r.newPhones(), Manage: r.me.Manages, Agrees: r.list.Agrees(r.me.ID), Recordings: r.me.Recordings, Phone: r.phone(), Docker: r.got.Docker, Older: r.got.Newer > 0, OlderHere: r.behind(), OlderOn: r.got.NewerOn, OlderBy: append([]string{}, r.got.NewerBy...), Keys: s.keysOf(r.me),
 		Phones: phonesOf(r.me), AddPhone: r.got.AddPhone, Waiting: []Asks{}, People: []Person{}, Roles: []Role{}, Groups: r.groups(), Two: r.list.Two, OneAdmin: r.list.Settings.OneAdmin, Critical: len(r.list.Critical), Colleague: r.colleague(), Quiet: r.list.Settings.Quiet, Checked: r.list.Settings.Checked, Scanners: len(r.list.Scanners), Further: s.further(r)}
 	look := s.beside(ctx, r)
 	for _, p := range r.list.People {
-		me := p.ID == r.me.ID
+		me, limited := p.ID == r.me.ID, []Limited{}
+		if me || r.me.Manages { // the others hear nothing of devices that they don't see
+			limited = r.limited(p.ID, look)
+		}
 		if p.Manages && access.Signs(p) {
 			out.Confirm++
 		}
 		out.People = append(out.People, Person{ID: p.ID, Username: p.Username, Name: name(p.Name), Me: me, Keys: s.keysOf(p), Computers: computersOf(p, r.pc), Phones: phonesOf(p),
-			Rights: Rights{p.Manages, p.Recordings, p.Alone, r.of(access.PersonName(p.ID))}, Limited: r.limited(p.ID, look)})
+			Rights: Rights{p.Manages, p.Recordings, p.Alone, r.of(access.PersonName(p.ID))}, Limited: limited})
 	}
 	for _, x := range r.list.Roles {
 		role := Role{ID: x.ID, Name: x.Name, People: []string{}, Without: []string{}, Rights: Rights{Groups: r.of(access.RoleName(x.ID))}}
@@ -771,7 +775,7 @@ func (s *Service) give(ctx context.Context, r asShown, p text.AccessPerson, give
 
 // grants are what changes for somebody. A group that isn't named keeps nothing.
 func (r *rights) grants(who string, want []Grant) (out []text.AccessGrant, err error) {
-	for _, g := range r.list.Groups {
+	for _, g := range r.list.MachineGroups() { // rules stay as they are
 		var kinds []string
 		if i := slices.IndexFunc(want, func(w Grant) bool { return w.Group == g.ID.String() }); i >= 0 {
 			kinds = want[i].kinds()
@@ -792,6 +796,7 @@ func (s *Service) RemovePerson(list uint64, id string) (Draft, error) {
 			return problem(codeRequest, nil)
 		}
 		c.Gone = []string{access.PersonName(id)}
+		r.list.DropRules(&c.ApprovalAccess, func(x access.Rule) bool { return x.Who == access.PersonName(id) })
 		return nil
 	})
 }
@@ -907,7 +912,7 @@ func (s *Service) SetRole(list uint64, shown Role, groups []Grant) (Draft, error
 	return s.simply(list, func(r *rights, c *change) error {
 		who := access.RoleName(shown.ID)
 		_, there := r.role(shown.ID)
-		if len(groups) == 0 {
+		if len(groups) == 0 && !r.inRules(who) {
 			if !there {
 				return problem(codeNothing, nil)
 			}
@@ -952,16 +957,17 @@ func (s *Service) SetGroup(list uint64, id, name string, unscanned bool) (Draft,
 			_, err := r.newGroup(&c.ApprovalAccess, name)
 			return err
 		}
-		i := slices.IndexFunc(r.list.Groups, func(g text.AccessGroup) bool { return g.ID.String() == id })
+		groups := r.list.MachineGroups()
+		i := slices.IndexFunc(groups, func(g text.AccessGroup) bool { return g.ID.String() == id })
 		if i < 0 {
 			return problem(codeRequest, nil)
 		}
-		if name != r.list.Groups[i].Name {
+		if name != groups[i].Name {
 			if err := r.freeName(name); err != nil {
 				return err
 			}
 		}
-		c.Groups = []text.AccessGroup{{ID: r.list.Groups[i].ID, Name: name, Unscanned: unscanned}}
+		c.Groups = []text.AccessGroup{{ID: groups[i].ID, Name: name, Unscanned: unscanned}}
 		return nil
 	})
 }
